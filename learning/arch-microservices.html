@@ -1,0 +1,436 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Microservices</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"></script>
+<script src="assets/site.js"></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs></svg>
+<main>
+<h1>Microservices</h1>
+<p class="lead">What microservices really buy you and what they cost, how to cut a system into services with Domain-Driven Design, how the services talk, find each other, get configured, keep their data, get tested and deployed, and which Spring Cloud pieces help. After this page you can argue for (or against) a split and design the plumbing.</p>
+<div class="tldr"><b>In 30 seconds</b><ul>
+<li>A microservice is a <b>small, independently deployable</b> service that owns one business capability and <b>its own data</b>.</li>
+<li>The main benefit is <b>organizational</b>: teams ship independently. The price is a distributed system: network failures, eventual consistency, harder testing and operations.</li>
+<li>Start with a well-structured <b>modular monolith</b>; extract services along <b>bounded contexts</b> when a real need appears.</li>
+<li>Prefer <b>async events</b> between services, sync calls only where you need an answer now. No shared database.</li>
+<li>Plumbing: API gateway, service discovery, external config, sagas, tracing, contract tests, containers on Kubernetes.</li>
+</ul></div>
+
+<h2 id="styles">Monolith, modular monolith, microservices <span class="lvl l1">Basics</span></h2>
+<p>A monolith is one house where every room shares the plumbing. A modular monolith is the same house with locked doors between rooms. Microservices are separate houses on a street: each can be rebuilt without disturbing the neighbors, but now you need roads, mail and phone lines between them.</p>
+<pre class="mermaid">
+flowchart LR
+  subgraph M["Monolith"]
+    direction TB
+    m1[orders] --- m2[billing] --- m3[catalog]
+    m1 --- m3
+  end
+  subgraph MM["Modular monolith"]
+    direction TB
+    a1["orders (public API)"] --> a2["billing (public API)"]
+    a1 --> a3["catalog (public API)"]
+  end
+  subgraph MS["Microservices"]
+    direction TB
+    s1[Order svc] -->|event| s2[Billing svc]
+    s1 -->|HTTP| s3[Catalog svc]
+  end
+  M --> MM --> MS
+</pre>
+<table>
+<tr><th></th><th>Monolith</th><th>Modular monolith</th><th>Microservices</th></tr>
+<tr><td>Deployables</td><td>1</td><td>1</td><td>Many</td></tr>
+<tr><td>Module boundaries</td><td>Conventions only, erode over time</td><td>Enforced (packages, Java modules, Spring Modulith, ArchUnit)</td><td>Enforced by the network</td></tr>
+<tr><td>Data</td><td>One schema, any join</td><td>One DB, schema per module</td><td>DB per service</td></tr>
+<tr><td>Calls</td><td>In-process method calls</td><td>In-process via module APIs or in-process events</td><td>Network (HTTP, gRPC, messaging)</td></tr>
+<tr><td>Transactions</td><td>ACID, easy</td><td>ACID, easy</td><td>Sagas, eventual consistency</td></tr>
+<tr><td>Scaling</td><td>Whole app</td><td>Whole app</td><td>Per service</td></tr>
+<tr><td>Team autonomy</td><td>Low (merge conflicts, shared release)</td><td>Medium</td><td>High</td></tr>
+<tr><td>Operational cost</td><td>Low</td><td>Low</td><td>High (CI/CD per service, observability, platform team)</td></tr>
+</table>
+<div class="grid2">
+<div class="card"><h4>Real reasons to split</h4><ul>
+<li>Many teams (say 5+) blocking each other on one codebase and release train.</li>
+<li>Parts with very different scaling or availability needs (image processing vs admin UI).</li>
+<li>Different technology needs (a Python ML model next to Java services).</li>
+<li>Fault isolation: a crash in recommendations must not take down checkout.</li></ul></div>
+<div class="card"><h4>When NOT to</h4><ul>
+<li>Small team, new product, domain still unclear: boundaries will be wrong and expensive to move.</li>
+<li>No automation: without CI/CD, containers, monitoring and tracing, microservices are pain.</li>
+<li>"Because Netflix does it." You are not Netflix.</li>
+<li>When the parts must change together anyway: that is a <b>distributed monolith</b>, the worst of both worlds.</li></ul></div>
+</div>
+<div class="callout bad"><b class="t">Distributed monolith smells</b>Services that must be deployed in a fixed order, a shared database, long synchronous call chains (A → B → C → D), shared domain libraries that force everyone to upgrade together, and "release day" for 12 services at once.</div>
+<p>Martin Fowler's <b>MonolithFirst</b> advice: build a monolith, find the stable boundaries, then extract. <b>Spring Modulith</b> helps here: it verifies module boundaries in a test, supports in-process application events between modules (with an event publication registry, so it can later become messaging), and generates module documentation.</p>
+<pre><code class="language-java">// Spring Modulith: each direct sub-package of the main package is a module.
+// com.shop.orders, com.shop.billing, com.shop.catalog
+class ModularityTests {
+    @Test
+    void verifiesModularStructure() {
+        ApplicationModules.of(ShopApplication.class).verify(); // fails on illegal cross-module access or cycles
+    }
+}</code></pre>
+
+<h2 id="ddd">Decomposition with DDD <span class="lvl l1">Basics</span></h2>
+<p>DDD (Domain-Driven Design) means modelling software around the business and its language. Its most useful idea for microservices is the <b>bounded context</b>: an area where every word has one precise meaning. "Product" in the catalog (description, images) is not the same thing as "product" in the warehouse (weight, shelf location), and that difference is a natural service boundary.</p>
+<pre class="mermaid">
+flowchart LR
+  subgraph Catalog["Catalog context"]
+    P1["Product: name, images, price"]
+  end
+  subgraph Ordering["Ordering context"]
+    O["Order, OrderLine (productId, price at purchase)"]
+  end
+  subgraph Shipping["Shipping context"]
+    S["Shipment, Parcel (productId, weight)"]
+  end
+  Catalog -->|"ProductPriceChanged"| Ordering
+  Ordering -->|"OrderPlaced"| Shipping
+</pre>
+<h3>Ways to find services</h3>
+<ul>
+<li><b>By business capability</b>: what the business does (order management, billing, shipping). Stable over time.</li>
+<li><b>By subdomain</b>: core (your competitive advantage, build it well), supporting, generic (buy it: auth, email).</li>
+<li><b>Event storming</b>: a workshop where domain experts put domain events ("Order placed", "Payment failed") on a timeline; clusters of events become contexts.</li>
+<li>Check against team size: one team should own a service end-to-end (Conway's law: systems mirror the communication structure of the organization).</li>
+</ul>
+<h3>DDD building blocks</h3>
+<table>
+<tr><th>Concept</th><th>Meaning</th><th>Java example</th></tr>
+<tr><td><b>Entity</b></td><td>Has an identity that stays the same as its attributes change</td><td><code>Order</code> with <code>OrderId</code></td></tr>
+<tr><td><b>Value object</b></td><td>Defined only by its values, immutable, no identity</td><td><code>record Money(BigDecimal amount, Currency currency)</code></td></tr>
+<tr><td><b>Aggregate</b></td><td>Cluster of entities/values changed as one unit; outside code goes through the <b>aggregate root</b>; one transaction = one aggregate</td><td><code>Order</code> (root) containing <code>OrderLine</code>s</td></tr>
+<tr><td><b>Domain event</b></td><td>Something meaningful that happened, past tense</td><td><code>record OrderPlaced(OrderId id, Instant at)</code></td></tr>
+<tr><td>Repository</td><td>Loads and saves whole aggregates</td><td><code>OrderRepository extends CrudRepository&lt;Order, OrderId&gt;</code></td></tr>
+<tr><td>Domain service</td><td>Logic that does not belong to one entity</td><td><code>PricingService</code></td></tr>
+<tr><td>Ubiquitous language</td><td>Same words in code, conversation and docs</td><td><code>order.place()</code>, not <code>order.setStatus(2)</code></td></tr>
+</table>
+<pre><code class="language-java">public record Money(BigDecimal amount, Currency currency) {      // value object
+    public Money { if (amount.signum() &lt; 0) throw new IllegalArgumentException("negative"); }
+    public Money plus(Money o) { requireSame(o); return new Money(amount.add(o.amount), currency); }
+    private void requireSame(Money o) { if (!currency.equals(o.currency)) throw new IllegalArgumentException(); }
+}
+
+public record OrderPlaced(UUID orderId, Money total, Instant at) {} // domain event
+
+public class Order extends AbstractAggregateRoot&lt;Order&gt; {     // aggregate root (Spring Data)
+    private UUID id;
+    private OrderStatus status = OrderStatus.DRAFT;
+    private final List&lt;OrderLine&gt; lines = new ArrayList&lt;&gt;();
+
+    public void addLine(UUID productId, int qty, Money unitPrice) {
+        if (status != OrderStatus.DRAFT) throw new IllegalStateException("order already placed");
+        lines.add(new OrderLine(productId, qty, unitPrice));        // invariants enforced here, not in a service
+    }
+
+    public void place() {
+        if (lines.isEmpty()) throw new IllegalStateException("empty order");
+        status = OrderStatus.PLACED;
+        registerEvent(new OrderPlaced(id, total(), Instant.now())); // published by Spring Data on save()
+    }
+
+    Money total() { return lines.stream().map(OrderLine::subtotal).reduce(Money::plus).orElseThrow(); }
+}</code></pre>
+<div class="callout ok"><b class="t">Aggregate rules of thumb</b>Keep aggregates small. Reference other aggregates by ID, not by object (<code>customerId</code>, not <code>Customer customer</code>). Change one aggregate per transaction; update others through domain events. These same rules make later service extraction painless.</div>
+
+<h2 id="communication">Communication: sync vs async <span class="lvl l1">Basics</span></h2>
+<p>A synchronous call is a phone call: you wait on the line for the answer. An asynchronous message is an email: you send it and carry on, and the receiver handles it when it can. Phone calls are simpler but both people must be available at the same moment.</p>
+<div class="grid2">
+<div class="card"><h4>Synchronous (REST, gRPC)</h4><ul>
+<li>Caller needs the answer now (price check, auth).</li>
+<li>Simple request/response, easy to debug.</li>
+<li><b>Temporal coupling</b>: if B is down, A fails. Latency adds up along the chain.</li>
+<li>Needs timeouts, retries, circuit breakers (<a href="resilience.html">Resilience</a>).</li></ul></div>
+<div class="card"><h4>Asynchronous (messaging, events)</h4><ul>
+<li>"Fire and forget" commands or "this happened" events.</li>
+<li>Receiver can be down; the broker buffers.</li>
+<li>Natural fan-out: many consumers of one event.</li>
+<li>Eventual consistency, harder tracing, duplicates and ordering to handle (<a href="arch-messaging.html">Messaging</a>).</li></ul></div>
+</div>
+<table>
+<tr><th>Protocol</th><th>Format</th><th>Strength</th><th>Typical use</th></tr>
+<tr><td>REST over HTTP/1.1 or 2</td><td>JSON</td><td>Universal, human-readable, cacheable</td><td>Public APIs, most internal APIs</td></tr>
+<tr><td>gRPC (Google Remote Procedure Call) over HTTP/2</td><td>Protocol Buffers (binary)</td><td>Fast, strongly typed contracts, streaming, code generation</td><td>High-volume internal calls, polyglot services</td></tr>
+<tr><td>GraphQL</td><td>JSON</td><td>Client chooses fields; one round trip for nested data</td><td>BFF for UIs aggregating many services</td></tr>
+<tr><td>Messaging (AMQP, Kafka)</td><td>JSON, Avro, Protobuf</td><td>Decoupling, buffering, fan-out, replay (Kafka)</td><td>Events, background work, integration</td></tr>
+</table>
+<pre class="mermaid">
+sequenceDiagram
+  participant O as Order svc
+  participant C as Catalog svc
+  participant B as Broker
+  participant S as Shipping svc
+  participant M as Mail svc
+  O->>C: GET /products/42/price (sync, need it now)
+  C-->>O: 200 price 19.99
+  O->>O: save order
+  O-)B: publish OrderPlaced
+  B-)S: OrderPlaced
+  B-)M: OrderPlaced
+  Note over O,M: Order svc does not know or wait for consumers
+</pre>
+<div class="callout warn"><b class="t">Avoid long sync chains</b>If each of 5 chained services is 99.9% available, the chain is 0.999<sup>5</sup> ≈ 99.5%: about 3.6 hours down per month instead of 43 minutes. Each hop also adds latency and a place to time out.</div>
+
+<h2 id="gateway">API gateway and BFF <span class="lvl l2">How it works</span></h2>
+<p>An API gateway is the front door: clients talk to one address, and the gateway routes each request to the right service, applying shared concerns (auth, rate limits, CORS, TLS) once instead of in every service.</p>
+<pre class="mermaid">
+flowchart LR
+  W[Web SPA] --> GW[API gateway]
+  MO[Mobile app] --> GW
+  GW -->|"/orders/**"| OS[Order svc]
+  GW -->|"/catalog/**"| CS[Catalog svc]
+  GW -->|"/users/**"| US[User svc]
+  GW -.-> AUTH["IdP (token validation)"]
+</pre>
+<ul>
+<li><b>Responsibilities</b>: routing, TLS termination, authentication (validate JWTs), rate limiting, request/response rewriting, CORS (Cross-Origin Resource Sharing), aggregation, canary routing.</li>
+<li><b>BFF (Backend For Frontend)</b>: one gateway per client type (web BFF, mobile BFF), owned by the frontend team, shaping responses for that UI.</li>
+<li><b>Keep business logic out</b> of the gateway, otherwise it becomes a new monolith every team must change.</li>
+<li>Options: Spring Cloud Gateway, Kong, Envoy-based gateways, cloud gateways (AWS API Gateway, Google Apigee/API Gateway), or Kubernetes Gateway API implementations.</li>
+</ul>
+
+<h2 id="discovery">Service discovery <span class="lvl l2">How it works</span></h2>
+<p>Instances come and go (autoscaling, deployments, crashes), so their IP addresses keep changing. Service discovery is the phone book that maps a service name like <code>catalog</code> to the currently healthy instances.</p>
+<div class="grid2">
+<div class="card"><h4>Client-side discovery</h4><p>Instances register in a registry (Eureka, Consul). The caller queries it and load-balances itself (Spring Cloud LoadBalancer).</p><p>Smart clients, works outside Kubernetes, but every language needs a client library.</p></div>
+<div class="card"><h4>Server-side / platform discovery</h4><p>The platform does it: a Kubernetes Service gives <code>catalog</code> a stable DNS name and virtual IP; kube-proxy or the service mesh routes to healthy pods.</p><p>No library needed. <b>The default on Kubernetes</b>: you rarely need Eureka there.</p></div>
+</div>
+<pre class="mermaid">
+flowchart LR
+  A[Order pod] -->|"http://catalog:8080"| DNS["cluster DNS: catalog.shop.svc"]
+  DNS --> SVC["Service catalog (ClusterIP)"]
+  SVC --> P1[catalog pod 1]
+  SVC --> P2[catalog pod 2]
+  SVC --> P3[catalog pod 3]
+</pre>
+<p>A <b>service mesh</b> (Istio, Linkerd) adds a proxy next to every pod (sidecar, or per-node in Istio ambient mode) that handles mTLS (mutual TLS), retries, timeouts, traffic splitting and telemetry without code changes. Powerful, but another system to operate. Details in <a href="arch-kubernetes.html">Kubernetes</a>.</p>
+
+<h2 id="config">Configuration <span class="lvl l2">How it works</span></h2>
+<p>The same container image must run in dev, staging and prod; only configuration changes. Keep config outside the image (twelve-factor rule III) and secrets outside the code repository.</p>
+<table>
+<tr><th>Option</th><th>How</th><th>Notes</th></tr>
+<tr><td>Environment variables</td><td><code>SPRING_DATASOURCE_URL=…</code> maps to <code>spring.datasource.url</code> (relaxed binding)</td><td>Simplest, universal</td></tr>
+<tr><td>Kubernetes ConfigMap / Secret</td><td>Mounted as files or env vars</td><td>Boot reads <code>spring.config.import=configtree:/etc/config/</code> or optional mounted <code>application.yml</code></td></tr>
+<tr><td>Spring Cloud Config Server</td><td>Central server serving config from Git/Vault</td><td><code>spring.config.import=configserver:http://config:8888</code>; versioned, auditable</td></tr>
+<tr><td>Secret managers</td><td>Vault, AWS Secrets Manager, GCP Secret Manager</td><td>Rotation, audit; Spring Cloud Vault / cloud starters</td></tr>
+</table>
+<pre><code class="language-yaml"># application.yml: defaults in the image, overridden per environment
+spring:
+  application:
+    name: order-service
+  config:
+    import: "optional:configserver:http://config-server:8888"
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/orders}
+    password: ${DB_PASSWORD}       # injected from a Secret, never committed</code></pre>
+<p>Use <code>@ConfigurationProperties</code> records for typed, validated config. Refreshing config at runtime (<code>@RefreshScope</code>, <code>/actuator/refresh</code>) is possible but most teams simply roll the deployment.</p>
+
+<h2 id="data">Data ownership <span class="lvl l2">How it works</span></h2>
+<p>Each service owns its data and is the only one allowed to touch its tables. Others ask through its API or listen to its events. Like each department keeping its own filing cabinet: you ask the department, you don't rummage in their drawers.</p>
+<div class="grid2">
+<div class="card"><h4>Database per service</h4><ul><li>Independent schema changes and deployments.</li><li>Pick the right store per service (polyglot persistence).</li><li>Can be a separate schema on a shared server to save cost.</li></ul></div>
+<div class="card"><h4>Shared database (avoid)</h4><ul><li>Any schema change can break other services.</li><li>Hidden coupling via tables and triggers.</li><li>Lock contention across teams; one service can kill the DB for all.</li></ul></div>
+</div>
+<h3>Then how do I query across services?</h3>
+<ul>
+<li><b>API composition</b>: a service or BFF calls several services and joins in memory. Fine for small results.</li>
+<li><b>Data replication via events</b>: Order service keeps a local copy of the product name/price it needs, updated by <code>ProductChanged</code> events. Reads are fast and local; data is eventually consistent.</li>
+<li><b>CQRS read models</b>: a dedicated query service builds a denormalized view (e.g. in Elasticsearch) from events of many services.</li>
+</ul>
+<h3>Distributed transactions and sagas</h3>
+<p>Two-phase commit (2PC, XA) across services is fragile and blocks on failure, so microservices use <b>sagas</b>: a sequence of local transactions, each publishing an event or command that triggers the next; on failure, <b>compensating transactions</b> undo earlier steps (refund, release stock).</p>
+<pre class="mermaid">
+flowchart LR
+  A["Order: create PENDING"] --> B["Inventory: reserve"]
+  B --> C["Payment: charge"]
+  C --> D["Order: CONFIRMED"]
+  C -. fails .-> CB["Inventory: release (compensate)"]
+  CB -.-> CA["Order: CANCELLED"]
+</pre>
+<p><b>Choreography</b> (services react to each other's events) vs <b>orchestration</b> (a central saga orchestrator sends commands), the transactional outbox and idempotency are explained in <a href="patterns-system.html">System patterns</a> and <a href="arch-messaging.html">Messaging</a>.</p>
+
+<h2 id="observability">Observability needs <span class="lvl l2">How it works</span></h2>
+<p>In a monolith a stack trace tells you what went wrong. With 20 services one user click touches 8 processes, so you need to stitch the story back together from three kinds of signals.</p>
+<ul>
+<li><b>Logs</b>: structured (JSON), centralized, with the <code>traceId</code> in every line. Spring Boot 3.4+ has built-in structured logging (<code>logging.structured.format.console=ecs</code> or <code>logstash</code>).</li>
+<li><b>Metrics</b>: RED per endpoint (Rate, Errors, Duration) via Micrometer and Prometheus; USE for resources (Utilization, Saturation, Errors).</li>
+<li><b>Distributed tracing</b>: a trace ID propagated in the W3C <code>traceparent</code> header through HTTP and message headers; Micrometer Tracing + OpenTelemetry export spans to Tempo, Jaeger or Zipkin.</li>
+<li><b>Health checks</b>: Actuator liveness/readiness for the platform; SLOs (Service Level Objectives) and alerts on symptoms users feel.</li>
+</ul>
+<p>Setup details in <a href="observability.html">Observability</a>.</p>
+
+<h2 id="deployment">Deployment: containers and Kubernetes <span class="lvl l3">Deep dive</span></h2>
+<p>Each service is built into a container image (one process, all dependencies inside) and run by an orchestrator that keeps the desired number of copies alive, rolls out new versions and routes traffic.</p>
+<pre class="mermaid">
+flowchart LR
+  G["git push"] --> CI["CI: test, build JAR"]
+  CI --> IMG["Build image (Buildpacks or Dockerfile)"]
+  IMG --> REG[("Container registry")]
+  REG --> CD["CD: update manifest / Helm values"]
+  CD --> K8S["Kubernetes rolling update"]
+</pre>
+<ul>
+<li>Build images with <code>./mvnw spring-boot:build-image</code> (Cloud Native Buildpacks) or a layered Dockerfile: see <a href="devops-docker.html">Docker</a>.</li>
+<li>One pipeline per service, independent versioning; deploy strategies: rolling, blue/green, canary (<a href="devops-cicd.html">CI/CD</a>).</li>
+<li>Backward-compatible APIs and DB migrations (expand/contract) so old and new versions run side by side during a rollout.</li>
+<li>Run it on Kubernetes: <a href="arch-kubernetes.html">Kubernetes for developers</a>.</li>
+</ul>
+
+<h2 id="testing">Testing microservices <span class="lvl l3">Deep dive</span></h2>
+<p>End-to-end tests across 20 services are slow and flaky. Push most confidence down to fast tests, and replace most end-to-end tests with <b>contract tests</b> that check each pair of services agrees on the API.</p>
+<pre class="mermaid">
+flowchart TB
+  E2E["Few end-to-end tests (critical journeys)"]
+  CT["Contract tests (consumer/provider)"]
+  IT["Integration / component tests (Testcontainers, @SpringBootTest)"]
+  UT["Many unit tests"]
+  E2E --- CT --- IT --- UT
+</pre>
+<table>
+<tr><th>Level</th><th>Tests</th><th>Tools</th></tr>
+<tr><td>Unit</td><td>Domain logic, aggregates, no Spring</td><td>JUnit 5, AssertJ, Mockito</td></tr>
+<tr><td>Component / integration</td><td>One service with real DB/broker in containers, stubbed neighbors</td><td><code>@SpringBootTest</code>, Testcontainers, WireMock</td></tr>
+<tr><td><b>Contract</b></td><td>Consumer's expectations verified against the provider</td><td>Pact, Spring Cloud Contract</td></tr>
+<tr><td>End-to-end</td><td>A few critical flows in a deployed environment</td><td>REST Assured, Playwright</td></tr>
+</table>
+<h3>Consumer-driven contracts</h3>
+<pre class="mermaid">
+sequenceDiagram
+  participant CT as Consumer test (Order svc)
+  participant BR as Pact Broker
+  participant PV as Provider build (Catalog svc)
+  CT->>CT: run against Pact mock, records expected request and response
+  CT->>BR: publish contract order-catalog.json
+  PV->>BR: fetch contracts for Catalog
+  PV->>PV: replay requests against real provider
+  PV->>BR: publish verification result
+  Note over CT,PV: can-i-deploy checks both sides before release
+</pre>
+<p>With <b>Spring Cloud Contract</b> the provider writes contracts (Groovy/YAML), the plugin generates provider tests and a WireMock stub JAR that consumers use in their tests. <b>Pact</b> is consumer-driven and language-neutral. Either way, a breaking API change fails a build instead of production. More in <a href="spring-testing.html">Spring testing</a>.</p>
+
+<h2 id="twelve-factor">The twelve-factor app <span class="lvl l3">Deep dive</span></h2>
+<p>A 2011 checklist from Heroku engineers for apps that run well in the cloud. Most of it is now "how Spring Boot on Kubernetes works by default", which is why it is worth knowing.</p>
+<table>
+<tr><th>#</th><th>Factor</th><th>Meaning</th><th>In Spring Boot / Kubernetes</th></tr>
+<tr><td>I</td><td>Codebase</td><td>One repo per app, many deploys</td><td>One service, one repo (or a monorepo folder), one image</td></tr>
+<tr><td>II</td><td>Dependencies</td><td>Declare and isolate them</td><td>Maven/Gradle, fat JAR, container image</td></tr>
+<tr><td>III</td><td>Config</td><td>Store config in the environment</td><td>Env vars, ConfigMaps, Secrets, profiles</td></tr>
+<tr><td>IV</td><td>Backing services</td><td>Treat DB, broker, cache as attached resources by URL</td><td><code>spring.datasource.url</code>, swap without code changes</td></tr>
+<tr><td>V</td><td>Build, release, run</td><td>Strictly separate stages</td><td>CI builds image, CD combines with config, K8s runs it</td></tr>
+<tr><td>VI</td><td>Processes</td><td>Stateless, share-nothing</td><td>Sessions in Redis, no local files</td></tr>
+<tr><td>VII</td><td>Port binding</td><td>App exports a service by binding a port</td><td>Embedded Tomcat/Netty on <code>server.port</code></td></tr>
+<tr><td>VIII</td><td>Concurrency</td><td>Scale out via processes</td><td>More replicas, HPA</td></tr>
+<tr><td>IX</td><td>Disposability</td><td>Fast startup, graceful shutdown</td><td><code>server.shutdown=graceful</code> (default since Boot 3.4), handle SIGTERM, CDS/AOT for startup</td></tr>
+<tr><td>X</td><td>Dev/prod parity</td><td>Keep environments similar</td><td>Testcontainers, Docker Compose support, same image everywhere</td></tr>
+<tr><td>XI</td><td>Logs</td><td>Treat logs as event streams to stdout</td><td>Log to console, platform collects</td></tr>
+<tr><td>XII</td><td>Admin processes</td><td>Run one-off tasks as separate processes</td><td>Kubernetes Jobs, Flyway migrations</td></tr>
+</table>
+
+<h2 id="spring-cloud">Spring Cloud ecosystem <span class="lvl l3">Deep dive</span></h2>
+<p>Spring Cloud is a set of projects that implement the plumbing above for Spring Boot. Release trains are named by year: 2025.0 (Northfields) for Boot 3.5, 2025.1 (Oakwood) for Boot 4.0. Import the BOM (Bill of Materials) <code>spring-cloud-dependencies</code> and pick starters.</p>
+<table>
+<tr><th>Project</th><th>Purpose</th><th>On Kubernetes?</th></tr>
+<tr><td>Spring Cloud Gateway</td><td>API gateway (WebFlux or WebMvc flavor)</td><td>Yes, or use an Ingress/Gateway API controller</td></tr>
+<tr><td>Spring Cloud Config</td><td>Central externalized config from Git/Vault</td><td>Optional; ConfigMaps often enough</td></tr>
+<tr><td>Spring Cloud Netflix Eureka</td><td>Service registry, client-side discovery</td><td>Usually not needed (K8s Services)</td></tr>
+<tr><td>Spring Cloud LoadBalancer</td><td>Client-side load balancing over discovered instances</td><td>Rarely</td></tr>
+<tr><td>Spring Cloud OpenFeign</td><td>Declarative HTTP clients</td><td>Feature-complete; prefer HTTP interface clients</td></tr>
+<tr><td>Spring Cloud Circuit Breaker</td><td>Abstraction over Resilience4j</td><td>Yes (<a href="resilience.html">Resilience</a>)</td></tr>
+<tr><td>Spring Cloud Stream</td><td>Messaging with binders (Kafka, RabbitMQ, Pub/Sub…)</td><td>Yes</td></tr>
+<tr><td>Spring Cloud Kubernetes</td><td>Discovery and config from K8s API</td><td>Yes, optional</td></tr>
+<tr><td>Spring Cloud Contract</td><td>Contract testing</td><td>Yes</td></tr>
+</table>
+<h3>Spring Cloud Gateway</h3>
+<p>Since release train 2025.0 (Gateway 4.3) the starters are <code>spring-cloud-starter-gateway-server-webflux</code> (reactive, Netty) and <code>spring-cloud-starter-gateway-server-webmvc</code> (servlet, works with virtual threads), and properties moved under <code>spring.cloud.gateway.server.webflux.*</code>; older names are deprecated.</p>
+<pre><code class="language-yaml">spring:
+  cloud:
+    gateway:
+      server:
+        webflux:
+          routes:
+            - id: orders
+              uri: http://order-service:8080      # K8s Service DNS name
+              predicates:
+                - Path=/api/orders/**
+              filters:
+                - StripPrefix=1                    # /api/orders/1 -> /orders/1
+                - name: RequestRateLimiter         # Redis token bucket
+                  args:
+                    redis-rate-limiter.replenishRate: 10
+                    redis-rate-limiter.burstCapacity: 20</code></pre>
+<h3>OpenFeign vs HTTP interface clients</h3>
+<p>Both let you declare an interface and get an HTTP client generated. Spring Cloud OpenFeign is <b>feature-complete</b> (maintenance only) because Spring Framework 6 introduced its own <b>HTTP interface clients</b> on top of <code>RestClient</code> or <code>WebClient</code>. Spring Framework 7 / Boot 4 add <code>@ImportHttpServices</code> to register groups of them with less boilerplate.</p>
+<div class="grid2">
+<div class="card"><h4>OpenFeign (legacy choice)</h4>
+<pre><code class="language-java">@FeignClient(name = "catalog", url = "${catalog.url}")
+interface CatalogClient {
+    @GetMapping("/products/{id}")
+    ProductDto get(@PathVariable("id") long id);
+}
+// + @EnableFeignClients on a config class</code></pre></div>
+<div class="card"><h4>HTTP interface client (preferred)</h4>
+<pre><code class="language-java">@HttpExchange("/products")
+interface CatalogClient {
+    @GetExchange("/{id}")
+    ProductDto get(@PathVariable long id);
+}
+
+@Bean
+CatalogClient catalogClient(RestClient.Builder b) {
+    RestClient rc = b.baseUrl("http://catalog:8080").build();
+    return HttpServiceProxyFactory
+        .builderFor(RestClientAdapter.create(rc))
+        .build().createClient(CatalogClient.class);
+}</code></pre></div>
+</div>
+<h3>Spring Cloud Stream (functional style)</h3>
+<p>You write plain <code>java.util.function</code> beans; the binder connects them to Kafka topics or RabbitMQ exchanges by configuration, so the same code runs on either broker.</p>
+<pre><code class="language-java">@Bean
+Function&lt;OrderPlaced, ShipmentRequested&gt; planShipment() {   // in: orders, out: shipments
+    return order -&gt; new ShipmentRequested(order.orderId(), order.address());
+}</code></pre>
+<pre><code class="language-yaml">spring:
+  cloud:
+    function:
+      definition: planShipment
+    stream:
+      bindings:
+        planShipment-in-0:  { destination: orders,    group: shipping }
+        planShipment-out-0: { destination: shipments }</code></pre>
+<p>More messaging details (binders, retries, DLQs) in <a href="arch-messaging.html#spring">Messaging</a>.</p>
+
+<h2 id="questions">Interview questions <span class="lvl l3">Deep dive</span></h2>
+<details class="qa"><summary><span class="qn">Q1</span>When would you NOT use microservices?</summary><div class="ans">Small team, early product, unclear domain, or no automation/observability in place. The coordination cost of a distributed system outweighs benefits that are mostly organizational. A modular monolith gives clean boundaries now and an easy extraction path later.</div></details>
+<details class="qa"><summary><span class="qn">Q2</span>How do you decide service boundaries?</summary><div class="ans">Along bounded contexts and business capabilities, found through domain conversations or event storming. Check for high cohesion inside and low coupling between (few sync calls, few shared changes), and that one team can own each service. Avoid splitting by technical layer (a "database service").</div></details>
+<details class="qa"><summary><span class="qn">Q3</span>Entity vs value object vs aggregate?</summary><div class="ans">An entity has a persistent identity (Order #42 stays #42). A value object is defined by its values and immutable (Money, Address), ideal as a Java record. An aggregate is a consistency boundary: a root entity plus its parts, modified only through the root, saved in one transaction.</div></details>
+<details class="qa"><summary><span class="qn">Q4</span>Why database per service? How do you query across services then?</summary><div class="ans">So services can change schemas and deploy independently and cannot couple through tables. Cross-service queries use API composition, locally replicated data fed by events, or CQRS read models. Accept eventual consistency for those views.</div></details>
+<details class="qa"><summary><span class="qn">Q5</span>What does an API gateway do, and what should it not do?</summary><div class="ans">Single entry point: routing, TLS, authentication, rate limiting, CORS, request shaping, canary routing. It should not contain business logic or become a shared code bottleneck; per-client BFFs owned by frontend teams help.</div></details>
+<details class="qa"><summary><span class="qn">Q6</span>Do you need Eureka on Kubernetes?</summary><div class="ans">Usually not. Kubernetes Services provide stable DNS names and load balancing over ready pods. Eureka/Consul are useful outside Kubernetes or across clusters/VMs.</div></details>
+<details class="qa"><summary><span class="qn">Q7</span>What is contract testing and why use it?</summary><div class="ans">Each consumer records what it expects from a provider (request + response shape); the provider's build verifies it still satisfies every consumer's contract. It catches breaking API changes early and quickly, replacing most slow, flaky end-to-end tests. Tools: Pact, Spring Cloud Contract.</div></details>
+<details class="qa"><summary><span class="qn">Q8</span>Feign or HTTP interface clients for a new Spring Boot 4 service?</summary><div class="ans">HTTP interface clients (<code>@HttpExchange</code> on top of <code>RestClient</code>), registered with <code>@ImportHttpServices</code> or <code>HttpServiceProxyFactory</code>. OpenFeign is feature-complete and adds a dependency; the built-in option is supported by Spring Framework itself and works with RestClient interceptors, observability and virtual threads.</div></details>
+<details class="qa"><summary><span class="qn">Q9</span>Name three twelve-factor principles and how Spring Boot supports them.</summary><div class="ans">Config in the environment (relaxed binding of env vars to properties), port binding (embedded server), disposability (graceful shutdown, fast startup with AOT/CDS), logs as streams (console logging, structured logging since 3.4), backing services as attached resources (URLs in config).</div></details>
+
+<h2 id="sources">Sources and further reading</h2>
+<ul class="sources">
+<li><a href="https://microservices.io/patterns/microservices.html">microservices.io: Microservice architecture pattern</a> and <a href="https://microservices.io/patterns/decomposition/decompose-by-subdomain.html">Decompose by subdomain</a></li>
+<li><a href="https://martinfowler.com/articles/microservices.html">Martin Fowler and James Lewis: Microservices</a></li>
+<li><a href="https://martinfowler.com/bliki/MonolithFirst.html">Martin Fowler: MonolithFirst</a>, <a href="https://martinfowler.com/bliki/BoundedContext.html">BoundedContext</a>, <a href="https://martinfowler.com/bliki/DDD_Aggregate.html">DDD Aggregate</a></li>
+<li><a href="https://12factor.net/">The Twelve-Factor App</a></li>
+<li><a href="https://docs.spring.io/spring-cloud-gateway/reference/">Spring Cloud Gateway reference</a></li>
+<li><a href="https://docs.spring.io/spring-cloud-openfeign/reference/">Spring Cloud OpenFeign reference (feature-complete note)</a></li>
+<li><a href="https://docs.spring.io/spring-framework/reference/integration/rest-clients.html#rest-http-interface">Spring Framework: HTTP interface clients</a></li>
+<li><a href="https://docs.spring.io/spring-cloud-stream/reference/">Spring Cloud Stream reference</a></li>
+<li><a href="https://docs.spring.io/spring-cloud-contract/reference/">Spring Cloud Contract reference</a></li>
+<li><a href="https://docs.spring.io/spring-modulith/reference/">Spring Modulith reference</a></li>
+<li><a href="https://www.baeldung.com/spring-cloud-gateway">Baeldung: Introduction to Spring Cloud Gateway</a></li>
+<li><a href="https://docs.pact.io/">Pact documentation</a></li>
+</ul>
+</main>
+</body>
+</html>

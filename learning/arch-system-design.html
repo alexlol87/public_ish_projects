@@ -1,0 +1,588 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System design</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"></script>
+<script src="assets/site.js"></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs></svg>
+<main>
+<h1>System design</h1>
+<p class="lead">How to approach a system design problem (in an interview or at work), the numbers you estimate with, and the building blocks every design is made of: load balancers, replicas, shards, caches, queues, ID generators and rate limiters. Two full worked examples at the end. After this page you can sketch a credible design on a whiteboard in 45 minutes and defend each box.</p>
+<div class="tldr"><b>In 30 seconds</b><ul>
+<li>Start with <b>requirements</b> and <b>numbers</b> (users, QPS, storage), not with boxes. The numbers tell you whether you need one database or fifty.</li>
+<li>Scale by making app servers <b>stateless</b> and putting a <b>load balancer</b> in front. The hard part is always the <b>data</b>: replicate it for reads and availability, partition (shard) it for writes and size.</li>
+<li>In a network partition you choose <b>consistency or availability</b> (CAP). Even without one you trade <b>latency against consistency</b> (PACELC).</li>
+<li><b>Caches</b> and <b>CDNs</b> remove load, <b>queues</b> absorb spikes, <b>rate limiters</b> protect you from abuse.</li>
+<li>Every design is a set of trade-offs. Say them out loud: "I chose X, which costs Y, and I accept that because Z."</li>
+</ul></div>
+
+<h2 id="approach">How to approach a design problem <span class="lvl l1">Basics</span></h2>
+<p>A system design question is deliberately vague ("design Twitter"). Like an architect who asks "how many people live in the house?" before drawing walls, you first pin down what is being built and for how many people, then draw the simplest thing that works, then make it survive scale and failure.</p>
+<pre class="mermaid">
+flowchart LR
+  R["1. Requirements (functional + non-functional)"] --> E["2. Estimates (QPS, storage, bandwidth)"]
+  E --> A["3. API"]
+  A --> D["4. Data model"]
+  D --> H["5. High-level design"]
+  H --> DD["6. Deep dives"]
+  DD --> B["7. Bottlenecks, failures, trade-offs"]
+</pre>
+<table>
+<tr><th>Step</th><th>What you do</th><th>Time (45 min interview)</th></tr>
+<tr><td>1. Requirements</td><td><b>Functional</b>: what the user can do ("shorten a URL, be redirected"). <b>Non-functional (NFRs)</b>: scale, latency, availability, consistency, durability, security. Agree what is out of scope.</td><td>5 min</td></tr>
+<tr><td>2. Estimates</td><td>Daily active users (DAU) → requests per second (QPS, queries per second), read/write ratio, storage per year, bandwidth. Rough is fine.</td><td>5 min</td></tr>
+<tr><td>3. API</td><td>A few endpoints with method, path, request, response. See <a href="api-design.html">API design</a>.</td><td>3 min</td></tr>
+<tr><td>4. Data model</td><td>Entities, keys, access patterns. The access pattern (how you read) decides the database.</td><td>5 min</td></tr>
+<tr><td>5. High-level design</td><td>Boxes and arrows: clients, load balancer, services, databases, cache, queue. Walk one request through it.</td><td>10 min</td></tr>
+<tr><td>6. Deep dives</td><td>The 1–2 hardest parts: ID generation, hot keys, fan-out, consistency, sharding key.</td><td>12 min</td></tr>
+<tr><td>7. Bottlenecks</td><td>Single points of failure (SPOF), what happens when X dies, monitoring, what you would do with 10× traffic.</td><td>5 min</td></tr>
+</table>
+<div class="callout ok"><b class="t">Talk in trade-offs</b>There is no correct design, only defended ones. Interviewers score how you reason: "Write-heavy and we can tolerate stale reads for a few seconds, so I'd use Cassandra with eventual consistency rather than a single Postgres primary."</div>
+<div class="callout warn"><b class="t">Common mistakes</b>Jumping to Kafka and Kubernetes before knowing the load; designing for 1 billion users when the requirement was 10,000; never mentioning failure; not writing down numbers; going silent while thinking.</div>
+
+<h2 id="numbers">Back-of-the-envelope numbers <span class="lvl l1">Basics</span></h2>
+<p>You do not need exact values, only the <b>order of magnitude</b>: is it nanoseconds, microseconds or milliseconds? Is it gigabytes or petabytes? A few memorized numbers let you do this in your head.</p>
+<h3>Latency numbers every programmer should know (rounded)</h3>
+<table>
+<tr><th>Operation</th><th>Time</th><th>Feels like (if 1 ns = 1 s)</th></tr>
+<tr><td>L1 CPU cache reference</td><td>~1 ns</td><td>1 second</td></tr>
+<tr><td>L2 cache reference</td><td>~4 ns</td><td>4 seconds</td></tr>
+<tr><td>Main memory (RAM) reference</td><td>~100 ns</td><td>1.5 minutes</td></tr>
+<tr><td>Read 1 MB sequentially from RAM</td><td>~10–50 µs</td><td>half a day</td></tr>
+<tr><td>SSD random read (4 KB)</td><td>~20–100 µs</td><td>1 day</td></tr>
+<tr><td>Round trip inside one data center</td><td>~0.5 ms</td><td>6 days</td></tr>
+<tr><td>Read 1 MB sequentially from SSD</td><td>~0.5–1 ms</td><td>1–2 weeks</td></tr>
+<tr><td>Spinning disk seek</td><td>~5–10 ms</td><td>4 months</td></tr>
+<tr><td>Round trip Europe ↔ US West</td><td>~150 ms</td><td>5 years</td></tr>
+</table>
+<p>Takeaways: memory is ~100× faster than SSD, a network hop inside a data center costs about as much as 5,000 RAM reads, and a cross-continent call is ~300× a local network call. That is why caches are close to the app and why chatty cross-region calls kill latency.</p>
+
+<h3>Throughput and size cheat sheet</h3>
+<div class="grid2">
+<div class="card"><h4>Time</h4><ul>
+<li>1 day ≈ 86,400 s ≈ <b>10<sup>5</sup> s</b></li>
+<li>1 month ≈ 2.5 × 10<sup>6</sup> s</li>
+<li>1 year ≈ 3 × 10<sup>7</sup> s</li>
+<li>1 M requests/day ≈ <b>12 QPS</b></li>
+<li>100 M requests/day ≈ 1,200 QPS</li>
+<li>Peak ≈ 2–3× average</li>
+</ul></div>
+<div class="card"><h4>Size and capacity</h4><ul>
+<li>KB 10<sup>3</sup>, MB 10<sup>6</sup>, GB 10<sup>9</sup>, TB 10<sup>12</sup>, PB 10<sup>15</sup></li>
+<li>One Spring Boot instance: ~1–5k simple req/s</li>
+<li>One Postgres primary: ~5–20k simple writes/s, more reads</li>
+<li>One Redis node: ~100k ops/s</li>
+<li>One Kafka broker: tens to hundreds of MB/s</li>
+</ul></div>
+</div>
+<h3>Worked estimate</h3>
+<p>"A photo app with 10 M DAU, each user uploads 2 photos/day of 500 KB and views 50 photos/day."</p>
+<pre><code class="language-bash">writes: 10M × 2 / 10^5 s       = 200 uploads/s   (peak ~600/s)
+reads:  10M × 50 / 10^5 s      = 5,000 views/s   (peak ~15k/s) → read-heavy 25:1
+storage/day: 20M × 500 KB      = 10 TB/day
+storage/5 years: 10 TB × 1,800 ≈ 18 PB           → object storage (S3/GCS), not a database
+egress: 5,000/s × 500 KB       = 2.5 GB/s         → you need a CDN</code></pre>
+<div class="callout"><b class="t">What the numbers decide</b>200 writes/s fits one relational database for metadata. 18 PB of blobs does not fit any database: put the bytes in object storage and only the metadata (id, owner, URL) in the DB. 2.5 GB/s of egress means a CDN (Content Delivery Network) in front.</div>
+
+<h2 id="scaling">Scalability: vertical, horizontal, stateless <span class="lvl l1">Basics</span></h2>
+<p><b>Vertical scaling</b> (scale up) = buy a bigger machine. <b>Horizontal scaling</b> (scale out) = add more machines. A bigger kitchen vs. opening more restaurants: the first is simple until you hit the biggest oven money can buy; the second scales without limit but needs coordination.</p>
+<div class="grid2">
+<div class="card"><h4>Vertical (scale up)</h4><ul>
+<li>No code changes, no distributed problems.</li>
+<li>Hard ceiling (largest instance), cost grows faster than capacity.</li>
+<li>Still a single point of failure.</li>
+<li>Great first step for databases.</li></ul></div>
+<div class="card"><h4>Horizontal (scale out)</h4><ul>
+<li>Near-linear capacity, survives node loss.</li>
+<li>Requires <b>stateless</b> servers or partitioned state.</li>
+<li>Adds load balancing, discovery, consistency issues.</li>
+<li>The default for app tiers.</li></ul></div>
+</div>
+<h3>Stateless servers</h3>
+<p>A server is <b>stateless</b> when any instance can handle any request because nothing about the user lives in that instance's memory. State (sessions, uploads, carts) moves to a shared store: a database, Redis, object storage, or the client itself (a token).</p>
+<pre class="mermaid">
+flowchart LR
+  C[Clients] --> LB[Load balancer]
+  LB --> A1[App 1]
+  LB --> A2[App 2]
+  LB --> A3[App 3]
+  A1 --> R[("Redis: sessions, cache")]
+  A2 --> R
+  A3 --> R
+  A1 --> DB[("Database")]
+  A2 --> DB
+  A3 --> DB
+</pre>
+<div class="callout warn"><b class="t">Hidden state in a Spring app</b>HTTP sessions in Tomcat memory, files written to local disk, in-memory caches that must be consistent, <code>@Scheduled</code> jobs that would run on every instance (use ShedLock or a single scheduler), WebSocket connections pinned to one node. Each one breaks horizontal scaling until you externalize it.</div>
+
+<h2 id="lb">Load balancing <span class="lvl l1">Basics</span></h2>
+<p>A load balancer (LB) is the receptionist that sends each visitor to a free desk. It spreads traffic, removes unhealthy servers (health checks), and gives clients one stable address.</p>
+<table>
+<tr><th></th><th>L4 (transport layer)</th><th>L7 (application layer)</th></tr>
+<tr><td>Sees</td><td>IP addresses and TCP/UDP ports only</td><td>Full HTTP: path, headers, cookies, host</td></tr>
+<tr><td>Can do</td><td>Forward connections, very fast, protocol agnostic</td><td>Route <code>/api/*</code> vs <code>/static/*</code>, TLS termination, header rewrite, retries, auth, A/B routing</td></tr>
+<tr><td>Cost</td><td>Cheap, millions of connections</td><td>More CPU (parses every request)</td></tr>
+<tr><td>Examples</td><td>AWS NLB, GCP passthrough Network LB, Kubernetes Service (kube-proxy)</td><td>NGINX, Envoy, HAProxy (http mode), AWS ALB, GCP Application LB, Spring Cloud Gateway</td></tr>
+</table>
+<p>"L4" and "L7" refer to layers of the OSI (Open Systems Interconnection) model. TLS (Transport Layer Security) is covered in <a href="net-http-tls.html">HTTP and TLS</a>.</p>
+<h3>Algorithms</h3>
+<table>
+<tr><th>Algorithm</th><th>How</th><th>Good for</th></tr>
+<tr><td>Round robin</td><td>1, 2, 3, 1, 2, 3…</td><td>Identical servers, similar requests</td></tr>
+<tr><td>Weighted round robin</td><td>Bigger servers get more turns</td><td>Mixed instance sizes, canary (5% to new version)</td></tr>
+<tr><td>Least connections / least outstanding requests</td><td>Pick the server with the fewest in-flight requests</td><td>Requests with very different durations</td></tr>
+<tr><td>Power of two choices</td><td>Pick 2 random servers, use the less loaded</td><td>Large fleets; nearly as good as least-connections, no global state</td></tr>
+<tr><td>IP hash / consistent hash</td><td>Hash of client IP or a key picks the server</td><td>Stickiness, cache locality (same user → same cache)</td></tr>
+</table>
+<div class="callout"><b class="t">Sticky sessions</b>Routing a user always to the same server (by cookie) makes in-memory sessions work, but load becomes uneven and a server crash logs those users out. Prefer stateless servers; use stickiness only for things like WebSockets.</div>
+<p>The load balancer itself must not be a single point of failure: managed cloud LBs are redundant; self-hosted ones run as an active/passive pair with a floating IP, and DNS (Domain Name System) can spread traffic across regions.</p>
+
+<h2 id="webarch">Web application architecture <span class="lvl l1">Basics</span></h2>
+<p>Before distributed systems, know the classic shapes of a web app: where the HTML is built and where the user's login state lives.</p>
+<h3>Monolith, 3-tier</h3>
+<pre class="mermaid">
+flowchart LR
+  B[Browser] -->|HTTP| P["Presentation tier (web/controllers)"]
+  P --> L["Logic tier (services)"]
+  L --> D[("Data tier (database)")]
+</pre>
+<p>One deployable (a Spring Boot JAR) contains controllers, services and repositories; the database is separate. Simple, fast to build, easy to test and debug. Most systems should start here. See <a href="arch-microservices.html">Microservices</a> for when to split.</p>
+<h3>Where is the HTML made?</h3>
+<table>
+<tr><th>Style</th><th>How</th><th>Pros</th><th>Cons</th></tr>
+<tr><td><b>SSR</b> (Server-Side Rendering), classic</td><td>Server builds full HTML per request (Thymeleaf, JSP)</td><td>Fast first paint, SEO (Search Engine Optimization) friendly, simple</td><td>Full page reloads, less interactive</td></tr>
+<tr><td><b>SPA</b> (Single-Page Application) + API</td><td>Browser downloads a JS app (React, Angular, Vue) once, then calls a JSON API</td><td>Rich interactivity, API reusable by mobile apps, frontend/backend teams decoupled</td><td>Large JS bundle, slower first paint, SEO harder, CORS and token handling</td></tr>
+<tr><td>Modern SSR / hybrid</td><td>Next.js, Nuxt, Angular SSR: render on server, then "hydrate" into an SPA</td><td>Fast first paint and interactivity</td><td>More moving parts (a Node server)</td></tr>
+<tr><td>Server-driven partials</td><td>HTMX, Hotwire: server returns HTML fragments</td><td>Interactivity with little JS</td><td>Less suited to offline/very rich UIs</td></tr>
+</table>
+<pre class="mermaid">
+sequenceDiagram
+  participant B as Browser
+  participant CDN
+  participant API as Spring Boot API
+  B->>CDN: GET /index.html and app.js
+  CDN-->>B: static SPA bundle (cached)
+  B->>API: GET /api/orders (Authorization Bearer token)
+  API-->>B: 200 JSON
+  B->>B: render in JavaScript
+</pre>
+<h3>Sessions vs tokens</h3>
+<div class="grid2">
+<div class="card"><h4>Server-side session</h4>
+<p>After login the server stores <code>{sessionId → user}</code> and sends a <code>JSESSIONID</code> cookie. Each request carries the cookie; the server looks it up.</p>
+<ul><li>Easy logout/revocation (delete the session).</li><li>Needs a shared store (Spring Session + Redis) to stay stateless.</li><li>Cookies need CSRF (Cross-Site Request Forgery) protection.</li></ul></div>
+<div class="card"><h4>Token (e.g. JWT)</h4>
+<p>After login the server signs a token with the user's claims (JWT, JSON Web Token). The client sends <code>Authorization: Bearer …</code>; the server only verifies the signature.</p>
+<ul><li>No server lookup: truly stateless, works across services.</li><li>Hard to revoke before expiry: keep access tokens short (5–15 min) with refresh tokens.</li><li>Don't store in <code>localStorage</code> if XSS (Cross-Site Scripting) is a risk.</li></ul></div>
+</div>
+<p>A common modern compromise for browser SPAs is the <b>BFF</b> (Backend For Frontend): the browser holds only an HttpOnly session cookie to a small backend, which holds the OAuth tokens and calls APIs. Details in <a href="net-crypto-tokens.html">Crypto and tokens</a>, <a href="net-auth.html">Authentication</a> and <a href="spring-security.html">Spring Security</a>.</p>
+
+<h2 id="cap">CAP and PACELC <span class="lvl l2">How it works</span></h2>
+<p>When the network between two copies of your data breaks, you must either refuse requests (stay <b>consistent</b>) or answer with possibly stale data (stay <b>available</b>). That is CAP. PACELC adds: even when the network is fine, keeping copies in sync costs <b>latency</b>.</p>
+<ul>
+<li><b>C</b>onsistency (here: linearizability): every read sees the latest write.</li>
+<li><b>A</b>vailability: every request to a non-failed node gets a (non-error) response.</li>
+<li><b>P</b>artition tolerance: the system keeps working while messages between nodes are lost.</li>
+</ul>
+<p>Partitions <em>will</em> happen in any distributed system, so "P" is not optional. The real choice is <b>CP or AP during a partition</b>.</p>
+<pre class="mermaid">
+flowchart TB
+  P{"Network partition?"} -->|"yes (P)"| PA["Choose A: answer, maybe stale (AP)"]
+  P -->|"yes (P)"| PC["Choose C: reject or wait (CP)"]
+  P -->|"no, Else (E)"| EL["Choose L: low latency, async replicas"]
+  P -->|"no, Else (E)"| EC["Choose C: wait for replicas to confirm"]
+</pre>
+<table>
+<tr><th>System</th><th>PACELC class</th><th>Meaning</th></tr>
+<tr><td>Cassandra, DynamoDB (default)</td><td>PA/EL</td><td>Stays available, favors latency; tunable per query</td></tr>
+<tr><td>Single-primary Postgres with sync replicas, etcd, ZooKeeper</td><td>PC/EC</td><td>Refuses writes without quorum, waits for replicas</td></tr>
+<tr><td>MongoDB (majority writes)</td><td>PC/EC (roughly)</td><td>Primary-based; tunable read/write concerns</td></tr>
+<tr><td>Spanner, CockroachDB</td><td>PC/EC</td><td>Consistent everywhere, pays with commit latency</td></tr>
+</table>
+<p>The CAP interview answer is in <a href="q-distributed.html">Distributed Q&amp;A</a>; here is what to do with it: decide <b>per feature</b>. Bank balance: CP. Like counter, product catalogue, timeline: AP is fine.</p>
+
+<h2 id="consistency">Consistency models <span class="lvl l2">How it works</span></h2>
+<p>A consistency model is the promise a data store makes about what a read can return after writes. Stronger promises are easier to program against and cost more latency and availability.</p>
+<table>
+<tr><th>Model (strongest first)</th><th>Promise</th><th>Example</th></tr>
+<tr><td>Linearizable (strong)</td><td>Behaves like one copy; once a write returns, everyone sees it</td><td>etcd, Spanner, single Postgres primary</td></tr>
+<tr><td>Sequential</td><td>All see the same order of operations, maybe lagging</td><td>ZooKeeper (for reads)</td></tr>
+<tr><td>Causal</td><td>If B depends on A (reply to a post), everyone sees A before B</td><td>MongoDB causal sessions</td></tr>
+<tr><td>Read-your-writes</td><td>You see your own writes; others may not yet</td><td>Read from primary after own update; sticky reads</td></tr>
+<tr><td>Monotonic reads</td><td>You never see time go backwards (newer, then older)</td><td>Pin a user to one replica</td></tr>
+<tr><td>Eventual</td><td>If writes stop, all replicas converge… eventually</td><td>DNS, Cassandra ONE, async replicas, caches</td></tr>
+</table>
+<div class="callout"><b class="t">Quorums</b>With N replicas, write to W and read from R. If <b>R + W &gt; N</b>, every read overlaps at least one replica that has the latest write. Cassandra with N=3, W=QUORUM(2), R=QUORUM(2) gives read-your-writes; W=1, R=1 is fast and eventual.</div>
+<p>Transaction isolation levels (read committed, repeatable read, serializable) are a different axis about concurrent transactions in one database; see <a href="sql-basics.html">SQL basics</a> and <a href="postgresql.html">PostgreSQL</a>.</p>
+
+<h2 id="replication">Replication <span class="lvl l2">How it works</span></h2>
+<p>Replication keeps copies of the same data on several machines: for <b>availability</b> (one dies, another serves), <b>read scaling</b> (spread reads), and <b>latency</b> (a copy near the user).</p>
+<table>
+<tr><th>Topology</th><th>How</th><th>Trade-off</th></tr>
+<tr><td>Single leader (primary/replica)</td><td>All writes go to the leader, which streams changes to followers</td><td>Simple, no write conflicts; writes limited to one node; failover needed</td></tr>
+<tr><td>Multi-leader</td><td>Several nodes accept writes (often one per region) and sync</td><td>Local writes everywhere; <b>conflicts</b> need resolution (last-write-wins, CRDTs)</td></tr>
+<tr><td>Leaderless</td><td>Client writes to several replicas, quorum reads (Dynamo style)</td><td>Highly available; read repair, tunable consistency</td></tr>
+</table>
+<div class="grid2">
+<div class="card"><h4>Synchronous</h4><p>Leader waits for the follower before confirming. No data loss on failover, but slower and a dead follower blocks writes. Usually "semi-sync": wait for one of N.</p></div>
+<div class="card"><h4>Asynchronous</h4><p>Leader confirms immediately. Fast, but followers <b>lag</b> (replication lag) and a failover can lose the last writes. Reads from replicas can be stale.</p></div>
+</div>
+<pre class="mermaid">
+sequenceDiagram
+  participant U as User
+  participant P as Primary
+  participant R as Replica
+  U->>P: UPDATE profile name
+  P-->>U: OK
+  P--)R: replicate (async, 200 ms later)
+  U->>R: GET profile (load-balanced to replica)
+  R-->>U: old name (stale read)
+</pre>
+<p>Fixes for this "I just saved and it's gone" bug: read your own recent writes from the primary, or route reads for a user to the primary for a few seconds after a write. In Spring you can route read-only transactions to replicas with an <code>AbstractRoutingDataSource</code> keyed on <code>TransactionSynchronizationManager.isCurrentTransactionReadOnly()</code>.</p>
+
+<h2 id="sharding">Partitioning (sharding) and consistent hashing <span class="lvl l2">How it works</span></h2>
+<p>Replication copies all data everywhere; <b>partitioning</b> splits the data so each node owns a slice. Needed when the data or the write rate no longer fits one machine. Like splitting a phone book into A–F, G–M, N–Z volumes.</p>
+<table>
+<tr><th>Strategy</th><th>How</th><th>Pros</th><th>Cons</th></tr>
+<tr><td>Range</td><td>Key ranges per shard (A–F, G–M…; or by date)</td><td>Efficient range scans</td><td>Hot spots (all of today's writes hit one shard)</td></tr>
+<tr><td>Hash (mod N)</td><td><code>shard = hash(key) % N</code></td><td>Even spread</td><td>Changing N moves almost every key</td></tr>
+<tr><td>Consistent hashing</td><td>Keys and nodes on a ring; key goes to next node clockwise</td><td>Adding a node moves only ~1/N of keys</td><td>No range scans; needs virtual nodes for balance</td></tr>
+<tr><td>Directory / lookup</td><td>A table maps key → shard</td><td>Fully flexible, easy rebalancing</td><td>The directory is another critical service</td></tr>
+</table>
+<h3>Consistent hashing</h3>
+<figure>
+<svg viewBox="0 0 720 320" role="img" aria-label="Hash ring with three nodes and keys assigned to the next node clockwise">
+  <circle class="line" cx="200" cy="160" r="120"/>
+  <text x="200" y="22" text-anchor="middle" font-size="12" class="muted">0 / 2^32</text>
+  <!-- nodes -->
+  <rect class="box2" x="176" y="26" width="48" height="26" rx="6"/><text x="200" y="44" text-anchor="middle" font-weight="700">A</text>
+  <rect class="box2" x="280" y="218" width="48" height="26" rx="6"/><text x="304" y="236" text-anchor="middle" font-weight="700">B</text>
+  <rect class="box2" x="72" y="218" width="48" height="26" rx="6"/><text x="96" y="236" text-anchor="middle" font-weight="700">C</text>
+  <!-- keys -->
+  <circle class="box4" cx="304" cy="100" r="9"/><text x="322" y="96" font-size="13">k1 → B</text>
+  <circle class="box4" cx="320" cy="170" r="9"/><text x="338" y="174" font-size="13">k2 → B</text>
+  <circle class="box4" cx="200" cy="280" r="9"/><text x="200" y="305" text-anchor="middle" font-size="13">k3 → C</text>
+  <circle class="box4" cx="86" cy="120" r="9"/><text x="10" y="104" font-size="13">k4 → A</text>
+  <path class="dash" d="M312,108 Q330,140 320,160" marker-end="url(#ah)"/>
+  <text x="200" y="165" text-anchor="middle" font-size="13" class="muted">clockwise</text>
+  <!-- right side: adding node D -->
+  <text x="420" y="40" font-weight="700">Add node D between A and B</text>
+  <rect class="box3" x="420" y="60" width="280" height="44" rx="8"/><text x="560" y="87" text-anchor="middle" font-size="13">only keys between A and D move (k1 → D)</text>
+  <rect class="box" x="420" y="120" width="280" height="44" rx="8"/><text x="560" y="147" text-anchor="middle" font-size="13">k2, k3, k4 stay where they are</text>
+  <text x="420" y="200" font-weight="700">Virtual nodes</text>
+  <rect class="box" x="420" y="214" width="280" height="62" rx="8"/><text x="560" y="238" text-anchor="middle" font-size="13">each node placed ~100–200 times on the ring</text><text x="560" y="258" text-anchor="middle" font-size="13">→ even load, smooth rebalancing</text>
+</svg>
+<figcaption>Hash nodes and keys onto the same ring. A key belongs to the first node clockwise. Adding or removing a node only affects its neighbor's range. Used by Cassandra, DynamoDB, Riak, many caches and load balancers.</figcaption>
+</figure>
+<h3>Choosing the shard key</h3>
+<ul>
+<li>It must appear in most queries (otherwise every query fans out to all shards: "scatter-gather").</li>
+<li>High cardinality and even distribution. <code>country</code> is bad (one huge shard); <code>user_id</code> is usually good.</li>
+<li>Keep related data together: shard orders by <code>customer_id</code> so "my orders" hits one shard.</li>
+<li>Watch out for <b>hot keys</b> (a celebrity's account). Mitigate by caching, or by salting the key (<code>key#0..9</code>) and merging on read.</li>
+</ul>
+<div class="callout warn"><b class="t">Sharding is a last resort for relational DBs</b>Cross-shard joins, transactions and unique constraints become your problem. First: indexes, query tuning, read replicas, caching, vertical scaling, partitioned tables (<a href="postgresql.html">PostgreSQL</a> declarative partitioning). Or pick a database that shards natively (Cassandra, DynamoDB, Spanner, CockroachDB, Citus).</div>
+
+<h2 id="caching">Caching layers and CDN <span class="lvl l2">How it works</span></h2>
+<p>A cache keeps a copy of expensive results close to where they are needed, like keeping the most-used tools on your desk instead of in the basement. A request can be served from many layers before it ever reaches the database.</p>
+<pre class="mermaid">
+flowchart LR
+  B["Browser cache (Cache-Control)"] --> CDN["CDN edge"]
+  CDN --> LB[Load balancer / reverse proxy cache]
+  LB --> APP["App: local cache (Caffeine)"]
+  APP --> RC[("Distributed cache (Redis)")]
+  RC --> DB[("Database (buffer pool)")]
+</pre>
+<table>
+<tr><th>Pattern</th><th>How</th><th>Use when</th></tr>
+<tr><td>Cache-aside (lazy)</td><td>App reads cache, on miss reads DB and fills cache</td><td>Default; Spring <code>@Cacheable</code></td></tr>
+<tr><td>Read-through</td><td>Cache itself loads from DB on miss</td><td>Cache library with loader (Caffeine <code>LoadingCache</code>)</td></tr>
+<tr><td>Write-through</td><td>Write to cache and DB synchronously</td><td>Reads right after writes must hit</td></tr>
+<tr><td>Write-behind</td><td>Write to cache, flush to DB asynchronously</td><td>Very high write rates, can tolerate loss</td></tr>
+</table>
+<p>Hard parts: <b>invalidation</b> (TTL plus evict on write), <b>stampede</b> (thousands of misses for one hot key at once: use locking or early refresh), and <b>consistency</b> between cache and DB. These are covered in depth in <a href="caching.html">Caching</a> and <a href="redis.html">Redis</a>.</p>
+<h3>CDN (Content Delivery Network)</h3>
+<p>A CDN is a worldwide network of edge servers that cache your content near users. A user in Tokyo gets <code>logo.png</code> from a Tokyo edge in 10 ms instead of your Frankfurt origin in 250 ms.</p>
+<ul>
+<li><b>Static assets</b>: JS, CSS, images, video. Use content-hashed file names (<code>app.3f9a1c.js</code>) and long <code>Cache-Control: max-age=31536000, immutable</code>.</li>
+<li><b>Dynamic content</b>: short TTLs, or <code>stale-while-revalidate</code>; CDNs also terminate TLS, absorb DDoS (Distributed Denial of Service) attacks and run edge functions.</li>
+<li><b>Pull</b> CDN (fetches from origin on first miss, the common case) vs <b>push</b> (you upload content).</li>
+</ul>
+
+<h2 id="databases">Choosing a database <span class="lvl l2">How it works</span></h2>
+<p>Start from your <b>access patterns</b>, not from fashion. A relational database is the safe default; reach for something else when a specific need (scale, shape of data, latency) demands it.</p>
+<table>
+<tr><th>Type</th><th>Examples</th><th>Strength</th><th>Choose when</th></tr>
+<tr><td>Relational (SQL)</td><td>PostgreSQL, MySQL, Oracle</td><td>ACID transactions, joins, constraints, ad-hoc queries</td><td>Default. Money, orders, anything with relationships and invariants</td></tr>
+<tr><td>Key-value</td><td>Redis, DynamoDB, Memcached</td><td>O(1) lookup by key, huge scale</td><td>Sessions, caches, carts, counters, simple lookups</td></tr>
+<tr><td>Document</td><td>MongoDB, Firestore, Couchbase</td><td>Flexible JSON documents, aggregate per document</td><td>Content with varying shape, data read as a whole</td></tr>
+<tr><td>Wide-column</td><td>Cassandra, ScyllaDB, Bigtable</td><td>Massive write throughput, linear scale-out</td><td>Time series, event logs, IoT, messages by user</td></tr>
+<tr><td>Search</td><td>Elasticsearch, OpenSearch</td><td>Full-text, relevance, facets</td><td>Product search, logs (as a secondary index, not system of record)</td></tr>
+<tr><td>Graph</td><td>Neo4j</td><td>Multi-hop relationship queries</td><td>Social graphs, recommendations, fraud rings</td></tr>
+<tr><td>NewSQL / distributed SQL</td><td>Spanner, CockroachDB, YugabyteDB</td><td>SQL + ACID + horizontal scale</td><td>Global relational data that outgrew one primary</td></tr>
+<tr><td>Object storage</td><td>S3, GCS (Google Cloud Storage)</td><td>Cheap, near-infinite blobs</td><td>Images, videos, backups, data lake files</td></tr>
+</table>
+<p>ACID = Atomicity, Consistency, Isolation, Durability. Deeper comparison in <a href="q-nosql-sql.html">NoSQL vs SQL Q&amp;A</a>. Real systems are <b>polyglot</b>: Postgres for orders, Redis for sessions, Elasticsearch for search, S3 for images, kept in sync via events.</p>
+
+<h2 id="ratelimit">Rate limiting algorithms <span class="lvl l3">Deep dive</span></h2>
+<p>A rate limiter caps how many requests a client may make per time window (e.g. 100/min per API key), protecting you from abuse, runaway scripts and noisy neighbors. Rejected requests get <code>429 Too Many Requests</code> with a <code>Retry-After</code> header.</p>
+<table>
+<tr><th>Algorithm</th><th>How</th><th>Bursts</th><th>Memory</th></tr>
+<tr><td><b>Token bucket</b></td><td>Bucket holds up to <i>B</i> tokens, refilled at rate <i>r</i>/s. Each request takes a token; empty → reject.</td><td>Allows bursts up to <i>B</i></td><td>2 numbers per key</td></tr>
+<tr><td><b>Leaky bucket</b></td><td>Requests enter a FIFO queue drained at fixed rate <i>r</i>; full queue → reject.</td><td>Smooths output to constant rate</td><td>Queue per key</td></tr>
+<tr><td>Fixed window counter</td><td>Count per calendar minute; reset at :00</td><td>2× burst at window edges</td><td>1 counter</td></tr>
+<tr><td>Sliding window log</td><td>Store timestamps of each request, count those in last 60 s</td><td>Exact</td><td>One entry per request (expensive)</td></tr>
+<tr><td><b>Sliding window counter</b></td><td>Weighted mix: <code>curr + prev × overlap%</code></td><td>Approximate, smooth</td><td>2 counters</td></tr>
+</table>
+<figure>
+<svg viewBox="0 0 720 200" role="img" aria-label="Token bucket: tokens refill at a steady rate, requests consume tokens">
+  <text x="90" y="24" text-anchor="middle" font-size="13">refill r tokens/s</text>
+  <path class="line" d="M90,32 L90,62" marker-end="url(#ah)"/>
+  <path class="line" d="M30,66 L30,180 L150,180 L150,66"/>
+  <circle class="box4" cx="60" cy="166" r="9"/><circle class="box4" cx="90" cy="166" r="9"/><circle class="box4" cx="120" cy="166" r="9"/>
+  <circle class="box4" cx="75" cy="146" r="9"/><circle class="box4" cx="105" cy="146" r="9"/>
+  <text x="90" y="120" text-anchor="middle" font-size="12" class="muted">capacity B</text>
+  <rect class="box" x="230" y="70" width="120" height="40" rx="8"/><text x="290" y="95" text-anchor="middle">request</text>
+  <path class="line" d="M350,90 L420,90" marker-end="url(#ah)"/>
+  <rect class="box2" x="420" y="40" width="140" height="40" rx="8"/><text x="490" y="65" text-anchor="middle">token? take it</text>
+  <rect class="box3" x="420" y="110" width="140" height="40" rx="8"/><text x="490" y="135" text-anchor="middle">no token: 429</text>
+  <path class="line" d="M560,60 L640,60" marker-end="url(#ah)"/><text x="680" y="65" text-anchor="middle">handle</text>
+  <path class="dash" d="M150,150 C200,150 200,90 230,90"/>
+</svg>
+<figcaption>Token bucket: a steady refill rate sets the long-term limit; the bucket size sets how big a burst is allowed. This is what most APIs (AWS, Stripe, Bucket4j, Resilience4j RateLimiter) use.</figcaption>
+</figure>
+<h3>Distributed rate limiter with Redis</h3>
+<p>With 10 app instances, a local counter allows 10× the limit. Keep the counter in Redis and update it atomically (a Lua script or <code>INCR</code> + <code>EXPIRE</code>):</p>
+<pre><code class="language-java">// Fixed window per API key and minute. Atomic because INCR is atomic in Redis.
+public boolean allow(String apiKey, int limitPerMinute) {
+    String key = "rl:" + apiKey + ":" + (System.currentTimeMillis() / 60_000);
+    Long count = redis.opsForValue().increment(key);        // StringRedisTemplate
+    if (count != null &amp;&amp; count == 1) {
+        redis.expire(key, Duration.ofSeconds(61));         // first hit sets the TTL
+    }
+    return count != null &amp;&amp; count &lt;= limitPerMinute;
+}</code></pre>
+<p>Libraries: <b>Bucket4j</b> (token bucket, with Redis/JCache backends), Resilience4j <code>RateLimiter</code> (per instance), Spring Cloud Gateway <code>RequestRateLimiter</code> filter (Redis token bucket). Where to put it: at the edge (API gateway, CDN/WAF) for per-client limits; inside services to protect a fragile dependency. See <a href="resilience.html">Resilience</a>.</p>
+
+<h2 id="ids">Unique ID generation <span class="lvl l3">Deep dive</span></h2>
+<p>A single database hands out IDs with an auto-increment sequence. With many shards or services you need IDs that are unique without asking a central server, and ideally sortable by time (so B-tree indexes stay compact).</p>
+<table>
+<tr><th>Option</th><th>Size</th><th>Sortable</th><th>Notes</th></tr>
+<tr><td>DB sequence / auto-increment</td><td>64-bit</td><td>Yes</td><td>Simple, but central; guessable; hard across shards (use step/offset per shard)</td></tr>
+<tr><td>UUIDv4 (random)</td><td>128-bit</td><td>No</td><td><code>UUID.randomUUID()</code>. No coordination. Random inserts fragment B-tree indexes</td></tr>
+<tr><td>UUIDv7 (time-ordered)</td><td>128-bit</td><td>Yes (ms)</td><td>RFC 9562 (2024): 48-bit Unix ms timestamp + random. Best default for new systems. PostgreSQL 18 has <code>uuidv7()</code></td></tr>
+<tr><td>Snowflake</td><td>64-bit</td><td>Yes</td><td>Twitter's scheme; fits in a <code>long</code>; needs unique worker IDs</td></tr>
+<tr><td>ULID</td><td>128-bit</td><td>Yes</td><td>Like UUIDv7, Crockford base32 text form</td></tr>
+</table>
+<figure>
+<svg viewBox="0 0 720 110" role="img" aria-label="Snowflake ID bit layout">
+  <rect class="box" x="10" y="20" width="20" height="40"/><text x="20" y="45" text-anchor="middle" font-size="11">0</text>
+  <rect class="box2" x="30" y="20" width="410" height="40"/><text x="235" y="45" text-anchor="middle">41 bits: milliseconds since custom epoch (~69 years)</text>
+  <rect class="box3" x="440" y="20" width="110" height="40"/><text x="495" y="45" text-anchor="middle">10 bits: worker</text>
+  <rect class="box4" x="550" y="20" width="160" height="40"/><text x="630" y="45" text-anchor="middle">12 bits: sequence</text>
+  <text x="20" y="85" text-anchor="middle" font-size="11" class="muted">sign</text>
+  <text x="495" y="85" text-anchor="middle" font-size="12" class="muted">1,024 nodes</text>
+  <text x="630" y="85" text-anchor="middle" font-size="12" class="muted">4,096 IDs per ms per node</text>
+</svg>
+<figcaption>Snowflake: 64 bits, sorted by time, generated locally. Pitfalls: clocks going backwards (NTP adjustments) must block or fail, and worker IDs must be unique (assign from a pod ordinal or a coordination service).</figcaption>
+</figure>
+<pre><code class="language-java">public final class Snowflake {
+    private static final long EPOCH = 1_704_067_200_000L; // 2024-01-01T00:00Z
+    private final long worker;          // 0..1023
+    private long lastMs = -1, seq = 0;
+
+    public Snowflake(long worker) { this.worker = worker; }
+
+    public synchronized long next() {
+        long now = System.currentTimeMillis();
+        if (now &lt; lastMs) throw new IllegalStateException("clock moved backwards");
+        if (now == lastMs) {
+            seq = (seq + 1) &amp; 0xFFF;                   // 12 bits
+            if (seq == 0) while ((now = System.currentTimeMillis()) &lt;= lastMs) { } // wait next ms
+        } else seq = 0;
+        lastMs = now;
+        return ((now - EPOCH) &lt;&lt; 22) | (worker &lt;&lt; 12) | seq;
+    }
+}</code></pre>
+<div class="callout"><b class="t">Don't expose sequential IDs</b>Public URLs like <code>/orders/1001</code> leak your order volume and invite enumeration. Use UUIDs or an opaque external ID for anything a client sees, even if internally you keep a <code>bigint</code> primary key.</div>
+
+<h2 id="example-url">Worked example 1: URL shortener <span class="lvl l3">Deep dive</span></h2>
+<p>Design something like bit.ly: turn a long URL into <code>sho.rt/aZ3k9Q</code> and redirect visitors.</p>
+<h3>1. Requirements</h3>
+<div class="grid2">
+<div class="card"><h4>Functional</h4><ul><li>Create short URL for long URL (optionally custom alias, expiry).</li><li>GET short URL → redirect to long URL.</li><li>Basic click analytics.</li></ul></div>
+<div class="card"><h4>Non-functional</h4><ul><li>100 M new URLs/month, read:write = 100:1.</li><li>Redirect p99 &lt; 50 ms, highly available (AP is fine).</li><li>Short codes not guessable in order; kept 5 years.</li></ul></div>
+</div>
+<h3>2. Estimates</h3>
+<pre><code class="language-bash">writes: 100M / (2.5×10^6 s)      ≈ 40/s       (peak ~100/s)
+reads:  40 × 100                 ≈ 4,000/s    (peak ~10k/s)
+records in 5 years: 100M × 60    = 6 B
+storage: 6B × ~500 bytes         ≈ 3 TB       → fits a sharded KV store or a big Postgres
+code length: 62^7 ≈ 3.5 × 10^12  → 7 base62 chars is plenty for 6 B</code></pre>
+<h3>3. API</h3>
+<pre><code class="language-http">POST /api/v1/urls
+Content-Type: application/json
+
+{"longUrl": "https://example.com/very/long?x=1", "alias": null, "expiresAt": null}
+
+201 Created
+{"code": "aZ3k9Q", "shortUrl": "https://sho.rt/aZ3k9Q"}
+
+GET /aZ3k9Q
+302 Found
+Location: https://example.com/very/long?x=1</code></pre>
+<p><b>301 vs 302</b>: 301 (permanent) lets browsers cache the redirect, cutting load but hiding later clicks from analytics. 302 (or 307) means every click reaches you. Pick 302 if analytics matter.</p>
+<h3>4. Data model</h3>
+<pre class="mermaid">
+erDiagram
+  SHORT_URL {
+    string code PK
+    string long_url
+    bigint owner_id
+    timestamp created_at
+    timestamp expires_at
+  }
+  CLICK_EVENT {
+    string code
+    timestamp at
+    string country
+    string referrer
+  }
+  SHORT_URL ||--o{ CLICK_EVENT : "clicked"
+</pre>
+<p>Access pattern is pure key lookup by <code>code</code>: a key-value store (DynamoDB, Cassandra) or Postgres with <code>code</code> as primary key both work. Click events are high-volume append-only: send them to a queue/log and aggregate separately, never update a counter row per click.</p>
+<h3>5. High-level design</h3>
+<pre class="mermaid">
+flowchart LR
+  U[User] --> CDN[CDN / edge]
+  CDN --> LB[Load balancer]
+  LB --> RS[Redirect service]
+  LB --> WS[Write service]
+  RS --> C[("Redis cache")]
+  RS --> KV[("URL store")]
+  WS --> IDG[ID / code generator]
+  WS --> KV
+  RS -. click event .-> Q[["Kafka topic clicks"]]
+  Q --> AN[Analytics consumer]
+  AN --> OL[("Analytics DB")]
+</pre>
+<h3>6. Deep dive: generating the code</h3>
+<table>
+<tr><th>Approach</th><th>Pros</th><th>Cons</th></tr>
+<tr><td>Hash (MD5/SHA-256 of long URL), take 7 chars</td><td>Same URL → same code</td><td>Collisions must be detected and retried</td></tr>
+<tr><td>Counter → base62</td><td>No collisions, short</td><td>Sequential = guessable; central counter</td></tr>
+<tr><td><b>Pre-allocated ranges</b>: each instance leases a block of 1,000 IDs from a DB sequence, then base62-encodes a bijective shuffle of the number</td><td>No collisions, no per-request coordination, not obviously sequential</td><td>A crashed instance wastes its block (fine)</td></tr>
+<tr><td>Random 7 chars + insert-if-absent</td><td>Simple, unguessable</td><td>Retry on collision (rare at 6 B / 3.5 T)</td></tr>
+</table>
+<pre><code class="language-java">static final String ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+static String base62(long n) {
+    var sb = new StringBuilder();
+    do { sb.append(ALPHABET.charAt((int) (n % 62))); n /= 62; } while (n &gt; 0);
+    return sb.reverse().toString();
+}</code></pre>
+<h3>7. Bottlenecks and trade-offs</h3>
+<ul>
+<li><b>Reads dominate</b>: cache-aside in Redis with TTL; popular links follow a power law, so a small cache gives a 90%+ hit rate. Even cache at the CDN for 302s with short <code>max-age</code>.</li>
+<li><b>Hot link</b> (viral tweet): CDN and local in-process cache absorb it.</li>
+<li><b>Analytics must not slow redirects</b>: fire-and-forget event to Kafka; losing a few clicks is acceptable.</li>
+<li><b>Abuse</b>: rate-limit creation per user/IP, check URLs against malware lists asynchronously.</li>
+<li><b>Expiry</b>: TTL in the store (DynamoDB/Cassandra TTL) or a nightly cleanup job.</li>
+</ul>
+
+<h2 id="example-order">Worked example 2: e-commerce order and notification system <span class="lvl l3">Deep dive</span></h2>
+<p>Design checkout for an online shop: place an order, reserve stock, take payment, and notify the customer by email/push. This example shows where consistency matters (money, stock) and where it does not (notifications).</p>
+<h3>Requirements and estimates</h3>
+<ul>
+<li>10 M DAU, 500 k orders/day → ~6 orders/s average, <b>~300/s peak</b> on Black Friday (flash sales are 50× spikes).</li>
+<li>Never charge twice, never sell stock you don't have (or have a clear oversell policy). Order placement p99 &lt; 1 s.</li>
+<li>Notifications within ~1 minute; may arrive late but must not be lost; at most one email per event (best effort).</li>
+</ul>
+<h3>High-level design</h3>
+<pre class="mermaid">
+flowchart LR
+  C[Client] --> GW[API gateway]
+  GW --> OS[Order service]
+  OS --> ODB[("Orders DB + outbox")]
+  ODB -. relay .-> BUS[["Event bus (Kafka)"]]
+  BUS --> INV[Inventory service]
+  BUS --> PAY[Payment service]
+  PAY --> PSP["Payment provider (Stripe)"]
+  INV --> BUS
+  PAY --> BUS
+  BUS --> NS[Notification service]
+  NS --> PREF[("User preferences")]
+  NS --> EM["Email / push providers"]
+</pre>
+<h3>Order flow as a saga</h3>
+<p>Order, inventory and payment each own their database, so there is no single ACID transaction. A <b>saga</b> chains local transactions with events and runs compensating actions on failure (release stock if payment fails). Full pattern in <a href="patterns-system.html">System patterns</a>.</p>
+<pre class="mermaid">
+sequenceDiagram
+  participant C as Client
+  participant O as Order svc
+  participant I as Inventory svc
+  participant P as Payment svc
+  participant N as Notification svc
+  C->>O: POST /orders (Idempotency-Key)
+  O->>O: insert order PENDING + outbox event
+  O-->>C: 202 Accepted, orderId
+  O--)I: OrderCreated
+  I->>I: reserve stock
+  I--)P: StockReserved
+  P->>P: charge card (idempotent)
+  alt payment ok
+    P--)O: PaymentSucceeded
+    O->>O: order CONFIRMED
+    O--)N: OrderConfirmed
+    N->>C: email and push
+  else payment failed
+    P--)I: PaymentFailed
+    I->>I: release stock (compensate)
+    P--)O: PaymentFailed
+    O->>O: order CANCELLED
+  end
+</pre>
+<h3>Deep dives</h3>
+<ul>
+<li><b>Idempotency</b>: the client sends an <code>Idempotency-Key</code> header; the order service stores it with a unique constraint, so a retried POST returns the same order instead of creating a second one. The payment provider call carries the same key. See <a href="api-design.html">API design</a>.</li>
+<li><b>Reliable events</b>: write the order row and the event in the same DB transaction (transactional <b>outbox</b>), then relay to Kafka. Avoids "order saved, event lost". See <a href="arch-messaging.html#outbox">Messaging: outbox</a>.</li>
+<li><b>Stock contention in flash sales</b>: a single hot row (<code>stock = stock - 1</code>) serializes all buyers. Options: atomic conditional update <code>UPDATE … SET qty = qty - 1 WHERE id = ? AND qty &gt; 0</code>; pre-split stock into buckets; or reserve in Redis (<code>DECR</code>) and reconcile; put a queue in front to level the load.</li>
+<li><b>Notifications</b>: consumers are idempotent (dedupe table keyed by event ID), honor user preferences and quiet hours, use a retry queue with backoff and a DLQ (dead-letter queue) per channel, and rate-limit per provider. Templates are rendered by the notification service, not by every producer.</li>
+<li><b>Read side</b>: "my orders" page reads from the order DB or a denormalized read model (CQRS, Command Query Responsibility Segregation) fed by the same events.</li>
+</ul>
+<div class="callout warn"><b class="t">Don't call the payment provider inside a DB transaction</b>A 10-second HTTP timeout holds a DB connection and row locks for 10 seconds. Commit state first, call externally, then record the result in a new transaction (that is what the saga steps do).</div>
+
+<h2 id="cheatsheet">Interview questions <span class="lvl l3">Deep dive</span></h2>
+<details class="qa"><summary><span class="qn">Q1</span>How do you start a system design interview?</summary><div class="ans">Clarify functional and non-functional requirements and scope, then estimate scale (DAU → QPS, read/write ratio, storage). Only then propose an API, data model and high-level diagram. Confirm assumptions with the interviewer as you go.</div></details>
+<details class="qa"><summary><span class="qn">Q2</span>Your service is slow under load. Where do you look?</summary><div class="ans">Measure first (metrics, traces: p50/p99 latency per hop). Typical culprits: database (missing index, lock contention, connection pool exhaustion), chatty remote calls, no caching of hot reads, GC pauses, thread pool saturation. Fix the biggest contributor, re-measure. Scale horizontally only after the app tier is stateless.</div></details>
+<details class="qa"><summary><span class="qn">Q3</span>L4 vs L7 load balancer?</summary><div class="ans">L4 forwards TCP/UDP connections based on IP and port: fast, cheap, protocol-agnostic. L7 understands HTTP: path/host routing, TLS termination, header manipulation, retries, auth. Use L7 at the edge for HTTP APIs, L4 for raw TCP, gRPC passthrough or extreme throughput.</div></details>
+<details class="qa"><summary><span class="qn">Q4</span>Explain consistent hashing and why virtual nodes matter.</summary><div class="ans">Nodes and keys are hashed onto a ring; each key belongs to the next node clockwise. Adding or removing a node only remaps keys from one neighbor range (~1/N of keys) instead of nearly all keys with <code>hash % N</code>. Virtual nodes place each physical node many times on the ring so ranges are even and a removed node's load spreads over many others.</div></details>
+<details class="qa"><summary><span class="qn">Q5</span>Replication vs sharding?</summary><div class="ans">Replication copies the same data to multiple nodes for availability and read scaling. Sharding splits data across nodes so each holds a subset, for write scaling and size. Large systems do both: each shard is replicated.</div></details>
+<details class="qa"><summary><span class="qn">Q6</span>What is PACELC and why is it more useful than CAP?</summary><div class="ans">If Partitioned, choose Availability or Consistency; Else choose Latency or Consistency. CAP only describes behavior during rare partitions; PACELC also captures the everyday trade-off of waiting for replicas (consistency) vs answering fast (latency).</div></details>
+<details class="qa"><summary><span class="qn">Q7</span>Token bucket vs sliding window?</summary><div class="ans">Token bucket allows controlled bursts up to the bucket size and enforces an average refill rate; cheap (two numbers per key). Sliding window counters enforce "N per rolling window" more smoothly than fixed windows (no double burst at window edges). Leaky bucket smooths output to a constant rate.</div></details>
+<details class="qa"><summary><span class="qn">Q8</span>How would you generate unique IDs across 50 service instances?</summary><div class="ans">UUIDv7 if 128 bits are acceptable: no coordination and time-ordered for index locality. Snowflake if you need a 64-bit <code>long</code>: timestamp + worker ID + sequence, with unique worker IDs and protection against clock skew. Avoid a central DB sequence on the hot path, or lease ranges from it.</div></details>
+<details class="qa"><summary><span class="qn">Q9</span>Sessions or JWTs for a web app?</summary><div class="ans">Server-side sessions (in Redis via Spring Session) are simple and revocable; fine for one web app. JWTs avoid lookups and suit service-to-service and third-party APIs but are hard to revoke; keep them short-lived. For browser SPAs, a BFF with an HttpOnly cookie is the safest pattern.</div></details>
+<details class="qa"><summary><span class="qn">Q10</span>How do you handle 50× traffic during a flash sale?</summary><div class="ans">CDN for static pages, cache product data, autoscale stateless tiers ahead of time, queue orders (load leveling) and return 202, protect the database with connection limits and rate limiting, use atomic conditional stock updates or pre-reserved stock in Redis, shed non-critical load (recommendations) with feature flags, and test it beforehand with load tests.</div></details>
+
+<h2 id="sources">Sources and further reading</h2>
+<ul class="sources">
+<li><a href="https://martinfowler.com/articles/patterns-of-distributed-systems/">Martin Fowler / Unmesh Joshi: Patterns of Distributed Systems</a></li>
+<li><a href="https://microservices.io/patterns/index.html">microservices.io pattern language (Chris Richardson)</a></li>
+<li><a href="https://www.rfc-editor.org/rfc/rfc9562">RFC 9562: Universally Unique IDentifiers (UUIDv7)</a></li>
+<li><a href="https://www.postgresql.org/docs/current/functions-uuid.html">PostgreSQL docs: UUID functions</a></li>
+<li><a href="https://docs.spring.io/spring-cloud-gateway/reference/">Spring Cloud Gateway reference (RequestRateLimiter)</a></li>
+<li><a href="https://docs.spring.io/spring-session/reference/">Spring Session reference</a></li>
+<li><a href="https://www.baeldung.com/spring-bucket4j">Baeldung: Rate limiting a Spring API using Bucket4j</a></li>
+<li><a href="https://www.baeldung.com/cs/cap-theorem">Baeldung: CAP theorem</a></li>
+<li><a href="https://martinfowler.com/bliki/MonolithFirst.html">Martin Fowler: MonolithFirst</a></li>
+<li>Martin Kleppmann, <i>Designing Data-Intensive Applications</i> (O'Reilly): replication, partitioning, consistency chapters</li>
+</ul>
+</main>
+</body>
+</html>

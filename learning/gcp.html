@@ -1,0 +1,718 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Google Cloud for Java</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"></script>
+<script src="assets/site.js"></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs></svg>
+<main>
+<h1>Google Cloud Platform for Java developers</h1>
+<p class="lead">A map of GCP (Google Cloud Platform) from a Spring Boot developer's point of view: how projects and permissions work, where to run your JAR, how to use Pub/Sub, Cloud SQL and the other managed services from Java, and how it all fits together in a production architecture.</p>
+<div class="tldr"><b>In 30 seconds</b><ul>
+<li>Everything lives in a <b>project</b> (billing + permissions boundary), grouped into folders under an organization. Resources sit in a <b>region</b> (e.g. <code>europe-west1</code>) and often a <b>zone</b> inside it.</li>
+<li>Access is <b>IAM</b>: give a <i>principal</i> (user, group, service account) a <i>role</i> on a resource. Your app runs as a <b>service account</b>; never ship JSON keys.</li>
+<li>For a Spring Boot service the default choice is <b>Cloud Run</b> (container in, HTTPS URL out, scales to zero). Pick <b>GKE</b> when you need Kubernetes itself.</li>
+<li><b>Pub/Sub</b> is the managed message bus (at-least-once by default), <b>Cloud SQL</b> is managed PostgreSQL/MySQL, <b>Memorystore</b> is managed Redis/Valkey, <b>Secret Manager</b> holds secrets, <b>Artifact Registry</b> holds images and Maven artifacts.</li>
+<li><b>Spring Framework on Google Cloud</b> (the <code>spring-cloud-gcp</code> libraries) gives you Boot starters for all of these.</li>
+</ul></div>
+
+<h2 id="hierarchy">Resource hierarchy, regions and zones <span class="lvl l1">Basics</span></h2>
+<p>Think of GCP like a company file system: the <b>organization</b> is the root drive (your company domain), <b>folders</b> are departments, <b>projects</b> are the actual folders where files (resources) live. Permissions and policies set higher up flow down.</p>
+<pre class="mermaid">
+flowchart TB
+  ORG["Organization (example.com)"] --> F1["Folder: payments-team"]
+  ORG --> F2["Folder: shared-infra"]
+  F1 --> P1["Project: payments-dev"]
+  F1 --> P2["Project: payments-prod"]
+  F2 --> P3["Project: network-host (Shared VPC)"]
+  P2 --> R1["Cloud Run service"]
+  P2 --> R2["Cloud SQL instance"]
+  P2 --> R3["Pub/Sub topic"]
+</pre>
+<table>
+<tr><th>Level</th><th>What it is</th><th>Why you care</th></tr>
+<tr><td>Organization</td><td>Root node, tied to a Google Workspace or Cloud Identity domain.</td><td>Org policies (e.g. "no public IPs", "only EU regions") apply to everything below.</td></tr>
+<tr><td>Folder</td><td>Optional grouping (team, environment, business unit). Can nest.</td><td>Grant a team access once on the folder instead of per project.</td></tr>
+<tr><td>Project</td><td>The container for resources. Has a globally unique <b>project ID</b> (e.g. <code>payments-prod-4711</code>), a display name, and a project number.</td><td>Billing is attached per project, APIs are enabled per project, quotas are per project. One project per environment per system is a common pattern.</td></tr>
+<tr><td>Resource</td><td>A VM, bucket, topic, database...</td><td>Some resources allow IAM on themselves (e.g. one bucket, one topic).</td></tr>
+</table>
+
+<h3>Regions and zones</h3>
+<p>A <b>region</b> is a geographic area (<code>europe-west3</code> = Frankfurt, <code>us-central1</code> = Iowa). A <b>zone</b> is one isolated failure domain (roughly a data centre) inside a region: <code>europe-west3-a</code>, <code>-b</code>, <code>-c</code>. Resources are <b>zonal</b> (a VM, a zonal disk), <b>regional</b> (Cloud Run service, Cloud SQL HA, GKE regional cluster) or <b>global</b> (VPC networks, global load balancer, IAM).</p>
+<div class="callout"><b class="t">Rule of thumb</b>Put your app and its database in the <i>same region</i> (latency, and cross-region traffic costs money). Use regional resources (spread across zones) for production so a zone outage does not take you down. Multi-region is a deliberate, expensive decision.</div>
+
+<h3>gcloud CLI basics</h3>
+<p><code>gcloud</code> is the command-line tool (part of the Google Cloud SDK, Software Development Kit). Commands follow <code>gcloud GROUP [SUBGROUP] VERB</code>.</p>
+<pre><code class="language-bash">gcloud auth login                         # you, as a user, for gcloud itself
+gcloud auth application-default login     # ADC credentials for your local Java app (see below)
+gcloud config set project payments-dev-4711
+gcloud config set run/region europe-west1
+gcloud config configurations create prod  # named profiles: switch with "activate"
+
+gcloud services enable run.googleapis.com sqladmin.googleapis.com pubsub.googleapis.com
+gcloud projects list
+gcloud run services list
+gcloud logging read 'resource.type="cloud_run_revision" severity&gt;=ERROR' --limit 20</code></pre>
+<p><b>ADC (Application Default Credentials)</b> is how every Google client library finds credentials, in order: the <code>GOOGLE_APPLICATION_CREDENTIALS</code> env var, then your local <code>gcloud auth application-default login</code> file, then the attached service account from the metadata server when running on GCP. Your Java code never mentions credentials: the same JAR works on your laptop and in Cloud Run.</p>
+
+<h2 id="iam">IAM: who can do what <span class="lvl l1">Basics</span></h2>
+<p>IAM (Identity and Access Management) answers one question: <i>"may this principal do this action on this resource?"</i> You answer it by writing <b>allow policies</b>: "<b>principal</b> X has <b>role</b> Y on <b>resource</b> Z". A role is just a named bag of permissions like <code>pubsub.topics.publish</code>.</p>
+<pre class="mermaid">
+flowchart LR
+  P["Principal: orders-svc@proj.iam.gserviceaccount.com"] -- "has role" --> R["roles/pubsub.publisher"]
+  R -- "contains" --> PERM["pubsub.topics.publish"]
+  R -- "granted on" --> RES["topic: order-events"]
+</pre>
+<table>
+<tr><th>Concept</th><th>Explanation</th></tr>
+<tr><td>Principal</td><td>Google account (person), Google group, service account, Workspace domain, or a federated identity (workload/workforce identity pool). Grant to <b>groups</b>, not individuals.</td></tr>
+<tr><td>Basic roles</td><td><code>roles/owner</code>, <code>roles/editor</code>, <code>roles/viewer</code>. Very broad. Avoid in production.</td></tr>
+<tr><td>Predefined roles</td><td>Service-specific, maintained by Google: <code>roles/cloudsql.client</code>, <code>roles/secretmanager.secretAccessor</code>, <code>roles/pubsub.subscriber</code>, <code>roles/run.invoker</code>.</td></tr>
+<tr><td>Custom roles</td><td>Your own permission list, when predefined roles are too broad. You maintain them.</td></tr>
+<tr><td>Inheritance</td><td>A role granted on a folder applies to every project and resource below. The effective policy is the union of all levels.</td></tr>
+<tr><td>Deny policies, IAM Conditions</td><td>Deny overrides allow. Conditions restrict a grant (e.g. only until a date, only resources with a name prefix).</td></tr>
+</table>
+
+<h3>Service accounts</h3>
+<p>A <b>service account</b> (SA) is an identity for a program, not a person. Its email looks like <code>orders-svc@payments-prod-4711.iam.gserviceaccount.com</code>. You attach it to a Cloud Run service, VM or GKE workload, and the client libraries automatically get short-lived OAuth 2.0 access tokens for it from the metadata server.</p>
+<pre><code class="language-bash">gcloud iam service-accounts create orders-svc --display-name="orders service runtime"
+SA=orders-svc@payments-prod-4711.iam.gserviceaccount.com
+
+# least privilege: only what this service needs, on the narrowest resource
+gcloud pubsub topics add-iam-policy-binding order-events \
+  --member="serviceAccount:$SA" --role="roles/pubsub.publisher"
+gcloud projects add-iam-policy-binding payments-prod-4711 \
+  --member="serviceAccount:$SA" --role="roles/cloudsql.client"
+gcloud secrets add-iam-policy-binding db-password \
+  --member="serviceAccount:$SA" --role="roles/secretmanager.secretAccessor"
+
+gcloud run deploy orders --image=... --service-account=$SA</code></pre>
+<div class="callout bad"><b class="t">Anti-patterns</b>
+<ul>
+<li><b>Downloading service account JSON keys</b> and putting them in env vars, Git or Docker images. They are long-lived passwords. Many organizations block key creation with an org policy.</li>
+<li>Running everything as the <b>default Compute Engine service account</b>, which historically got <code>roles/editor</code> on the project. Create one SA per service.</li>
+<li>Granting <code>roles/editor</code> "to make it work". Find the missing permission in the error message and grant the predefined role that contains it.</li>
+</ul></div>
+
+<h3>Workload Identity Federation</h3>
+<p>What if code runs <i>outside</i> GCP, e.g. a GitHub Actions pipeline, AWS, or on-prem? <b>Workload Identity Federation</b> lets an external identity provider (OIDC, OpenID Connect, or SAML) vouch for the workload. GCP's STS (Security Token Service) exchanges the external token for a short-lived Google token. No keys to rotate or leak.</p>
+<pre class="mermaid">
+sequenceDiagram
+  participant GH as GitHub Actions job
+  participant GHO as GitHub OIDC issuer
+  participant STS as Google STS
+  participant GCP as Artifact Registry
+  GH->>GHO: request OIDC token (repo, branch claims)
+  GHO-->>GH: signed JWT
+  GH->>STS: exchange JWT via workload identity pool
+  STS-->>GH: short-lived federated access token
+  GH->>GCP: docker push with that token
+</pre>
+<p>You define a <b>workload identity pool</b> and a <b>provider</b> with an attribute condition (e.g. only <code>repository == 'acme/orders'</code>), then either grant roles directly to the federated principal or let it impersonate a service account. For workloads in GKE, the same idea is called <b>Workload Identity Federation for GKE</b> (see the GKE section).</p>
+
+<h2 id="compute">Where to run your code: compute options <span class="lvl l1">Basics</span></h2>
+<p>From "you manage everything" to "you just hand over a container": Compute Engine gives you a VM, GKE gives you Kubernetes, Cloud Run gives you a container runtime, Cloud Run functions take just a function, and App Engine is the older platform-as-a-service.</p>
+<table>
+<tr><th>Option</th><th>Unit you deploy</th><th>Scaling</th><th>You manage</th><th>Good for</th></tr>
+<tr><td><b>Compute Engine</b></td><td>VM (Virtual Machine) image</td><td>MIG (Managed Instance Group) autoscaler</td><td>OS, patches, JVM, everything</td><td>Legacy apps, special OS needs, licensed software, GPUs with full control</td></tr>
+<tr><td><b>GKE Standard</b> (Google Kubernetes Engine)</td><td>Kubernetes manifests</td><td>HPA (Horizontal Pod Autoscaler) + cluster autoscaler</td><td>Node pools, node sizing, upgrades windows</td><td>Platform teams, many services, need DaemonSets, custom node config</td></tr>
+<tr><td><b>GKE Autopilot</b></td><td>Kubernetes manifests</td><td>Pods; Google provisions nodes</td><td>Only workloads; pay per pod request</td><td>Kubernetes without node ops (the default mode for new clusters)</td></tr>
+<tr><td><b>Cloud Run services</b></td><td>Container image (or source)</td><td>0..N instances by request load</td><td>Container only</td><td>HTTP/gRPC APIs, web apps, Pub/Sub push consumers</td></tr>
+<tr><td><b>Cloud Run jobs</b></td><td>Container image</td><td>N parallel tasks, runs to completion</td><td>Container only</td><td>Batch, migrations, nightly exports</td></tr>
+<tr><td><b>Cloud Run functions</b></td><td>Source code of one function</td><td>Like Cloud Run (it <i>is</i> a Cloud Run service)</td><td>The function</td><td>Small event glue: "file landed in bucket, do X"</td></tr>
+<tr><td><b>App Engine</b></td><td>App + <code>app.yaml</code></td><td>Automatic</td><td>Code</td><td>Existing App Engine apps. For new work Google points to Cloud Run.</td></tr>
+</table>
+<div class="callout"><b class="t">Naming: Cloud Run functions</b>Cloud Functions (2nd gen) was renamed <b>Cloud Run functions</b> in 2024; the original runtime is now "Cloud Run functions (1st gen)". A Cloud Run function is built from your source into a container and deployed as a normal Cloud Run service, so everything in the Cloud Run section applies. New ones can be deployed with <code>gcloud run deploy --function</code>, older ones with <code>gcloud functions deploy</code>.</div>
+
+<h3>Decision flowchart</h3>
+<pre class="mermaid">
+flowchart TD
+  A["New workload"] --> B{"Is it a container that talks HTTP, gRPC or events?"}
+  B -- "No, needs a full OS or special software" --> CE["Compute Engine"]
+  B -- yes --> C{"Runs to completion (batch)?"}
+  C -- yes --> JOB["Cloud Run jobs"]
+  C -- no --> D{"Need Kubernetes features: operators, DaemonSets, service mesh, many stateful pods?"}
+  D -- yes --> E{"Want to manage nodes yourself?"}
+  E -- yes --> GS["GKE Standard"]
+  E -- no --> GA["GKE Autopilot"]
+  D -- no --> F{"Is it a tiny single-purpose event handler?"}
+  F -- yes --> FN["Cloud Run functions"]
+  F -- no --> CR["Cloud Run service"]
+</pre>
+<div class="callout ok"><b class="t">Default for a Spring Boot microservice</b>Start with Cloud Run. Move to GKE when you have a platform team, dozens of services sharing infrastructure, or need things Cloud Run cannot do (long-lived TCP connections that are not HTTP, sidecar-heavy service meshes, custom schedulers). See <a href="arch-kubernetes.html">Kubernetes</a> for the Kubernetes concepts themselves.</div>
+
+<h2 id="cloudrun">Cloud Run in depth <span class="lvl l2">How it works</span></h2>
+<p>Cloud Run is "give me a container, I give you an autoscaling HTTPS endpoint". Google runs your container in a sandbox, starts more copies when requests pile up, and stops them (down to zero) when idle. You pay roughly for CPU and memory while instances are running.</p>
+
+<h3>The container contract</h3>
+<ul>
+<li>Listen on <code>0.0.0.0</code> at the port in the <b><code>PORT</code> env var</b> (default 8080). Spring Boot: <code>server.port=${PORT:8080}</code> (8080 is already Boot's default, so it usually just works).</li>
+<li>Be <b>stateless</b>: the local filesystem is in-memory and counts against your memory limit; instances disappear any time.</li>
+<li>Start fast and pass the startup probe (TCP on the port by default; you can configure an HTTP probe on <code>/actuator/health/liveness</code>).</li>
+<li>On shutdown you get <b>SIGTERM</b> and 10 seconds before SIGKILL. Enable Boot graceful shutdown (default since Boot 2.3 for embedded servers, <code>server.shutdown=graceful</code>).</li>
+<li>Log to stdout/stderr; JSON lines are parsed into structured Cloud Logging entries.</li>
+<li>Image must be for <code>linux/amd64</code> (build multi-arch or use <code>--platform</code> on an ARM Mac).</li>
+</ul>
+
+<h3>Revisions, traffic and scaling</h3>
+<pre class="mermaid">
+flowchart LR
+  U["Client"] --> LB["Cloud Run front end (HTTPS)"]
+  LB -- "90%" --> R1["Revision orders-00012"]
+  LB -- "10% canary" --> R2["Revision orders-00013"]
+  R1 --> I1["instance"]
+  R1 --> I2["instance"]
+  R2 --> I3["instance"]
+</pre>
+<p>Every deploy creates an immutable <b>revision</b>. You can split traffic between revisions (canary, blue/green) and tag a revision with its own URL for testing (<code>--tag=candidate --no-traffic</code>).</p>
+<table>
+<tr><th>Setting</th><th>Default</th><th>What it means for a Spring Boot app</th></tr>
+<tr><td><b>Concurrency</b></td><td>80 (max 1000)</td><td>How many requests one instance handles at once. A servlet app with a Tomcat pool or virtual threads handles 80 easily if it is I/O-bound. Set to 1 only for code that is not thread-safe.</td></tr>
+<tr><td><b>Min instances</b></td><td>0</td><td>Instances kept warm. 1+ avoids cold starts for user-facing APIs. Billed while idle (at a lower rate).</td></tr>
+<tr><td><b>Max instances</b></td><td>100</td><td>Cap scaling, mostly to protect the database. Max instances x Hikari pool size must stay below the DB connection limit.</td></tr>
+<tr><td><b>CPU / memory</b></td><td>1 vCPU, 512 MiB</td><td>Too small for most Boot apps. Use 1-2 vCPU and 1-2 GiB. The JVM sizes its heap from the container limit (<code>-XX:MaxRAMPercentage=75</code> is a good start).</td></tr>
+<tr><td><b>Billing (CPU allocation)</b></td><td>Request-based</td><td>Request-based (formerly "CPU only allocated during requests"): CPU is throttled to near zero between requests, so <code>@Scheduled</code> tasks, async work after the response and Pub/Sub streaming pull <b>do not run reliably</b>. Instance-based (formerly "CPU always allocated", <code>--no-cpu-throttling</code>): CPU always available, billed for the whole instance lifetime.</td></tr>
+<tr><td><b>Request timeout</b></td><td>5 min (max 60 min)</td><td>Long requests are fine but keep them rare.</td></tr>
+<tr><td><b>Startup CPU boost</b></td><td>off</td><td>Extra CPU during startup. Big win for JVM cold starts (<code>--cpu-boost</code>).</td></tr>
+</table>
+
+<h3>Cold starts and the JVM</h3>
+<p>A <b>cold start</b> is the delay when a request arrives and no instance is ready: Cloud Run must pull the image, start the container, the JVM boots, and Spring builds its context. A typical Boot app needs 3-15 seconds. Options, from cheapest to most effort:</p>
+<ol>
+<li><b>Min instances = 1</b> and <b>startup CPU boost</b>.</li>
+<li>Smaller context: lazy initialization (<code>spring.main.lazy-initialization=true</code>), fewer starters, no classpath scanning surprises.</li>
+<li><b>CDS / AOT cache</b> (Class Data Sharing): Boot 3.3+ can extract a JAR layout for CDS; Java 24+ adds the AOT cache (JEP 483). See <a href="java-performance.html">Java performance</a>.</li>
+<li><b>GraalVM native image</b>: starts in well under a second, but longer builds and reflection config. Worth it for scale-to-zero functions.</li>
+</ol>
+
+<h3>Deploying a Spring Boot app</h3>
+<pre><code class="language-bash"># Option A: from source. Google Cloud's buildpacks detect Maven/Gradle and build the image with Cloud Build.
+gcloud run deploy orders --source . --region europe-west1
+
+# Option B: your own image (Jib, Dockerfile, or spring-boot:build-image)
+./mvnw spring-boot:build-image \
+  -Dspring-boot.build-image.imageName=europe-west1-docker.pkg.dev/payments-prod-4711/apps/orders:1.4.2
+docker push europe-west1-docker.pkg.dev/payments-prod-4711/apps/orders:1.4.2
+
+gcloud run deploy orders \
+  --image=europe-west1-docker.pkg.dev/payments-prod-4711/apps/orders:1.4.2 \
+  --service-account=orders-svc@payments-prod-4711.iam.gserviceaccount.com \
+  --cpu=2 --memory=2Gi --concurrency=80 --min-instances=1 --max-instances=20 --cpu-boost \
+  --set-env-vars=SPRING_PROFILES_ACTIVE=prod \
+  --set-secrets=SPRING_DATASOURCE_PASSWORD=db-password:latest \
+  --no-allow-unauthenticated</code></pre>
+<p><code>--no-allow-unauthenticated</code> means callers need <code>roles/run.invoker</code> and must send a Google-signed ID token. Service-to-service calls inside GCP use that; public APIs put a load balancer (and Cloud Armor) in front, or use <code>--allow-unauthenticated</code> and authenticate in the app (see <a href="spring-security.html">Spring Security</a>).</p>
+
+<h3>Connecting to Cloud SQL from Cloud Run</h3>
+<div class="grid2">
+<div class="card"><h4>Built-in Cloud SQL connection</h4>
+<p><code>--add-cloudsql-instances=PROJECT:REGION:INSTANCE</code> mounts a Unix socket at <code>/cloudsql/PROJECT:REGION:INSTANCE</code>, powered by the Auth Proxy. Easy, but the JDBC driver needs a socket factory to use a Unix socket.</p></div>
+<div class="card"><h4>Java connector (recommended for Java)</h4>
+<p>Add the Cloud SQL Java connector (socket factory) or the Spring Cloud GCP SQL starter. It opens an mTLS (mutual TLS) connection authorized by IAM, over public or private IP. No proxy process. Shown in the <a href="#cloudsql">Cloud SQL</a> section.</p></div>
+</div>
+<p>For private IP you also need a path into the VPC: <b>Direct VPC egress</b> (recommended) or a Serverless VPC Access connector (see <a href="#network">Networking</a>).</p>
+<div class="callout warn"><b class="t">Pitfalls</b><ul>
+<li>Scale-out exhausts DB connections: 50 instances x Hikari default 10 = 500 connections. Cap <code>--max-instances</code>, lower <code>maximumPoolSize</code>, or use managed connection pooling.</li>
+<li>Pub/Sub streaming pull or Kafka consumers in a request-billed Cloud Run service starve. Use push subscriptions, instance-based billing with min instances, or Cloud Run <b>worker pools</b> (made for pull-based background work).</li>
+<li>In-memory caches and sessions are per instance and vanish. Use Memorystore.</li>
+</ul></div>
+
+<h2 id="gke">GKE essentials <span class="lvl l2">How it works</span></h2>
+<p>GKE is Google-managed Kubernetes: Google runs the control plane (API server, etcd, scheduler); you run workloads. Kubernetes concepts are covered in <a href="arch-kubernetes.html">Kubernetes</a>; here are the GCP-specific parts.</p>
+<table>
+<tr><th>Topic</th><th>What to know</th></tr>
+<tr><td>Standard vs Autopilot</td><td><b>Standard</b>: you create <b>node pools</b> (groups of identical VMs: machine type, Spot or on-demand, GPUs, labels/taints) and pay per node. <b>Autopilot</b>: no node pools to manage, Google picks nodes from pod requests, you pay per pod CPU/memory request, security hardening enforced (no privileged pods).</td></tr>
+<tr><td>Zonal vs regional cluster</td><td>Regional = control plane and nodes replicated across 3 zones. Use regional for production.</td></tr>
+<tr><td>Autoscaling</td><td><b>HPA</b> scales pods on CPU/memory/custom metrics; <b>VPA</b> (Vertical Pod Autoscaler) recommends or sets requests; <b>cluster autoscaler</b> adds/removes nodes in a pool; <b>node auto-provisioning</b> creates new pools to fit pending pods (Autopilot does this for you).</td></tr>
+<tr><td>Release channels</td><td>Rapid, Regular, Stable (and Extended): Google upgrades the cluster within the channel. Configure maintenance windows.</td></tr>
+<tr><td>Networking</td><td>VPC-native clusters: pods get IPs from a subnet's secondary range. Gateway API / Ingress create Cloud Load Balancers.</td></tr>
+</table>
+<h3>Workload Identity Federation for GKE</h3>
+<p>Pods should call Google APIs as an IAM identity without keys. With <b>Workload Identity Federation for GKE</b> (previously just "Workload Identity"), a Kubernetes service account (KSA) in a namespace is a principal that IAM understands. Grant roles directly to it, or let it impersonate a Google service account.</p>
+<pre><code class="language-bash"># grant a role directly to the Kubernetes service account "orders" in namespace "shop"
+gcloud projects add-iam-policy-binding payments-prod-4711 \
+  --role=roles/pubsub.subscriber \
+  --member="principal://iam.googleapis.com/projects/123456789/locations/global/workloadIdentityPools/payments-prod-4711.svc.id.goog/subject/ns/shop/sa/orders"</code></pre>
+<pre class="mermaid">
+flowchart LR
+  POD["Pod (KSA shop/orders)"] --> MDS["GKE metadata server"]
+  MDS --> STS["Google STS: KSA token exchanged"]
+  STS --> TOKEN["Federated access token"]
+  TOKEN --> API["Pub/Sub API: IAM checks role on KSA principal"]
+</pre>
+
+<h2 id="pubsub">Pub/Sub in depth <span class="lvl l2">How it works</span></h2>
+<p>Pub/Sub is a global, fully managed message bus. Publishers send messages to a <b>topic</b>; each <b>subscription</b> on that topic gets its own copy of every message, like each team getting its own copy of a newsletter. Inside one subscription, many consumers share the work. Compare with RabbitMQ in <a href="q-rabbitmq.html">RabbitMQ Q&amp;A</a> and Kafka in <a href="kafka.html">Kafka</a>.</p>
+<pre class="mermaid">
+flowchart LR
+  P1["orders-svc (publisher)"] --> T["Topic: order-events"]
+  T --> S1["Subscription: billing-sub (pull)"]
+  T --> S2["Subscription: email-sub (push)"]
+  T --> S3["Subscription: analytics-bq (BigQuery export)"]
+  S1 --> C1["billing pod 1"]
+  S1 --> C2["billing pod 2"]
+  S2 --> CR["Cloud Run: email-svc /pubsub"]
+  S3 --> BQ[("BigQuery table")]
+</pre>
+<p>A message is: <code>data</code> (bytes, up to 10 MB), <code>attributes</code> (string key/value map), an optional <code>orderingKey</code>, plus server-set <code>messageId</code> and <code>publishTime</code>. Unacked messages are kept up to the subscription's retention (default 7 days).</p>
+
+<h3>Subscription types</h3>
+<table>
+<tr><th>Type</th><th>How messages arrive</th><th>Use when</th></tr>
+<tr><td><b>Pull</b> (unary)</td><td>Client calls <code>Pull</code>, gets a batch, acks.</td><td>Batch-style consumers, occasional polling.</td></tr>
+<tr><td><b>Streaming pull</b></td><td>The Java client keeps a bidirectional gRPC stream open; server streams messages as they arrive, with flow control. This is what <code>Subscriber</code> / <code>PubSubTemplate.subscribe</code> use.</td><td>Long-running consumers on GKE/VMs/always-on Cloud Run. Highest throughput, lowest latency.</td></tr>
+<tr><td><b>Push</b></td><td>Pub/Sub POSTs each message as JSON to your HTTPS endpoint (optionally with an OIDC token). 2xx = ack, other = nack and retry.</td><td>Cloud Run services that scale to zero. Pub/Sub controls the rate.</td></tr>
+<tr><td><b>BigQuery export</b></td><td>Writes messages straight into a BigQuery table (optionally using the topic schema).</td><td>Analytics ingestion with no code.</td></tr>
+<tr><td><b>Cloud Storage export</b></td><td>Batches messages into files in a bucket (by size/time).</td><td>Archiving, data lake.</td></tr>
+</table>
+<p>(There is also a Bigtable export subscription in preview.)</p>
+
+<h3>Ack deadline and redelivery</h3>
+<p>When a subscriber receives a message, a timer starts: the <b>ack deadline</b> (default 10 s, configurable 10-600 s). If the message is not acked in time it is redelivered, possibly to another consumer. The Java client automatically <b>extends</b> deadlines (lease management) while your callback is still working, up to a maximum extension period. A <b>nack</b> means "redeliver now (subject to retry policy)".</p>
+<pre class="mermaid">
+sequenceDiagram
+  participant PS as Pub/Sub
+  participant C as Subscriber
+  PS->>C: deliver msg (deadline 10s)
+  C->>PS: modifyAckDeadline (still working)
+  alt processed OK
+    C->>PS: ack
+  else exception or crash
+    C->>PS: nack, or deadline expires
+    PS->>C: redeliver after retry backoff
+  end
+</pre>
+
+<h3>Delivery guarantees</h3>
+<div class="grid2">
+<div class="card"><h4>At-least-once (default)</h4>
+<p>Every message is delivered at least once; duplicates are possible (redelivery after a timeout, a lost ack, publisher retries). Your consumer must be <b>idempotent</b>: e.g. a processed-message table with a unique constraint on the business key or <code>messageId</code>. See <a href="arch-messaging.html">Messaging patterns</a>.</p></div>
+<div class="card"><h4>Exactly-once delivery</h4>
+<p>Subscription setting (<code>--enable-exactly-once-delivery</code>), for <b>pull / streaming pull</b> subscriptions only. Within a region, once an ack <i>succeeds</i> the message is not redelivered, and you can check ack results. Costs latency and throughput. It does <b>not</b> dedupe messages the publisher sent twice, and it does not make your DB write + ack atomic, so idempotency is still wise.</p></div>
+</div>
+
+<h3>Ordering, dead letters, retry, filtering</h3>
+<ul>
+<li><b>Ordering keys</b>: enable message ordering on the subscription and set an <code>orderingKey</code> (e.g. order ID) when publishing. Messages with the same key in the same region are delivered in publish order. Different keys are parallel. A failed publish for a key blocks that key until you call <code>resumePublish</code>. Order is per key, never global.</li>
+<li><b>Dead-letter topic</b>: after <i>max delivery attempts</i> (5-100) a message is forwarded to another topic instead of looping forever. The Pub/Sub service agent needs publisher rights on the DLT and subscriber rights on the source subscription. Always attach a subscription to the DLT, or messages there are lost.</li>
+<li><b>Retry policy</b>: "retry immediately" (default) or <b>exponential backoff</b> between a min (default 10 s) and max (up to 600 s). Use backoff so a broken downstream is not hammered.</li>
+<li><b>Filtering</b>: a subscription can have a filter on <i>attributes</i> (not the body), e.g. <code>attributes.type = "OrderCreated"</code>. Non-matching messages are auto-acked and not billed for delivery. The filter cannot be changed after creation.</li>
+<li><b>Schemas</b>: attach an Avro or Protocol Buffers schema to a topic so invalid messages are rejected at publish time.</li>
+</ul>
+<pre><code class="language-bash">gcloud pubsub topics create order-events
+gcloud pubsub topics create order-events-dlq
+gcloud pubsub subscriptions create billing-sub --topic=order-events \
+  --ack-deadline=60 --enable-message-ordering \
+  --dead-letter-topic=order-events-dlq --max-delivery-attempts=10 \
+  --min-retry-delay=10s --max-retry-delay=300s \
+  --message-filter='attributes.type = "OrderCreated"'
+gcloud pubsub subscriptions create email-sub --topic=order-events \
+  --push-endpoint=https://email-svc-abc.a.run.app/pubsub \
+  --push-auth-service-account=pubsub-pusher@payments-prod-4711.iam.gserviceaccount.com</code></pre>
+
+<h3>Spring Cloud GCP: PubSubTemplate</h3>
+<pre><code class="language-xml">&lt;dependency&gt;
+  &lt;groupId&gt;com.google.cloud&lt;/groupId&gt;
+  &lt;artifactId&gt;spring-cloud-gcp-starter-pubsub&lt;/artifactId&gt;
+&lt;/dependency&gt;</code></pre>
+<pre><code class="language-java">@Service
+public class OrderEventPublisher {
+    private final PubSubTemplate pubSub;          // auto-configured by the starter
+    public OrderEventPublisher(PubSubTemplate pubSub) { this.pubSub = pubSub; }
+
+    public CompletableFuture&lt;String&gt; orderCreated(Order order, String json) {
+        Map&lt;String, String&gt; headers = Map.of(
+            "type", "OrderCreated",
+            GcpPubSubHeaders.ORDERING_KEY, order.id());   // needs publisher.enable-message-ordering=true
+        return pubSub.publish("order-events", json, headers); // future completes with the messageId
+    }
+}
+
+@Component
+public class BillingListener {
+    private final PubSubTemplate pubSub;
+    private final BillingService billing;
+    public BillingListener(PubSubTemplate pubSub, BillingService billing) {
+        this.pubSub = pubSub; this.billing = billing;
+    }
+
+    @EventListener(ApplicationReadyEvent.class)
+    void start() {
+        // streaming pull; the callback runs on the subscriber's executor threads
+        pubSub.subscribe("billing-sub", (BasicAcknowledgeablePubsubMessage msg) -&gt; {
+            try {
+                String body = msg.getPubsubMessage().getData().toStringUtf8();
+                billing.handle(msg.getPubsubMessage().getMessageId(), body); // idempotent!
+                msg.ack();
+            } catch (Exception e) {
+                msg.nack();   // redelivered per retry policy, then dead-lettered
+            }
+        });
+    }
+}</code></pre>
+<pre><code class="language-yaml">spring:
+  cloud:
+    gcp:
+      project-id: payments-prod-4711
+      pubsub:
+        publisher:
+          enable-message-ordering: true
+        subscriber:
+          executor-threads: 8
+          max-ack-extension-period: 600   # seconds the client keeps extending the deadline
+          flow-control:
+            max-outstanding-element-count: 100</code></pre>
+<p>Alternatives: <code>PubSubInboundChannelAdapter</code> (Spring Integration) or the <b>Spring Cloud Stream</b> binder (<code>spring-cloud-gcp-pubsub-stream-binder</code>) with functional <code>Consumer&lt;Message&lt;T&gt;&gt;</code> beans. For local tests use the Pub/Sub <b>emulator</b> (<code>gcloud beta emulators pubsub start</code>, or the Testcontainers <code>PubSubEmulatorContainer</code>) and set <code>spring.cloud.gcp.pubsub.emulator-host</code>.</p>
+<div class="callout warn"><b class="t">Common mistakes</b><ul>
+<li>Acking <i>before</i> processing: a crash loses the message. Ack after the DB commit.</li>
+<li>Long processing with the default 10 s deadline and no lease extension: duplicate processing storm.</li>
+<li>Expecting Kafka-style replay: Pub/Sub has <b>seek</b> (to a snapshot or timestamp, needs retained acked messages), but it is not a log you re-read freely.</li>
+</ul></div>
+
+<h2 id="cloudsql">Cloud SQL and other databases <span class="lvl l2">How it works</span></h2>
+<p>Cloud SQL is "PostgreSQL, MySQL or SQL Server, but Google does the patching, backups, failover and disks". You still design schemas and tune queries (see <a href="postgresql.html">PostgreSQL</a> and <a href="sql-performance.html">SQL performance</a>).</p>
+<table>
+<tr><th>Feature</th><th>Details</th></tr>
+<tr><td>Editions</td><td><b>Enterprise</b> and <b>Enterprise Plus</b> (faster failover, more performance, data cache, longer PITR retention).</td></tr>
+<tr><td>HA (High Availability)</td><td>Regional instance: primary in one zone, standby in another, synchronous replication of storage. Automatic failover on zone failure; same IP after failover. Connections drop, so Hikari must reconnect.</td></tr>
+<tr><td>Read replicas</td><td>Asynchronous copies (same or other region) for read scaling and DR (Disaster Recovery). Your app routes read-only queries there. Replication lag is real.</td></tr>
+<tr><td>Backups</td><td>Automated daily backups + <b>PITR</b> (Point-In-Time Recovery) from write-ahead logs. Restore creates or overwrites an instance. Test restores.</td></tr>
+<tr><td>Private IP</td><td>Instance gets an IP inside your VPC via private services access (VPC peering) or Private Service Connect. No public exposure.</td></tr>
+<tr><td>IAM DB authentication</td><td>Log in as a service account instead of a password; the connector or proxy injects a short-lived OAuth token as password. No DB password to rotate.</td></tr>
+<tr><td>Managed connection pooling</td><td>Newer Enterprise Plus feature (built-in pooler) to protect the DB from serverless connection storms.</td></tr>
+</table>
+
+<h3>How Java connects</h3>
+<pre class="mermaid">
+flowchart LR
+  subgraph App["Spring Boot (Cloud Run / GKE)"]
+    H["HikariCP"] --> J["PostgreSQL JDBC + Cloud SQL socket factory"]
+  end
+  J -- "mTLS, IAM-authorized (ephemeral cert)" --> SQL[("Cloud SQL instance")]
+  subgraph Alt["Alternative: Auth Proxy sidecar"]
+    A1["JDBC to localhost:5432"] --> PX["cloud-sql-proxy"]
+  end
+  PX -- "mTLS" --> SQL
+</pre>
+<p>Both paths fetch an ephemeral client certificate via the Cloud SQL Admin API, so the caller needs <code>roles/cloudsql.client</code>. The <b>Cloud SQL Auth Proxy</b> is a separate binary (sidecar in GKE, or local dev); the <b>Java connector</b> does the same thing inside the JDBC driver.</p>
+<pre><code class="language-xml">&lt;!-- Option 1: plain connector, works with any framework --&gt;
+&lt;dependency&gt;
+  &lt;groupId&gt;com.google.cloud.sql&lt;/groupId&gt;
+  &lt;artifactId&gt;postgres-socket-factory&lt;/artifactId&gt;
+&lt;/dependency&gt;
+&lt;!-- Option 2: Spring Cloud GCP starter (wraps the connector and builds the URL) --&gt;
+&lt;dependency&gt;
+  &lt;groupId&gt;com.google.cloud&lt;/groupId&gt;
+  &lt;artifactId&gt;spring-cloud-gcp-starter-sql-postgresql&lt;/artifactId&gt;
+&lt;/dependency&gt;</code></pre>
+<pre><code class="language-yaml"># Option 1: plain Spring Boot datasource with the socket factory
+spring:
+  datasource:
+    url: jdbc:postgresql:///orders?cloudSqlInstance=payments-prod-4711:europe-west1:orders-db&amp;socketFactory=com.google.cloud.sql.postgres.SocketFactory&amp;ipTypes=PRIVATE
+    username: orders-svc@payments-prod-4711.iam   # IAM DB user (SA email without .gserviceaccount.com)
+    hikari:
+      maximum-pool-size: 5
+      data-source-properties:
+        enableIamAuth: true
+---
+# Option 2: Spring Cloud GCP starter
+spring:
+  cloud:
+    gcp:
+      sql:
+        instance-connection-name: payments-prod-4711:europe-west1:orders-db
+        database-name: orders</code></pre>
+<p>For local development run <code>cloud-sql-proxy payments-dev-4711:europe-west1:orders-db</code> and point JDBC at <code>localhost:5432</code>, or just use a Testcontainers PostgreSQL.</p>
+
+<h3>Choosing a database</h3>
+<table>
+<tr><th>Service</th><th>Model</th><th>Scale</th><th>Pick it for</th></tr>
+<tr><td><b>Cloud SQL</b></td><td>Relational (PostgreSQL, MySQL, SQL Server)</td><td>One primary, read replicas; vertical scaling</td><td>Default for typical OLTP (Online Transaction Processing) microservices</td></tr>
+<tr><td><b>AlloyDB for PostgreSQL</b></td><td>PostgreSQL-compatible, Google storage engine</td><td>Faster than Cloud SQL, columnar engine for analytics, read pools</td><td>Heavy PostgreSQL workloads, mixed OLTP + analytics, vector search</td></tr>
+<tr><td><b>Spanner</b></td><td>Relational, globally distributed, strongly consistent (PostgreSQL or GoogleSQL dialect)</td><td>Horizontal, multi-region, 99.999% SLA option</td><td>Global systems that outgrow one primary (payments, inventory at huge scale)</td></tr>
+<tr><td><b>Firestore</b></td><td>Serverless document DB (JSON-like documents, collections)</td><td>Automatic</td><td>Mobile/web backends, simple document data, real-time listeners</td></tr>
+<tr><td><b>Bigtable</b></td><td>Wide-column key-value (HBase API compatible)</td><td>Massive (TB-PB), low-latency by row key</td><td>Time series, IoT, ad-tech, very high write throughput</td></tr>
+<tr><td><b>BigQuery</b></td><td>Serverless data warehouse (SQL over columnar storage)</td><td>PB-scale scans</td><td>Analytics, reporting, ML. Not for per-request OLTP.</td></tr>
+</table>
+<p>More on SQL vs NoSQL trade-offs: <a href="q-nosql-sql.html">NoSQL vs SQL Q&amp;A</a>.</p>
+
+<h2 id="memorystore">Memorystore and Cloud Storage <span class="lvl l2">How it works</span></h2>
+<h3>Memorystore</h3>
+<p>Managed in-memory data stores, reachable only on private IPs in your VPC. Use them for caching, sessions, rate limits, locks (see <a href="redis.html">Redis</a> and <a href="caching.html">Caching</a>).</p>
+<table>
+<tr><th>Product</th><th>Notes</th></tr>
+<tr><td>Memorystore for Redis</td><td>Single-node (Basic) or primary + replica (Standard, HA) instances. Classic choice.</td></tr>
+<tr><td>Memorystore for Redis Cluster</td><td>Sharded Redis Cluster, scales horizontally, zero-downtime scaling. Client must support cluster mode (Lettuce does).</td></tr>
+<tr><td>Memorystore for Valkey</td><td>GA since 2025. Valkey is the Linux Foundation's open-source fork of Redis 7.2 after Redis changed its license. Wire-compatible: Spring Data Redis with Lettuce works unchanged.</td></tr>
+<tr><td>Memorystore for Memcached</td><td>Simple cache, no persistence.</td></tr>
+</table>
+<p>Spring Boot: <code>spring-boot-starter-data-redis</code> with <code>spring.data.redis.host</code> set to the private IP, plus TLS (in-transit encryption) and AUTH (or IAM auth on cluster/Valkey) as configured. From Cloud Run you need Direct VPC egress.</p>
+
+<h3>Cloud Storage</h3>
+<p>Object storage ("S3 of Google"): <b>buckets</b> hold <b>objects</b> (files + metadata). Location is region, dual-region or multi-region. Storage classes trade storage price against access price and minimum duration:</p>
+<table>
+<tr><th>Class</th><th>Minimum storage duration</th><th>Typical use</th></tr>
+<tr><td>Standard</td><td>none</td><td>Hot data, website assets, data being processed</td></tr>
+<tr><td>Nearline</td><td>30 days</td><td>Accessed about once a month (backups)</td></tr>
+<tr><td>Coldline</td><td>90 days</td><td>Accessed about once a quarter (DR)</td></tr>
+<tr><td>Archive</td><td>365 days</td><td>Compliance archives, rarely read. Still millisecond access, just expensive to read.</td></tr>
+</table>
+<p><b>Lifecycle rules</b> move or delete objects by age; <b>Autoclass</b> moves them automatically by access pattern. Enable <b>uniform bucket-level access</b> (IAM only, no per-object ACLs). Give browsers temporary access with <b>signed URLs</b> instead of proxying bytes through your service. In Spring: <code>spring-cloud-gcp-starter-storage</code> exposes <code>gs://bucket/file</code> as a Spring <code>Resource</code>.</p>
+
+<h2 id="registry">Artifact Registry, Cloud Build and Cloud Deploy <span class="lvl l2">How it works</span></h2>
+<h3>Artifact Registry</h3>
+<p>Artifact Registry stores build outputs: Docker/OCI images, <b>Maven</b> and Gradle artifacts, npm, Python, Go, apt/yum packages. It <b>replaced Container Registry</b> (<code>gcr.io</code>), which was shut down for writes on 18 March 2025; <code>gcr.io</code> URLs can still be served by Artifact Registry "gcr.io repositories".</p>
+<div class="callout"><b class="t">Artifactory vs Artifact Registry</b><b>Artifactory</b> is JFrog's product (self-hosted or JFrog SaaS), often used as a company's central Maven/Docker repository. <b>Artifact Registry</b> is Google Cloud's managed equivalent. They solve the same problem; Artifact Registry is integrated with GCP IAM, vulnerability scanning and GKE/Cloud Run pulls.</div>
+<table>
+<tr><th>Repository mode</th><th>Analogy in Artifactory / Nexus</th><th>Use</th></tr>
+<tr><td>Standard</td><td>Local repository</td><td>Your own images and JARs</td></tr>
+<tr><td>Remote</td><td>Remote / proxy repository</td><td>Caching proxy for Maven Central or Docker Hub: faster builds, survives upstream outages and rate limits</td></tr>
+<tr><td>Virtual</td><td>Virtual / group repository</td><td>One URL that aggregates standard and remote repos with priorities</td></tr>
+</table>
+<p>Image URLs look like <code>REGION-docker.pkg.dev/PROJECT/REPO/IMAGE:TAG</code>; Maven repos like <code>artifactregistry://europe-west1-maven.pkg.dev/PROJECT/REPO</code> (via the Artifact Registry Maven wagon extension) or plain HTTPS with an access token.</p>
+<pre><code class="language-xml">&lt;!-- pom.xml: let Maven authenticate with ADC --&gt;
+&lt;build&gt;
+  &lt;extensions&gt;
+    &lt;extension&gt;
+      &lt;groupId&gt;com.google.cloud.artifactregistry&lt;/groupId&gt;
+      &lt;artifactId&gt;artifactregistry-maven-wagon&lt;/artifactId&gt;
+      &lt;version&gt;2.2.0&lt;/version&gt;
+    &lt;/extension&gt;
+  &lt;/extensions&gt;
+&lt;/build&gt;
+&lt;distributionManagement&gt;
+  &lt;repository&gt;
+    &lt;id&gt;libs&lt;/id&gt;
+    &lt;url&gt;artifactregistry://europe-west1-maven.pkg.dev/payments-prod-4711/libs&lt;/url&gt;
+  &lt;/repository&gt;
+&lt;/distributionManagement&gt;</code></pre>
+<pre><code class="language-bash">gcloud artifacts repositories create apps --repository-format=docker --location=europe-west1
+gcloud auth configure-docker europe-west1-docker.pkg.dev   # docker credential helper</code></pre>
+
+<h3>Cloud Build and Cloud Deploy</h3>
+<p><b>Cloud Build</b> runs build steps (each step is a container) on Google's workers: compile, test, build image, push. <b>Cloud Deploy</b> is a managed continuous delivery service that promotes a release through a pipeline of targets (dev, staging, prod) on Cloud Run or GKE, with approvals, canary and rollback. Many teams use GitHub Actions or GitLab CI instead of Cloud Build, authenticated with Workload Identity Federation (see <a href="devops-cicd.html">CI/CD</a>).</p>
+<pre><code class="language-yaml"># cloudbuild.yaml
+steps:
+  - name: maven:3.9-eclipse-temurin-21
+    entrypoint: mvn
+    args: ["-B", "verify"]
+  - name: gcr.io/cloud-builders/docker
+    args: ["build", "-t", "europe-west1-docker.pkg.dev/$PROJECT_ID/apps/orders:$SHORT_SHA", "."]
+  - name: gcr.io/cloud-builders/docker
+    args: ["push", "europe-west1-docker.pkg.dev/$PROJECT_ID/apps/orders:$SHORT_SHA"]
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    entrypoint: gcloud
+    args: ["deploy", "releases", "create", "rel-$SHORT_SHA", "--delivery-pipeline=orders",
+           "--region=europe-west1", "--images=orders=europe-west1-docker.pkg.dev/$PROJECT_ID/apps/orders:$SHORT_SHA"]
+serviceAccount: projects/$PROJECT_ID/serviceAccounts/builder@$PROJECT_ID.iam.gserviceaccount.com
+options:
+  logging: CLOUD_LOGGING_ONLY</code></pre>
+<pre class="mermaid">
+flowchart LR
+  G["git push"] --> CB["Cloud Build: test, build, push"]
+  CB --> AR[("Artifact Registry")]
+  CB --> CD["Cloud Deploy release"]
+  CD --> DEV["target: dev (Cloud Run)"]
+  DEV -- "promote" --> STG["target: staging"]
+  STG -- "approval + canary" --> PRD["target: prod"]
+</pre>
+
+<h2 id="secrets">Secret Manager <span class="lvl l2">How it works</span></h2>
+<p>Secret Manager is a versioned, IAM-protected vault for small secrets (passwords, API keys, certificates). Each <b>secret</b> has numbered <b>versions</b>; <code>latest</code> is an alias. Access is logged in Cloud Audit Logs.</p>
+<pre><code class="language-bash">printf 's3cr3t' | gcloud secrets create db-password --data-file=- --replication-policy=automatic
+printf 'n3w' | gcloud secrets versions add db-password --data-file=-</code></pre>
+<p>Three ways to use it from Spring Boot:</p>
+<ol>
+<li><b>Cloud Run / GKE injects it</b> as env var or mounted file (<code>--set-secrets=ENV=secret:version</code> or the Secret Manager CSI driver on GKE). The app stays cloud-agnostic. Pin a version for env vars (they are read at instance start); mounted files with <code>latest</code> pick up new versions.</li>
+<li><b>Spring Cloud GCP config data</b>: <code>spring-cloud-gcp-starter-secretmanager</code> plus
+<pre><code class="language-yaml">spring:
+  config:
+    import: sm@           # enable the Secret Manager property source
+  datasource:
+    password: ${sm@db-password}          # latest version in the current project
+    # ${sm@other-project/api-key/3} pins project and version</code></pre></li>
+<li><b>Client library</b> <code>SecretManagerServiceClient.accessSecretVersion(...)</code> for dynamic lookups.</li>
+</ol>
+<div class="callout ok"><b class="t">Even better: no secret at all</b>IAM DB auth for Cloud SQL and service account identity for Google APIs remove most secrets. Keep Secret Manager for third-party credentials.</div>
+
+<h2 id="network">Networking <span class="lvl l3">Deep dive</span></h2>
+<p>A <b>VPC</b> (Virtual Private Cloud) is your private network. In GCP a VPC is <b>global</b>; its <b>subnets</b> are regional IP ranges. Firewall rules decide which traffic may flow. Serverless products (Cloud Run) live outside your VPC and need an explicit bridge into it.</p>
+<table>
+<tr><th>Building block</th><th>What it does</th></tr>
+<tr><td>VPC, subnets</td><td>Custom-mode VPC with one subnet per region you use (e.g. <code>10.10.0.0/20</code> in europe-west1). Secondary ranges for GKE pods/services. <b>Shared VPC</b>: a host project owns the network, service projects use it.</td></tr>
+<tr><td>Firewall rules / policies</td><td>Stateful allow/deny rules by IP range, protocol/port, network tags or service accounts. Implied rules: deny all ingress, allow all egress. Hierarchical firewall policies apply at org/folder level.</td></tr>
+<tr><td>Private Google Access</td><td>VMs without public IPs can still reach Google APIs.</td></tr>
+<tr><td>Private services access</td><td>VPC peering to Google-managed services (Cloud SQL, Memorystore) on private IPs.</td></tr>
+<tr><td>PSC (Private Service Connect)</td><td>A private endpoint (an internal IP in your subnet) for Google APIs, managed services or another team's service, without peering. Newer and more flexible than peering, no overlapping-range problems.</td></tr>
+<tr><td>Direct VPC egress</td><td>Cloud Run instances get IPs directly in your subnet: lower latency, no extra VMs, scales with Cloud Run. Recommended.</td></tr>
+<tr><td>Serverless VPC Access connector</td><td>Older approach: a managed group of small VMs that forward serverless traffic into the VPC. Billed as VMs, throughput limited by connector size.</td></tr>
+<tr><td>Cloud NAT</td><td>Outbound internet for private resources without public IPs. Gives a stable egress IP, e.g. when a partner whitelists your IP. Watch port exhaustion with many connections.</td></tr>
+<tr><td>Cloud Load Balancing</td><td>Global external Application Load Balancer (HTTP(S), L7, anycast IP, managed TLS certs, URL maps to backends: Cloud Run via serverless NEGs (Network Endpoint Groups), GKE, VMs, buckets). Also regional/internal ALBs and passthrough Network Load Balancers (L4).</td></tr>
+<tr><td>Cloud Armor</td><td>WAF (Web Application Firewall) and DDoS (Distributed Denial of Service) protection on the load balancer: OWASP rule sets, IP allow/deny, geo rules, rate limiting.</td></tr>
+<tr><td>Cloud CDN, Cloud DNS</td><td>Edge caching on the external LB; managed DNS zones (public and private).</td></tr>
+</table>
+<pre class="mermaid">
+flowchart LR
+  NET["Internet"] --> ARM["Cloud Armor policy"]
+  ARM --> ALB["Global external Application LB"]
+  ALB --> NEG["Serverless NEG"]
+  NEG --> RUN["Cloud Run: orders"]
+  subgraph VPC["VPC (europe-west1 subnet)"]
+    SQL[("Cloud SQL private IP")]
+    MEM[("Memorystore")]
+    NAT["Cloud NAT"]
+  end
+  RUN -- "Direct VPC egress" --> SQL
+  RUN -- "Direct VPC egress" --> MEM
+  RUN -- "egress to partner API" --> NAT
+  NAT --> PARTNER["Partner API (allow-listed IP)"]
+</pre>
+<pre><code class="language-bash">gcloud run deploy orders --image=... \
+  --network=prod-vpc --subnet=run-europe-west1 \
+  --vpc-egress=private-ranges-only     # or all-traffic to force everything via VPC/Cloud NAT
+gcloud run services update orders --ingress=internal-and-cloud-load-balancing</code></pre>
+<div class="callout warn"><b class="t">Ingress settings</b>Setting Cloud Run ingress to <code>internal-and-cloud-load-balancing</code> means the <code>*.run.app</code> URL cannot be hit directly from the internet, so nobody can bypass Cloud Armor. Without it, your WAF is optional for attackers. TLS and HTTP basics: <a href="net-http-tls.html">HTTP and TLS</a>.</div>
+
+<h2 id="observability">Observability: Logging, Monitoring, Trace <span class="lvl l3">Deep dive</span></h2>
+<p>Google Cloud Observability (formerly Stackdriver, then "operations suite") collects logs, metrics and traces automatically from Cloud Run, GKE and managed services. Concepts (metrics, traces, OpenTelemetry) are covered in <a href="observability.html">Observability</a>.</p>
+<table>
+<tr><th>Product</th><th>What you get</th><th>Spring Boot integration</th></tr>
+<tr><td>Cloud Logging</td><td>Every stdout line is ingested. JSON lines with <code>severity</code>, <code>message</code>, <code>logging.googleapis.com/trace</code> become structured, filterable entries. Log Router sinks to BigQuery/Storage; exclusion filters to save money.</td><td>Boot 3.4+ structured logging: <code>logging.structured.format.console=ecs</code> or <code>logstash</code>; or <code>spring-cloud-gcp-starter-logging</code> which emits the Google JSON format with trace IDs.</td></tr>
+<tr><td>Cloud Monitoring</td><td>Built-in metrics (request latency, instance count, CPU, Pub/Sub backlog <code>num_undelivered_messages</code>, Cloud SQL connections), dashboards, uptime checks, alerting policies, SLOs (Service Level Objectives). Managed Service for Prometheus on GKE.</td><td>Micrometer registry for Stackdriver (<code>micrometer-registry-stackdriver</code>) or OpenTelemetry OTLP export.</td></tr>
+<tr><td>Cloud Trace</td><td>Distributed traces, latency breakdown per span. Cloud Run adds a trace header to incoming requests.</td><td>Micrometer Tracing with an OpenTelemetry bridge exporting OTLP (Google accepts OTLP natively via the Telemetry API) or the Spring Cloud GCP trace starter.</td></tr>
+<tr><td>Error Reporting, Profiler</td><td>Groups stack traces into issues; continuous CPU/heap profiling with low overhead.</td><td>Stack traces in logs are picked up automatically.</td></tr>
+</table>
+<pre><code class="language-yaml"># Boot 3.4+/4.x: JSON logs; trace and span IDs from Micrometer Tracing appear in the MDC
+logging:
+  structured:
+    format:
+      console: logstash
+management:
+  tracing:
+    sampling:
+      probability: 0.1</code></pre>
+<div class="callout"><b class="t">Audit logs</b>Cloud Audit Logs record admin activity (always on, free) and optional data access logs ("who read this secret?"). Turn data access logs on selectively; they can be large.</div>
+
+<h2 id="springgcp">Spring Framework on Google Cloud <span class="lvl l3">Deep dive</span></h2>
+<p>The <code>spring-cloud-gcp</code> project, branded <b>Spring Framework on Google Cloud</b>, is maintained by Google (it moved from the Spring Cloud org to GoogleCloudPlatform in 2.0, with group ID <code>com.google.cloud</code>). It gives Boot starters that auto-configure Google client libraries using ADC and the detected project ID.</p>
+<table>
+<tr><th>spring-cloud-gcp</th><th>Spring Boot</th><th>Spring Cloud</th></tr>
+<tr><td>8.x (from Mar 2026)</td><td>4.0.x</td><td>2025.1.x</td></tr>
+<tr><td>7.x</td><td>3.5.x</td><td>2025.0.x</td></tr>
+<tr><td>6.x</td><td>3.4.x</td><td>2024.0.x</td></tr>
+<tr><td>5.x</td><td>3.2.x, 3.3.x</td><td>2023.0.x</td></tr>
+</table>
+<pre><code class="language-xml">&lt;dependencyManagement&gt;
+  &lt;dependencies&gt;
+    &lt;dependency&gt;
+      &lt;groupId&gt;com.google.cloud&lt;/groupId&gt;
+      &lt;artifactId&gt;spring-cloud-gcp-dependencies&lt;/artifactId&gt;
+      &lt;version&gt;7.5.2&lt;/version&gt;   &lt;!-- pick the line matching your Boot version --&gt;
+      &lt;type&gt;pom&lt;/type&gt;
+      &lt;scope&gt;import&lt;/scope&gt;
+    &lt;/dependency&gt;
+  &lt;/dependencies&gt;
+&lt;/dependencyManagement&gt;</code></pre>
+<table>
+<tr><th>Starter</th><th>Gives you</th></tr>
+<tr><td><code>spring-cloud-gcp-starter</code></td><td>Core: <code>GcpProjectIdProvider</code>, <code>CredentialsProvider</code></td></tr>
+<tr><td><code>-starter-pubsub</code></td><td><code>PubSubTemplate</code>, <code>PubSubAdmin</code>, health indicators, Spring Integration adapters</td></tr>
+<tr><td><code>-pubsub-stream-binder</code></td><td>Spring Cloud Stream binder</td></tr>
+<tr><td><code>-starter-sql-postgresql</code> / <code>-sql-mysql</code></td><td>DataSource via Cloud SQL Java connector; R2DBC variants exist</td></tr>
+<tr><td><code>-starter-secretmanager</code></td><td><code>sm@</code> property source, <code>SecretManagerTemplate</code></td></tr>
+<tr><td><code>-starter-storage</code></td><td><code>gs://</code> Spring Resources</td></tr>
+<tr><td><code>-starter-data-spanner</code>, <code>-data-datastore</code>, <code>-data-firestore</code></td><td>Spring Data repositories for Spanner, Datastore, Firestore (reactive)</td></tr>
+<tr><td><code>-starter-bigquery</code>, <code>-starter-logging</code>, <code>-starter-trace</code>, <code>-starter-kms</code></td><td>BigQuery template, JSON logging, tracing, KMS (Key Management Service) encryption</td></tr>
+</table>
+<div class="callout"><b class="t">Do you need it?</b>Not always. Cloud SQL works with the plain socket factory, secrets can be injected by Cloud Run, logs can use Boot's own structured logging. Spring Cloud GCP shines for Pub/Sub, Spanner/Firestore repositories and the <code>sm@</code> import. Fewer cloud-specific dependencies make local testing and portability easier.</div>
+
+<h2 id="architecture">Reference architecture <span class="lvl l3">Deep dive</span></h2>
+<p>A typical Spring Boot microservice system on GCP: public traffic enters through a global load balancer with Cloud Armor, services run on Cloud Run (or GKE), talk to each other synchronously over authenticated HTTPS and asynchronously over Pub/Sub, and each owns its database. See <a href="arch-microservices.html">Microservices</a> for the patterns behind it.</p>
+<pre class="mermaid">
+flowchart TB
+  USER["Browser / mobile"] --> ARMOR["Cloud Armor + global external ALB + managed TLS"]
+  ARMOR --> GW["Cloud Run: api-gateway / BFF"]
+  GW -- "ID token, run.invoker" --> ORD["Cloud Run: orders-svc"]
+  GW --> CAT["Cloud Run: catalog-svc"]
+  ORD -- "publish OrderCreated" --> PS["Pub/Sub topic: order-events"]
+  PS -- "streaming pull" --> BILL["GKE or Cloud Run worker: billing-svc"]
+  PS -- "push" --> NOTIF["Cloud Run: notification-svc"]
+  PS -- "BigQuery subscription" --> BQ[("BigQuery")]
+  ORD --> SQL1[("Cloud SQL Postgres HA: orders")]
+  CAT --> REDIS[("Memorystore Valkey cache")]
+  CAT --> SQL2[("Cloud SQL: catalog")]
+  BILL --> SQL3[("Cloud SQL: billing")]
+</pre>
+<p>Cross-cutting, not drawn to keep the picture readable: each service has its own <b>service account</b>; secrets in <b>Secret Manager</b>; images in <b>Artifact Registry</b> built by <b>Cloud Build</b> and promoted by <b>Cloud Deploy</b>; Direct VPC egress into a Shared VPC with private IPs for Cloud SQL and Memorystore; <b>Cloud NAT</b> for outbound partner calls; logs, metrics and traces into Cloud Observability; separate projects for dev, staging and prod under a folder.</p>
+<div class="grid2">
+<div class="card"><h4>Why these choices</h4><ul>
+<li>Cloud Run for request-driven services: no cluster to run, scale to zero in dev.</li>
+<li>Billing consumer with streaming pull on an always-on runtime (GKE, worker pool or instance-based Cloud Run), because it must keep consuming.</li>
+<li>Notification via push: bursts scale Cloud Run automatically.</li>
+<li>Database per service, transactional outbox for reliable publishing (see <a href="patterns-system.html">System patterns</a>).</li>
+</ul></div>
+<div class="card"><h4>Resilience checklist</h4><ul>
+<li>Regional services (Cloud Run is regional; Cloud SQL HA).</li>
+<li>Timeouts, retries with backoff and circuit breakers on HTTP calls (<a href="resilience.html">Resilience</a>).</li>
+<li>Idempotent consumers + dead-letter topics with alerts.</li>
+<li>Max instances aligned with DB connection limits.</li>
+</ul></div>
+</div>
+
+<h2 id="cost">Cost tips <span class="lvl l3">Deep dive</span></h2>
+<p>Cloud bills grow from things nobody looks at: idle databases, chatty logs, cross-region traffic and oversized instances. A few habits catch most of it.</p>
+<ul>
+<li><b>Budgets and alerts</b> per project (Billing, Budgets &amp; alerts) and <b>billing export to BigQuery</b> to see what costs what. Label resources (<code>team</code>, <code>service</code>, <code>env</code>).</li>
+<li><b>Cloud Run</b>: request-based billing and min instances 0 for dev; min instances only where latency matters; right-size CPU/memory; higher concurrency means fewer instances. <b>Committed use discounts</b> (CUDs) apply to steady Cloud Run spend too.</li>
+<li><b>Compute Engine / GKE</b>: <b>Spot VMs</b> (much cheaper, can be preempted) for batch and fault-tolerant node pools; CUDs for steady load; sustained use discounts apply automatically to some machine types; Autopilot avoids paying for idle node capacity.</li>
+<li><b>Cloud SQL</b> is billed 24/7: stop dev instances at night, do not enable HA in dev, size storage sensibly (it auto-grows but never shrinks).</li>
+<li><b>Logging</b>: ingestion is charged beyond a free tier. Drop debug logs and health check noise with exclusion filters; do not log whole request bodies.</li>
+<li><b>Network</b>: egress to the internet and across regions costs money; keep chatty services and their DBs in one region. Cloud NAT and load balancers have hourly charges plus data processing.</li>
+<li><b>Storage</b>: lifecycle rules to Nearline/Coldline/Archive, and delete old image tags with Artifact Registry cleanup policies.</li>
+<li><b>Pub/Sub</b>: billed by throughput; filtering avoids delivering (and paying for) unneeded messages; batch small messages.</li>
+<li>Use the <b>Recommender</b> (idle VM, right-sizing and IAM recommendations) and the pricing calculator before you build.</li>
+</ul>
+
+<h2 id="interview">Interview questions <span class="lvl l3">Deep dive</span></h2>
+<details class="qa"><summary><span class="qn">Q1</span>What is the difference between an organization, a folder and a project?</summary><div class="ans">The organization is the root tied to a company domain; folders group projects (teams, environments); a project holds resources and is the unit of billing, API enablement and quotas. IAM and org policies are inherited downward.</div></details>
+<details class="qa"><summary><span class="qn">Q2</span>How does a Spring Boot app on Cloud Run authenticate to Pub/Sub without a key file?</summary><div class="ans">It runs as an attached service account. The Google client libraries use Application Default Credentials, which obtain short-lived tokens from the metadata server. You grant that SA <code>roles/pubsub.publisher</code> on the topic. No JSON key needed.</div></details>
+<details class="qa"><summary><span class="qn">Q3</span>When would you choose GKE over Cloud Run?</summary><div class="ans">When you need Kubernetes features (operators, DaemonSets, service mesh, custom networking, stateful sets), have many services and a platform team, need long-running non-HTTP workloads at steady load, or want fine control of nodes (GPUs, Spot pools). Otherwise Cloud Run is less to operate.</div></details>
+<details class="qa"><summary><span class="qn">Q4</span>Why does a <code>@Scheduled</code> task not run reliably on Cloud Run?</summary><div class="ans">With request-based billing CPU is throttled between requests, and instances can scale to zero. Use Cloud Scheduler calling an endpoint or a Cloud Run job, or switch to instance-based billing with min instances.</div></details>
+<details class="qa"><summary><span class="qn">Q5</span>Explain Cloud Run concurrency and how it interacts with your DB pool.</summary><div class="ans">Concurrency is the max simultaneous requests per instance (default 80). Instances scale by load, so total DB connections = instances x pool size. Cap max instances and size the Hikari pool so that product stays below the database's connection limit.</div></details>
+<details class="qa"><summary><span class="qn">Q6</span>Pub/Sub is at-least-once. How do you handle duplicates?</summary><div class="ans">Make the consumer idempotent: store processed message IDs or business keys with a unique constraint in the same transaction as the side effect, or design operations as upserts. Exactly-once delivery (pull only, regional) reduces redelivery but does not remove the need for idempotent writes.</div></details>
+<details class="qa"><summary><span class="qn">Q7</span>What is the ack deadline and what happens if processing takes longer?</summary><div class="ans">The time the subscriber has to ack before redelivery (10-600 s). The Java client extends the lease automatically up to <code>max-ack-extension-period</code>. If processing exceeds that, the message is redelivered and processed twice.</div></details>
+<details class="qa"><summary><span class="qn">Q8</span>How do you guarantee ordering in Pub/Sub?</summary><div class="ans">Enable message ordering on the subscription and publish with an ordering key. Order is guaranteed per key within a region; use the entity ID as key so events for one aggregate are ordered while different aggregates are processed in parallel.</div></details>
+<details class="qa"><summary><span class="qn">Q9</span>Push vs pull subscriptions?</summary><div class="ans">Push: Pub/Sub POSTs to an HTTPS endpoint, ideal for Cloud Run scaling to zero, rate controlled by Pub/Sub. Pull/streaming pull: your client controls flow, higher throughput, needs an always-running consumer, supports exactly-once.</div></details>
+<details class="qa"><summary><span class="qn">Q10</span>How does the Cloud SQL Java connector differ from the Auth Proxy?</summary><div class="ans">Both get ephemeral certificates via the Admin API and open mTLS connections authorized by IAM. The proxy is a separate process (sidecar or local binary) exposing localhost; the connector is a JDBC socket factory inside the JVM, no extra process. Both support IAM DB authentication.</div></details>
+<details class="qa"><summary><span class="qn">Q11</span>Cloud SQL HA vs read replica?</summary><div class="ans">HA is a synchronous standby in another zone for automatic failover; it does not serve reads. A read replica is an asynchronous copy for read scaling or DR, with lag, and needs manual promotion.</div></details>
+<details class="qa"><summary><span class="qn">Q12</span>What is Workload Identity Federation and why use it in CI?</summary><div class="ans">It lets an external identity (e.g. GitHub's OIDC token) be exchanged via Google STS for a short-lived Google token, scoped by attribute conditions such as the repository. CI deploys to GCP without storing a service account key.</div></details>
+<details class="qa"><summary><span class="qn">Q13</span>Is Artifact Registry the same as Artifactory?</summary><div class="ans">No. Artifactory is JFrog's repository manager; Artifact Registry is Google's managed service with the same role (Docker, Maven, npm...) and standard, remote (proxy) and virtual repositories. Artifact Registry replaced Google's older Container Registry.</div></details>
+<details class="qa"><summary><span class="qn">Q14</span>How does Cloud Run reach a Cloud SQL private IP or Memorystore?</summary><div class="ans">Through Direct VPC egress (instances get subnet IPs) or a Serverless VPC Access connector. Cloud SQL can also be reached through the connector/proxy over public IP with IAM authorization, but Memorystore is private only.</div></details>
+<details class="qa"><summary><span class="qn">Q15</span>How do you stop people bypassing Cloud Armor and calling <code>*.run.app</code> directly?</summary><div class="ans">Set Cloud Run ingress to <code>internal-and-cloud-load-balancing</code> so only the load balancer (and internal traffic) can reach the service.</div></details>
+<details class="qa"><summary><span class="qn">Q16</span>Which database would you pick for a global, strongly consistent ledger?</summary><div class="ans">Spanner: horizontally scalable relational database with external consistency across regions. Cloud SQL or AlloyDB if one region and one primary are enough; they are simpler and cheaper.</div></details>
+
+<h2 id="sources">Sources and further reading</h2>
+<ul class="sources">
+<li><a href="https://docs.cloud.google.com/run/docs/functions/comparison">Compare Cloud Run functions (naming, 1st gen vs current)</a></li>
+<li><a href="https://cloud.google.com/blog/products/serverless/google-cloud-functions-is-now-cloud-run-functions">Cloud Functions is now Cloud Run functions (Google Cloud blog)</a></li>
+<li><a href="https://docs.cloud.google.com/run/docs/configuring/billing-settings">Cloud Run billing settings (request-based vs instance-based)</a></li>
+<li><a href="https://docs.cloud.google.com/run/docs/tips/services-cost-optimization">Best practices for cost-optimized Cloud Run services</a></li>
+<li><a href="https://docs.cloud.google.com/pubsub/docs/subscriber">Pub/Sub: choose a subscription type</a></li>
+<li><a href="https://docs.cloud.google.com/pubsub/docs/subscription-overview">Pub/Sub subscription overview</a></li>
+<li><a href="https://docs.cloud.google.com/container-registry/docs/deprecations/container-registry-deprecation">Container Registry deprecation</a></li>
+<li><a href="https://docs.cloud.google.com/artifact-registry/docs/transition/transition-from-gcr">Transition from Container Registry to Artifact Registry</a></li>
+<li><a href="https://cloud.google.com/blog/products/databases/announcing-general-availability-of-memorystore-for-valkey">Memorystore for Valkey general availability</a></li>
+<li><a href="https://googlecloudplatform.github.io/spring-cloud-gcp/reference/html/index.html">Spring Framework on Google Cloud reference (compatibility, Pub/Sub, Cloud SQL)</a></li>
+<li><a href="https://newreleases.io/project/github/GoogleCloudPlatform/spring-cloud-gcp/release/v8.0.0">spring-cloud-gcp v8.0.0 release (Spring Boot 4 baseline)</a></li>
+<li><a href="https://spring.io/projects/spring-cloud-gcp">Spring Cloud GCP on spring.io</a></li>
+<li><a href="https://cloud.google.com/java/docs/spring">Spring on Google Cloud (Java docs)</a></li>
+</ul>
+</main>
+</body>
+</html>

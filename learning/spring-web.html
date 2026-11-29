@@ -1,0 +1,501 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spring MVC Web Apps</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"></script>
+<script src="assets/site.js"></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs></svg>
+<main>
+<h1>Web applications with Spring Boot (MVC)</h1>
+<p class="lead">How a request travels through Spring MVC, how to write clean REST (Representational State Transfer) controllers with validation and proper error responses, how to call other services, and how to run, observe, shut down and package the app. Assumes <a href="spring-basics.html">basics</a>; container internals are on <a href="spring-core.html">Spring core</a>.</p>
+<div class="tldr"><b>In 30 seconds</b><ul>
+<li>Every request goes: servlet <b>filters</b> → <code>DispatcherServlet</code> → <b>interceptors</b> → your controller method, and JSON is produced by an <code>HttpMessageConverter</code> (Jackson).</li>
+<li>Bind input with <code>@PathVariable</code>, <code>@RequestParam</code>, <code>@RequestBody</code>; validate with <code>@Valid</code>; return <code>ResponseEntity</code> when you need status or headers.</li>
+<li>Handle errors in one <code>@RestControllerAdvice</code> and answer with <code>ProblemDetail</code> (RFC 9457 JSON error format).</li>
+<li>Call other services with <code>RestClient</code> or a declarative <code>@HttpExchange</code> interface.</li>
+<li>Tomcat serves each request on one thread (200 max by default); virtual threads remove that ceiling.</li>
+<li>Expose health and metrics with Actuator, shut down gracefully, ship as a layered jar or a buildpack image.</li>
+</ul></div>
+
+<h2 id="controllers"><span class="lvl l1">Basics</span> A REST controller, end to end</h2>
+<p>A controller is a receptionist: it reads the request, checks the form is filled in correctly, hands the work to a service, and turns the result into a reply. It should hold no business logic.</p>
+<pre><code class="language-java">public record CreateProductRequest(@NotBlank @Size(max = 100) String name,
+                                   @NotNull @Positive BigDecimal price) {}
+public record ProductDto(long id, String name, BigDecimal price) {}
+
+@RestController
+@RequestMapping("/api/products")
+class ProductController {
+    private final ProductService service;
+    ProductController(ProductService service) { this.service = service; }
+
+    @GetMapping("/{id}")                                      // GET /api/products/42
+    ProductDto get(@PathVariable long id) {                   // 200 + JSON; not found handled by advice
+        return service.get(id);
+    }
+
+    @GetMapping                                               // GET /api/products?q=phone&amp;maxPrice=500
+    List&lt;ProductDto&gt; search(@RequestParam(defaultValue = "") String q,
+                            @RequestParam(required = false) BigDecimal maxPrice) {
+        return service.search(q, maxPrice);
+    }
+
+    @PostMapping                                              // POST with JSON body
+    ResponseEntity&lt;ProductDto&gt; create(@Valid @RequestBody CreateProductRequest req,
+                                      UriComponentsBuilder uri) {
+        ProductDto created = service.create(req);
+        return ResponseEntity
+                .created(uri.path("/api/products/{id}").build(created.id()))   // 201 + Location header
+                .body(created);
+    }
+
+    @DeleteMapping("/{id}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)                    // 204
+    void delete(@PathVariable long id) { service.delete(id); }
+
+    @GetMapping("/{id}/image")
+    ResponseEntity&lt;byte[]&gt; image(@PathVariable long id,
+                                 @RequestHeader(value = "If-None-Match", required = false) String etag) {
+        var img = service.image(id);
+        if (img.etag().equals(etag)) return ResponseEntity.status(HttpStatus.NOT_MODIFIED).build();
+        return ResponseEntity.ok().eTag(img.etag()).contentType(MediaType.IMAGE_PNG).body(img.bytes());
+    }
+}</code></pre>
+<table>
+<tr><th>Annotation</th><th>Reads from</th><th>Notes</th></tr>
+<tr><td><code>@PathVariable</code></td><td><code>/products/<b>42</b></code></td><td>Name must match <code>{id}</code> (compile with <code>-parameters</code>, Boot's default).</td></tr>
+<tr><td><code>@RequestParam</code></td><td><code>?q=phone</code>, form fields</td><td>Required by default; use <code>required = false</code>, <code>defaultValue</code>, or <code>Optional&lt;T&gt;</code>.</td></tr>
+<tr><td><code>@RequestBody</code></td><td>Body (JSON)</td><td>Deserialized by Jackson; one per method.</td></tr>
+<tr><td><code>@RequestHeader</code>, <code>@CookieValue</code></td><td>Headers, cookies</td><td></td></tr>
+<tr><td><code>@ModelAttribute</code> (or none)</td><td>Query params bound into an object</td><td>Good for filter objects: <code>search(ProductFilter f)</code>.</td></tr>
+<tr><td><code>Principal</code>, <code>@AuthenticationPrincipal</code></td><td>Security context</td><td>See <a href="spring-security.html">security</a>.</td></tr>
+</table>
+<div class="callout ok"><b class="t">DTOs, not entities</b>
+Return records (DTOs, Data Transfer Objects), never JPA entities: entities leak internal fields, trigger lazy-loading exceptions during JSON writing, and tie your API to your table design.</div>
+
+<h2 id="lifecycle"><span class="lvl l1">Basics</span> The request lifecycle through DispatcherServlet</h2>
+<p>The DispatcherServlet is the front desk of a hotel: every guest (request) passes it, and it calls the right specialists in a fixed order. <a href="spring-basics.html#request-flow">Basics</a> shows the thread view; here are the components.</p>
+<pre class="mermaid">
+flowchart TB
+  R["HTTP request"] --> F["Servlet Filters: security, CORS, logging, tracing"]
+  F --> D["DispatcherServlet"]
+  D --> HM["HandlerMapping: which method matches URL, verb, headers, version?"]
+  HM --> I1["Interceptors preHandle"]
+  I1 --> HA["HandlerAdapter (RequestMappingHandlerAdapter)"]
+  HA --> AR["Argument resolvers: @PathVariable, @RequestBody via HttpMessageConverter, validation"]
+  AR --> C["Your @RestController method"]
+  C --> RV["Return value handler: object to JSON via HttpMessageConverter, or view name"]
+  RV --> I2["Interceptors postHandle, afterCompletion"]
+  C -. exception .-> ER["HandlerExceptionResolvers: @ExceptionHandler, @ResponseStatus, defaults"]
+  ER --> I2
+  I2 --> F2["Filters (after chain.doFilter)"]
+  F2 --> OUT["HTTP response"]
+</pre>
+<table>
+<tr><th>Component</th><th>Job</th><th>You customize it with</th></tr>
+<tr><td><code>Filter</code></td><td>Servlet-level, sees raw request/response, runs for everything (also static files, errors)</td><td><code>OncePerRequestFilter</code> bean, <code>FilterRegistrationBean</code></td></tr>
+<tr><td><code>HandlerMapping</code></td><td>Matches a request to a handler method (<code>RequestMappingHandlerMapping</code>)</td><td><code>@RequestMapping</code> attributes</td></tr>
+<tr><td><code>HandlerInterceptor</code></td><td>Before/after the handler, knows which method was chosen</td><td><code>WebMvcConfigurer.addInterceptors</code></td></tr>
+<tr><td><code>HandlerAdapter</code></td><td>Knows how to invoke that kind of handler</td><td>Rarely</td></tr>
+<tr><td><code>HandlerMethodArgumentResolver</code></td><td>Produces each method parameter</td><td><code>addArgumentResolvers</code> (e.g. resolve a <code>CurrentTenant</code>)</td></tr>
+<tr><td><code>HttpMessageConverter</code></td><td>Body bytes ↔ objects (Jackson JSON, String, byte[], XML)</td><td>Boot 4: <code>ServerHttpMessageConvertersCustomizer</code>; Jackson via <code>JsonMapperBuilderCustomizer</code></td></tr>
+<tr><td><code>HandlerExceptionResolver</code></td><td>Turns exceptions into responses</td><td><code>@RestControllerAdvice</code></td></tr>
+<tr><td><code>ViewResolver</code></td><td>Template name → HTML (Thymeleaf) for <code>@Controller</code></td><td><code>spring.thymeleaf.*</code></td></tr>
+</table>
+<p>Content negotiation: the converter is chosen by the request's <code>Content-Type</code> (input) and <code>Accept</code> header (output). Asking for <code>Accept: application/xml</code> without an XML converter gives <b>406 Not Acceptable</b>; sending an unsupported <code>Content-Type</code> gives <b>415</b>.</p>
+
+<h2 id="validation"><span class="lvl l1">Basics</span> Validation</h2>
+<p>Validation is the bouncer at the door: bad input is rejected with a 400 before it reaches your business logic. Spring uses Jakarta Bean Validation (Hibernate Validator) from <code>spring-boot-starter-validation</code>.</p>
+<pre><code class="language-java">public record SignupRequest(
+        @NotBlank @Email String email,
+        @NotBlank @Size(min = 12, max = 128) String password,
+        @NotNull @Past LocalDate birthDate,
+        @Valid @NotNull Address address,                 // cascade into nested object
+        @Size(max = 5) List&lt;@NotBlank String&gt; tags) {}   // container element constraints
+
+@RestController
+@RequestMapping("/api/users")
+class UserController {
+    @PostMapping
+    UserDto signup(@Valid @RequestBody SignupRequest req) { ... }   // invalid → MethodArgumentNotValidException → 400
+
+    @GetMapping
+    List&lt;UserDto&gt; list(@RequestParam @Min(1) @Max(100) int size) { ... } // method validation (Framework 6.1+) → HandlerMethodValidationException → 400
+}</code></pre>
+<h3>Groups: different rules for create and update</h3>
+<pre><code class="language-java">public interface OnCreate {}
+public interface OnUpdate {}
+
+public record ProductForm(@Null(groups = OnCreate.class) @NotNull(groups = OnUpdate.class) Long id,
+                          @NotBlank(groups = {OnCreate.class, OnUpdate.class}) String name) {}
+
+@PostMapping  ProductDto create(@Validated(OnCreate.class) @RequestBody ProductForm f) { ... }
+@PutMapping   ProductDto update(@Validated(OnUpdate.class) @RequestBody ProductForm f) { ... }</code></pre>
+<p><code>@Valid</code> (standard) cannot select groups; Spring's <code>@Validated</code> can. Constraints without <code>groups</code> belong to <code>Default</code>, which is <b>not</b> checked when you ask for a specific group. Custom rules: write a <code>@Constraint</code> annotation plus a <code>ConstraintValidator</code>, or validate cross-field rules in the service.</p>
+<div class="callout"><b class="t">Validate in the right place</b>
+Format checks (not blank, size, email) at the edge with annotations. Business rules ("email not already taken", "stock available") in the service, because they need the database and must also hold for non-HTTP callers.</div>
+
+<h2 id="errors"><span class="lvl l1">Basics</span> Error handling with ProblemDetail (RFC 9457)</h2>
+<p>Without care, every error looks different. RFC 9457 "Problem Details for HTTP APIs" (it replaced RFC 7807 in 2023) defines one JSON shape, media type <code>application/problem+json</code>, and Spring has a <code>ProblemDetail</code> class for it (since Framework 6).</p>
+<pre><code class="language-json">{
+  "type": "https://api.shop.example/problems/out-of-stock",
+  "title": "Out of stock",
+  "status": 409,
+  "detail": "Only 2 items of SKU 123 left",
+  "instance": "/api/orders",
+  "sku": "123"
+}</code></pre>
+<pre><code class="language-java">public class NotFoundException extends RuntimeException {
+    public NotFoundException(String what, Object id) { super(what + " " + id + " not found"); }
+}
+
+@RestControllerAdvice                                    // applies to all controllers
+class ApiErrors extends ResponseEntityExceptionHandler { // already maps Spring MVC exceptions to ProblemDetail
+
+    @ExceptionHandler(NotFoundException.class)
+    ProblemDetail notFound(NotFoundException ex) {
+        return ProblemDetail.forStatusAndDetail(HttpStatus.NOT_FOUND, ex.getMessage());
+    }
+
+    @ExceptionHandler(OutOfStockException.class)
+    ProblemDetail outOfStock(OutOfStockException ex) {
+        ProblemDetail pd = ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT, ex.getMessage());
+        pd.setType(URI.create("https://api.shop.example/problems/out-of-stock"));
+        pd.setTitle("Out of stock");
+        pd.setProperty("sku", ex.sku());                 // extra fields are allowed
+        return pd;
+    }
+
+    @ExceptionHandler(Exception.class)                    // last resort: never leak stack traces
+    ProblemDetail unexpected(Exception ex) {
+        log.error("Unhandled", ex);
+        return ProblemDetail.forStatus(HttpStatus.INTERNAL_SERVER_ERROR);
+    }
+}</code></pre>
+<ul>
+<li>Or simply set <code>spring.mvc.problemdetails.enabled=true</code> to get ProblemDetail bodies for Spring's own exceptions (400, 404, 405, 415…) without writing an advice.</li>
+<li>Your exceptions can extend <code>ErrorResponseException</code> (it carries a <code>ProblemDetail</code>), or be annotated with <code>@ResponseStatus(HttpStatus.NOT_FOUND)</code>.</li>
+<li>Validation errors: override <code>handleMethodArgumentNotValid</code> to add a list of field errors as a property.</li>
+<li>Errors that never reach the DispatcherServlet (thrown in a filter) are rendered by Boot's <code>/error</code> endpoint (<code>BasicErrorController</code>).</li>
+</ul>
+
+<h2 id="pagination"><span class="lvl l2">How it works</span> Pagination, sorting, file upload, CORS</h2>
+<h3>Pagination</h3>
+<p>Never return "all rows". Spring Data turns <code>?page=0&amp;size=20&amp;sort=price,desc</code> into a <code>Pageable</code> parameter.</p>
+<pre><code class="language-java">@GetMapping
+PagedModel&lt;ProductDto&gt; list(@PageableDefault(size = 20, sort = "name") Pageable pageable) {
+    Page&lt;ProductDto&gt; page = repo.findAll(pageable).map(ProductMapper::toDto);
+    return new PagedModel&lt;&gt;(page);   // stable JSON: {"content":[...],"page":{"size":20,"number":0,"totalElements":..,"totalPages":..}}
+}</code></pre>
+<p>Serializing <code>PageImpl</code> directly produces unstable JSON (Spring Data warns about it since 3.3); return <code>PagedModel</code> or set <code>spring.data.web.pageable.serialization-mode=via-dto</code>. Cap the size with <code>spring.data.web.pageable.max-page-size</code> (default 2000). Offset pages get slow deep into big tables; for feeds use <b>keyset</b> (cursor) pagination: <code>WHERE id &gt; :lastId ORDER BY id LIMIT 20</code>, Spring Data's <code>ScrollPosition</code>/<code>Window</code> (see <a href="sql-performance.html">SQL performance</a>, <a href="api-design.html">API design</a>).</p>
+<h3>File upload</h3>
+<pre><code class="language-java">@PostMapping(path = "/{id}/image", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+ResponseEntity&lt;Void&gt; upload(@PathVariable long id, @RequestParam("file") MultipartFile file) throws IOException {
+    if (!List.of("image/png", "image/jpeg").contains(file.getContentType())) {
+        return ResponseEntity.status(HttpStatus.UNSUPPORTED_MEDIA_TYPE).build();
+    }
+    try (InputStream in = file.getInputStream()) {          // stream it, don't getBytes() huge files
+        storage.save(id, in, file.getSize());
+    }
+    return ResponseEntity.noContent().build();
+}</code></pre>
+<pre><code class="language-yaml">spring.servlet.multipart.max-file-size: 10MB      # default 1MB
+spring.servlet.multipart.max-request-size: 20MB   # default 10MB</code></pre>
+<div class="callout warn"><b class="t">Uploads are untrusted</b>
+Don't trust the client's file name or content type (check magic bytes if it matters), never build file paths from the name, and store outside the web root, ideally in object storage (GCS, S3).</div>
+<h3>CORS (Cross-Origin Resource Sharing)</h3>
+<p>The browser blocks JavaScript on <code>https://shop.example</code> from reading responses of <code>https://api.shop.example</code> unless the API says it's allowed. For non-simple requests the browser first sends an <code>OPTIONS</code> "preflight".</p>
+<pre class="mermaid">
+sequenceDiagram
+  participant B as Browser (shop.example)
+  participant A as API (api.shop.example)
+  B->>A: OPTIONS /api/orders, Origin and Access-Control-Request-Method POST
+  A-->>B: 200, Access-Control-Allow-Origin shop.example, Allow-Methods POST
+  B->>A: POST /api/orders (real request)
+  A-->>B: 201 with Access-Control-Allow-Origin
+</pre>
+<pre><code class="language-java">@Configuration
+class WebConfig implements WebMvcConfigurer {
+    @Override
+    public void addCorsMappings(CorsRegistry registry) {
+        registry.addMapping("/api/**")
+                .allowedOrigins("https://shop.example")       // never "*" together with credentials
+                .allowedMethods("GET", "POST", "PUT", "DELETE")
+                .allowCredentials(true)
+                .maxAge(3600);                                // cache the preflight for 1 h
+    }
+}</code></pre>
+<p>Per controller: <code>@CrossOrigin(origins = "https://shop.example")</code>. With Spring Security, also enable <code>http.cors(Customizer.withDefaults())</code>, otherwise the security filter rejects the preflight before MVC sees it.</p>
+
+<h2 id="cross-cutting"><span class="lvl l2">How it works</span> Filters vs interceptors vs AOP</h2>
+<p>Three layers where you can add code "around" requests. Pick the outermost layer that has the information you need.</p>
+<table>
+<tr><th></th><th>Servlet Filter</th><th>HandlerInterceptor</th><th>AOP aspect</th></tr>
+<tr><td>Belongs to</td><td>Servlet container (Tomcat)</td><td>Spring MVC</td><td>Spring container (any bean)</td></tr>
+<tr><td>Sees</td><td>Raw request/response, can wrap or replace them</td><td>Request + chosen handler method</td><td>Method arguments and return value</td></tr>
+<tr><td>Runs for</td><td>Everything, also static resources and <code>/error</code></td><td>Only requests mapped to handlers</td><td>Any proxied bean call, also non-web</td></tr>
+<tr><td>Can stop the request</td><td>Yes (don't call <code>chain.doFilter</code>)</td><td>Yes (<code>preHandle</code> returns false)</td><td>Yes (throw)</td></tr>
+<tr><td>Typical use</td><td>Security, CORS, request logging, correlation id, compression</td><td>Per-handler checks, locale, timing by handler</td><td>Transactions, caching, metrics on services</td></tr>
+</table>
+<pre><code class="language-java">@Component
+@Order(Ordered.HIGHEST_PRECEDENCE)
+class CorrelationIdFilter extends OncePerRequestFilter {
+    @Override
+    protected void doFilterInternal(HttpServletRequest req, HttpServletResponse res, FilterChain chain)
+            throws ServletException, IOException {
+        String id = Optional.ofNullable(req.getHeader("X-Request-Id")).orElse(UUID.randomUUID().toString());
+        MDC.put("requestId", id);                      // appears in every log line of this request
+        res.setHeader("X-Request-Id", id);
+        try { chain.doFilter(req, res); }
+        finally { MDC.remove("requestId"); }           // threads are reused: always clean up
+    }
+}
+
+class TimingInterceptor implements HandlerInterceptor {
+    @Override
+    public boolean preHandle(HttpServletRequest req, HttpServletResponse res, Object handler) {
+        req.setAttribute("t0", System.nanoTime());
+        return true;
+    }
+    @Override
+    public void afterCompletion(HttpServletRequest req, HttpServletResponse res, Object handler, Exception ex) {
+        if (handler instanceof HandlerMethod hm) log.info("{} {} µs", hm.getMethod().getName(),
+                (System.nanoTime() - (long) req.getAttribute("t0")) / 1000);
+    }
+}
+// register: WebMvcConfigurer.addInterceptors(r -&gt; r.addInterceptor(new TimingInterceptor()).addPathPatterns("/api/**"))</code></pre>
+<p>Note: <code>postHandle</code> is too late to change a <code>@ResponseBody</code> response (already written); use <code>ResponseBodyAdvice</code> for that.</p>
+
+<h2 id="clients"><span class="lvl l2">How it works</span> Calling other services: RestClient and HTTP interfaces</h2>
+<p><code>RestClient</code> (Framework 6.1) is the modern blocking client with a fluent API; it replaces <code>RestTemplate</code> (in maintenance mode). <code>WebClient</code> is the reactive one (<a href="webflux.html">WebFlux</a>). An <b>HTTP interface</b> lets you just declare a Java interface and Spring implements it.</p>
+<pre><code class="language-java">@Bean
+RestClient paymentsClient(RestClient.Builder builder) {          // auto-configured builder: Jackson, observability
+    return builder.baseUrl("https://payments.internal")
+                  .defaultHeader("Accept", "application/json")
+                  .build();
+}
+
+PaymentDto pay(PaymentRequest req) {
+    return paymentsClient.post().uri("/payments")
+            .body(req)
+            .retrieve()
+            .onStatus(HttpStatusCode::is4xxClientError, (request, response) -&gt; {
+                throw new PaymentRejected(response.getStatusCode());
+            })
+            .body(PaymentDto.class);
+}</code></pre>
+<h3>Declarative HTTP interface (@HttpExchange)</h3>
+<pre><code class="language-java">@HttpExchange("/payments")
+public interface PaymentApi {
+    @GetExchange("/{id}")
+    PaymentDto get(@PathVariable String id);
+
+    @PostExchange
+    PaymentDto create(@RequestBody PaymentRequest req);
+}
+
+// Boot 4 / Framework 7: register and configure by group
+@SpringBootApplication
+@ImportHttpServices(group = "payments", types = PaymentApi.class)
+class ShopApplication { ... }</code></pre>
+<pre><code class="language-yaml">spring:
+  http:
+    serviceclient:
+      payments:
+        base-url: https://payments.internal
+        read-timeout: 2s
+    clients:
+      connect-timeout: 1s          # global default for all clients</code></pre>
+<p>In Boot 3.x you build it yourself: <code>HttpServiceProxyFactory.builderFor(RestClientAdapter.create(restClient)).build().createClient(PaymentApi.class)</code>. Boot picks the underlying HTTP library from the classpath: Apache HttpClient, then Jetty, Reactor Netty, the JDK <code>HttpClient</code>, then <code>HttpURLConnection</code>.</p>
+<div class="callout warn"><b class="t">Always set timeouts</b>
+A remote call without a read timeout can hold a request thread forever. Combine timeouts with retries (<code>@Retryable</code>, only for idempotent calls) and circuit breakers (<a href="resilience.html">resilience</a>).</div>
+
+<h2 id="threading"><span class="lvl l2">How it works</span> Embedded Tomcat threading vs virtual threads</h2>
+<p>Tomcat is a restaurant with a fixed number of waiters (threads). Each waiter serves one table from order to bill, including standing idle while the kitchen (database) cooks. Virtual threads give you an unlimited number of cheap waiters.</p>
+<figure>
+<svg viewBox="0 0 760 230" role="img" aria-label="Tomcat NIO connector: acceptor, poller, worker pool, and connections queue">
+  <rect class="box" x="10" y="80" width="110" height="60" rx="8"/><text x="65" y="105" text-anchor="middle">Clients</text><text x="65" y="125" text-anchor="middle" font-size="12" class="muted">TCP connections</text>
+  <rect class="box2" x="160" y="30" width="140" height="60" rx="8"/><text x="230" y="55" text-anchor="middle">Acceptor</text><text x="230" y="75" text-anchor="middle" font-size="12" class="muted">accepts sockets</text>
+  <rect class="box2" x="160" y="130" width="140" height="60" rx="8"/><text x="230" y="155" text-anchor="middle">Poller (NIO)</text><text x="230" y="175" text-anchor="middle" font-size="12" class="muted">waits for readable data</text>
+  <rect class="box3" x="350" y="20" width="250" height="190" rx="10"/><text x="475" y="44" text-anchor="middle" font-weight="600">Worker pool (max 200)</text>
+  <text x="475" y="70" text-anchor="middle" font-size="13">exec-1: filter → controller → DB wait</text>
+  <text x="475" y="95" text-anchor="middle" font-size="13">exec-2: HTTP call wait</text>
+  <text x="475" y="120" text-anchor="middle" font-size="13">…</text>
+  <text x="475" y="145" text-anchor="middle" font-size="13">exec-200: busy</text>
+  <text x="475" y="190" text-anchor="middle" font-size="12" class="muted">virtual threads: one new thread per request</text>
+  <rect class="box4" x="640" y="80" width="110" height="60" rx="8"/><text x="695" y="105" text-anchor="middle">DB pool</text><text x="695" y="125" text-anchor="middle" font-size="12" class="muted">Hikari: 10</text>
+  <line class="line" x1="120" y1="100" x2="158" y2="65" marker-end="url(#ah)"/>
+  <line class="line" x1="230" y1="90" x2="230" y2="128" marker-end="url(#ah)"/>
+  <line class="line" x1="300" y1="160" x2="348" y2="130" marker-end="url(#ah)"/>
+  <line class="line" x1="600" y1="110" x2="638" y2="110" marker-end="url(#ah)"/>
+</svg>
+<figcaption>NIO (non-blocking I/O) connector: few threads accept and watch thousands of connections; a worker thread is used only while a request is being processed, and it blocks during DB or HTTP calls.</figcaption>
+</figure>
+<table>
+<tr><th>Property</th><th>Default</th><th>Meaning</th></tr>
+<tr><td><code>server.tomcat.threads.max</code></td><td>200</td><td>Max worker threads = max concurrent requests in processing</td></tr>
+<tr><td><code>server.tomcat.threads.min-spare</code></td><td>10</td><td>Threads kept alive when idle</td></tr>
+<tr><td><code>server.tomcat.max-connections</code></td><td>8192</td><td>Open connections Tomcat accepts and watches</td></tr>
+<tr><td><code>server.tomcat.accept-count</code></td><td>100</td><td>OS backlog once max-connections is reached; beyond that, connections are refused</td></tr>
+<tr><td><code>server.tomcat.connection-timeout</code></td><td>20s (Tomcat default)</td><td>Wait for the request line after connecting</td></tr>
+</table>
+<div class="grid2">
+<div class="card"><h4>Platform thread pool</h4><p>200 requests block on I/O at once; request 201 waits. Raising to 2000 threads costs memory (about 1 MB stack reserved each) and context switching. Predictable, and it naturally limits load on the DB.</p></div>
+<div class="card"><h4>Virtual threads (<code>spring.threads.virtual.enabled=true</code>)</h4><p>Each request gets a new virtual thread; blocking unmounts it from the carrier. Thousands of concurrent slow requests are fine. The bottleneck moves to the DB pool and downstream services, so add limits there (<a href="spring-core.html#threads">details</a>, <a href="multithreading.html">multithreading</a>).</p></div>
+</div>
+<p>Rule of thumb: I/O-bound service on Java 21+ (ideally 24+, no <code>synchronized</code> pinning) → turn virtual threads on. Need streaming/backpressure or very high fan-out → consider <a href="webflux.html">WebFlux</a>.</p>
+
+<h2 id="actuator"><span class="lvl l3">Deep dive</span> Actuator endpoints</h2>
+<p>Actuator is the dashboard of your car: speed, fuel, warning lights, available over HTTP for monitoring tools and Kubernetes. Add <code>spring-boot-starter-actuator</code>.</p>
+<table>
+<tr><th>Endpoint (<code>/actuator/…</code>)</th><th>Shows</th></tr>
+<tr><td><code>health</code>, <code>health/liveness</code>, <code>health/readiness</code></td><td>UP/DOWN, aggregated from DB, disk, broker checks; probes for Kubernetes (on by default in Boot 4)</td></tr>
+<tr><td><code>info</code></td><td>Build/git info, app version</td></tr>
+<tr><td><code>metrics</code>, <code>prometheus</code></td><td>Micrometer metrics (<code>http.server.requests</code>, JVM, Hikari, Tomcat threads); Prometheus format needs <code>micrometer-registry-prometheus</code></td></tr>
+<tr><td><code>env</code>, <code>configprops</code></td><td>Resolved properties and where they came from (values masked by default)</td></tr>
+<tr><td><code>beans</code>, <code>conditions</code>, <code>mappings</code></td><td>All beans, auto-configuration report, all URL mappings</td></tr>
+<tr><td><code>loggers</code></td><td>View and change log levels at runtime (POST)</td></tr>
+<tr><td><code>threaddump</code>, <code>heapdump</code></td><td>Diagnose stuck threads and memory</td></tr>
+<tr><td><code>scheduledtasks</code>, <code>startup</code>, <code>httpexchanges</code>, <code>sbom</code></td><td>Scheduled jobs, startup steps, recent requests (needs a repository bean), software bill of materials</td></tr>
+<tr><td><code>shutdown</code></td><td>Stops the app (disabled by default)</td></tr>
+</table>
+<pre><code class="language-yaml">management:
+  endpoints:
+    web:
+      exposure:
+        include: health, info, prometheus     # only "health" is exposed over HTTP by default
+  endpoint:
+    health:
+      show-details: when-authorized
+      probes:
+        enabled: true
+  server:
+    port: 8081                                # separate port, not reachable from the internet</code></pre>
+<div class="callout bad"><b class="t">Never expose everything publicly</b>
+<code>include: "*"</code> on a public port leaks configuration, and <code>heapdump</code> contains secrets in memory. Use a management port, network policy, or Spring Security.</div>
+<p>Readiness should reflect "can I take traffic" (warm caches, required dependencies); liveness only "is the process stuck". Don't include the database in liveness, or a DB outage restarts every pod. More in <a href="observability.html">observability</a> and <a href="arch-kubernetes.html">Kubernetes</a>.</p>
+
+<h2 id="shutdown"><span class="lvl l3">Deep dive</span> Graceful shutdown</h2>
+<p>Graceful shutdown means "stop taking new orders, finish the ones in the kitchen, then close". It is on by default since Boot 3.4 (<code>server.shutdown=graceful</code>).</p>
+<pre class="mermaid">
+sequenceDiagram
+  participant K as Kubernetes
+  participant A as Spring Boot app
+  participant W as Web server
+  K->>A: SIGTERM
+  A->>A: readiness becomes REFUSING_TRAFFIC
+  A->>W: stop accepting new requests
+  W->>W: finish in-flight requests (up to timeout-per-shutdown-phase)
+  A->>A: stop SmartLifecycle beans: listeners, schedulers
+  A->>A: @PreDestroy, close DataSource
+  A-->>K: process exits
+  Note over K: SIGKILL after terminationGracePeriodSeconds (default 30s)
+</pre>
+<pre><code class="language-yaml">server.shutdown: graceful                    # default since 3.4; "immediate" to disable
+spring.lifecycle.timeout-per-shutdown-phase: 20s   # default 30s; keep it below the pod's grace period</code></pre>
+<p>In Kubernetes, add a short <code>preStop</code> sleep (a few seconds) so the load balancer removes the pod from its endpoints before the app stops accepting connections. Also make <code>@Async</code> executors wait: <code>spring.task.execution.shutdown.await-termination=true</code>.</p>
+
+<h2 id="packaging"><span class="lvl l3">Deep dive</span> Packaging: fat jar, layered jar, buildpacks</h2>
+<p>Boot builds one runnable "fat" (uber) jar that contains your classes, all dependency jars and a small launcher.</p>
+<pre><code class="language-bash">app.jar
+├── META-INF/MANIFEST.MF        # Main-Class: org.springframework.boot.loader.launch.JarLauncher, Start-Class: com.shop.ShopApplication
+├── org/springframework/boot/loader/...   # the launcher
+└── BOOT-INF/
+    ├── classes/                # your code and application.yml
+    ├── lib/                    # dependency jars (nested, read without unpacking)
+    ├── classpath.idx
+    └── layers.idx              # which files go into which layer</code></pre>
+<h3>Layered jar for Docker</h3>
+<p>Dependencies change rarely, your code changes every commit. Layers let Docker cache the big part. Default layers: <code>dependencies</code>, <code>spring-boot-loader</code>, <code>snapshot-dependencies</code>, <code>application</code>.</p>
+<pre><code class="language-dockerfile">FROM eclipse-temurin:25-jre AS extract
+WORKDIR /app
+COPY target/app.jar app.jar
+RUN java -Djarmode=tools -jar app.jar extract --layers --launcher --destination extracted   # Boot 3.3+
+
+FROM eclipse-temurin:25-jre
+WORKDIR /app
+COPY --from=extract /app/extracted/dependencies/ ./
+COPY --from=extract /app/extracted/spring-boot-loader/ ./
+COPY --from=extract /app/extracted/snapshot-dependencies/ ./
+COPY --from=extract /app/extracted/application/ ./        # only this layer changes per commit
+USER 1000
+ENTRYPOINT ["java", "org.springframework.boot.loader.launch.JarLauncher"]</code></pre>
+<h3>Buildpacks: no Dockerfile at all</h3>
+<pre><code class="language-bash">./mvnw spring-boot:build-image -Dspring-boot.build-image.imageName=shop/orders:1.4.0
+./gradlew bootBuildImage</code></pre>
+<p>Cloud Native Buildpacks (Paketo) pick a JRE, use the layers, set memory flags, run as non-root and produce reproducible images. Faster startup options: CDS (Class Data Sharing) / the Java 24+ AOT cache, or a GraalVM native image (<code>-Pnative</code>). See <a href="devops-docker.html">Docker</a>. Boot 4 removed the "fully executable" jar launch scripts; run with <code>java -jar</code>.</p>
+
+<h2 id="versioning"><span class="lvl l3">Deep dive</span> API versioning in Boot 4</h2>
+<p>Before Framework 7 you put <code>/v1/</code> in paths by hand. Now Spring resolves a version from the request and routes to the method declared for that version.</p>
+<pre class="mermaid">
+flowchart LR
+  R["Request: header API-Version 1.2"] --> RS["ApiVersionResolver (header, query, path segment, media type)"]
+  RS --> P["ApiVersionParser: 1.2 to semantic version 1.2.0"]
+  P --> V{"Supported?"}
+  V -- no --> E["400 InvalidApiVersionException"]
+  V -- yes --> M["HandlerMapping picks version 1.1+ method"]
+  M --> DH["Deprecation handler adds Deprecation and Sunset headers"]
+</pre>
+<pre><code class="language-yaml">spring:
+  mvc:
+    apiversion:
+      use:
+        header: API-Version          # or query-parameter, path-segment (index), media-type-parameter
+      default-version: 1.0           # used when the request has none
+      supported: 1.0, 1.1, 2.0</code></pre>
+<pre><code class="language-java">@RestController
+@RequestMapping("/api/accounts")
+class AccountController {
+    @GetMapping(path = "/{id}", version = "1.0")    // exactly 1.0
+    AccountV1 getV1(@PathVariable long id) { ... }
+
+    @GetMapping(path = "/{id}", version = "1.1+")   // 1.1 and every later version (baseline)
+    AccountV2 get(@PathVariable long id) { ... }
+}
+
+// Client side
+RestClient client = RestClient.builder()
+        .baseUrl("https://api.shop.example")
+        .apiVersionInserter(ApiVersionInserter.useHeader("API-Version"))
+        .build();
+AccountV2 a = client.get().uri("/api/accounts/1").apiVersion("1.1").retrieve().body(AccountV2.class);
+
+// HTTP interface: @GetExchange(url = "/{id}", version = "1.1")</code></pre>
+<p>Unsupported versions give 400; a missing one gives 400 unless a default is set or versions are optional. A deprecation handler can send <code>Deprecation</code> (RFC 9745), <code>Sunset</code> (RFC 8594) and <code>Link</code> headers. Without Boot, configure it via <code>WebMvcConfigurer.configureApiVersioning(ApiVersionConfigurer)</code>. Which strategy to pick (path vs header) is an API design question: see <a href="api-design.html">API design</a>.</p>
+
+<h2 id="interview"><span class="lvl l3">Deep dive</span> Interview questions</h2>
+<details class="qa"><summary><span class="qn">Q1</span>Walk through what happens when a request hits a Spring MVC app.</summary><div class="ans">Tomcat assigns a worker thread → filter chain (security, CORS, logging) → <code>DispatcherServlet</code> → <code>HandlerMapping</code> finds the method → interceptors' <code>preHandle</code> → <code>HandlerAdapter</code> invokes it, argument resolvers bind parameters (message converters read JSON, validation runs) → controller → return value written via a message converter → interceptors' <code>afterCompletion</code> → filters finish. Exceptions go to <code>HandlerExceptionResolver</code>s (<code>@ExceptionHandler</code>).</div></details>
+<details class="qa"><summary><span class="qn">Q2</span>Filter vs interceptor: when do you use which?</summary><div class="ans">Filter: container-level, sees every request including static and error dispatches, can wrap request/response; use for security, CORS, correlation ids. Interceptor: Spring MVC-level, knows the handler method; use for handler-specific checks or metrics. AOP for service-layer concerns.</div></details>
+<details class="qa"><summary><span class="qn">Q3</span>How do you return consistent errors?</summary><div class="ans">One <code>@RestControllerAdvice</code> (optionally extending <code>ResponseEntityExceptionHandler</code>) mapping exceptions to <code>ProblemDetail</code> (RFC 9457, <code>application/problem+json</code>), or <code>spring.mvc.problemdetails.enabled=true</code>. Include type, title, status, detail; never stack traces.</div></details>
+<details class="qa"><summary><span class="qn">Q4</span>@Valid vs @Validated?</summary><div class="ans"><code>@Valid</code> is Jakarta standard: triggers validation and cascades into nested objects, but no groups. <code>@Validated</code> is Spring's: supports validation groups and, on a class, enables method-level validation on beans. In controllers since Framework 6.1, constraints on parameters are validated natively.</div></details>
+<details class="qa"><summary><span class="qn">Q5</span>RestTemplate, RestClient, WebClient, HTTP interface?</summary><div class="ans">RestTemplate: old blocking template API, maintenance mode. RestClient: blocking fluent API (6.1+), the default choice for MVC apps. WebClient: reactive, non-blocking. HTTP interface (<code>@HttpExchange</code>): declarative interface backed by either; Boot 4 auto-configures them via <code>@ImportHttpServices</code> and <code>spring.http.serviceclient.*</code>.</div></details>
+<details class="qa"><summary><span class="qn">Q6</span>Your service shows high latency at 200 concurrent users. What do you check?</summary><div class="ans">Tomcat busy threads (<code>tomcat.threads.busy</code> metric) vs <code>threads.max</code>; Hikari pending connections (<code>hikaricp.connections.pending</code>); slow downstream calls without timeouts; thread dump for blocked threads. Fix: timeouts, fewer/faster DB queries, right pool sizes, virtual threads for I/O-bound work.</div></details>
+<details class="qa"><summary><span class="qn">Q7</span>What does graceful shutdown do?</summary><div class="ans">On SIGTERM, the web server stops accepting new requests and waits for in-flight ones up to <code>spring.lifecycle.timeout-per-shutdown-phase</code> (30 s default), then lifecycle beans stop and the context closes. Default since Boot 3.4. Pair with readiness probes and a preStop hook in Kubernetes.</div></details>
+<details class="qa"><summary><span class="qn">Q8</span>Why use a layered jar?</summary><div class="ans">Docker caches image layers. Splitting dependencies (rarely change) from application classes (change every build) means a rebuild pushes and pulls only a few kilobytes instead of the full ~100 MB jar.</div></details>
+<details class="qa"><summary><span class="qn">Q9</span>How does API versioning work in Spring Boot 4?</summary><div class="ans">Configure where the version comes from (<code>spring.mvc.apiversion.use.header</code> etc.), then declare <code>version = "1.0"</code> or a baseline <code>"1.1+"</code> on mappings. Spring parses it as a semantic version, rejects unsupported ones with 400, picks the best matching handler, and can add deprecation headers. Clients set it with <code>ApiVersionInserter</code>.</div></details>
+<details class="qa"><summary><span class="qn">Q10</span>Which Actuator endpoints would you expose in production?</summary><div class="ans"><code>health</code> (with liveness/readiness groups), <code>info</code>, <code>prometheus</code>, ideally on a separate management port. Sensitive ones (<code>env</code>, <code>heapdump</code>, <code>loggers</code>) only behind authentication on an internal network.</div></details>
+
+<h2 id="sources">Sources and further reading</h2>
+<ul class="sources">
+<li><a href="https://docs.spring.io/spring-framework/reference/web/webmvc.html">Spring Framework reference: Spring Web MVC</a></li>
+<li><a href="https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-ann-rest-exceptions.html">Spring Framework reference: Error responses (ProblemDetail)</a></li>
+<li><a href="https://docs.spring.io/spring-framework/reference/web/webmvc-versioning.html">Spring Framework reference: API versioning</a></li>
+<li><a href="https://spring.io/blog/2025/09/16/api-versioning-in-spring/">spring.io blog: API versioning in Spring</a></li>
+<li><a href="https://docs.spring.io/spring-boot/4.2/reference/io/rest-client.html">Spring Boot reference: Calling REST services (RestClient, HTTP service clients)</a></li>
+<li><a href="https://docs.spring.io/spring-boot/reference/web/graceful-shutdown.html">Spring Boot reference: Graceful shutdown</a></li>
+<li><a href="https://docs.spring.io/spring-boot/reference/actuator/endpoints.html">Spring Boot reference: Actuator endpoints</a></li>
+<li><a href="https://docs.spring.io/spring-boot/reference/packaging/container-images/efficient-images.html">Spring Boot reference: Efficient container images (layers)</a></li>
+<li><a href="https://github.com/spring-projects/spring-boot/wiki/Spring-Boot-4.0-Migration-Guide">Spring Boot 4.0 migration guide</a></li>
+<li><a href="https://www.rfc-editor.org/rfc/rfc9457">RFC 9457: Problem Details for HTTP APIs</a></li>
+<li><a href="https://www.baeldung.com/spring-mvc-handlerinterceptor-vs-filter">Baeldung: HandlerInterceptors vs. Filters in Spring MVC</a></li>
+<li><a href="https://www.baeldung.com/spring-boot-bean-validation">Baeldung: Validation in Spring Boot</a></li>
+</ul>
+</main>
+</body>
+</html>

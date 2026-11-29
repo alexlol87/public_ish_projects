@@ -1,0 +1,827 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Apache Kafka and event streaming</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"></script>
+<script src="assets/site.js"></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs></svg>
+<main>
+<h1>Apache Kafka and event streaming</h1>
+<p class="lead">How Kafka stores events as an append-only log, how producers, brokers and consumer groups work together, what "exactly-once" really means, and how to build, test and run Kafka services with Spring for Apache Kafka. Versions: Apache Kafka 4.x (KRaft only), Spring for Apache Kafka 4.0 (Spring Boot 4) with notes for 3.x (Boot 3.5).</p>
+<div class="tldr"><b>In 30 seconds</b><ul>
+<li>Kafka is a <b>distributed, replicated log</b>: producers append records to the end, consumers read at their own position (the <b>offset</b>). Reading does not delete anything; records expire by time or size, or are compacted by key.</li>
+<li>A <b>topic</b> is split into <b>partitions</b>. Order is guaranteed only <i>inside</i> one partition, and the record <b>key</b> decides the partition, so "all events for order 42 in order" means "use the order id as key".</li>
+<li>A <b>consumer group</b> shares the partitions of a topic: each partition goes to exactly one member. Partitions = maximum parallelism. Since Kafka 4.2, <b>share groups</b> also give queue-style consumption where many consumers read one partition.</li>
+<li>Durability comes from <b>replication</b>: <code>acks=all</code> + <code>min.insync.replicas=2</code> + replication factor 3 is the usual safe setup. ZooKeeper is gone since Kafka 4.0; the cluster runs on <b>KRaft</b>.</li>
+<li>Default delivery is <b>at-least-once</b>, so consumers must be idempotent. Exactly-once exists for read-process-write <i>inside Kafka</i> (idempotent producer + transactions).</li>
+<li>In Spring: <code>KafkaTemplate</code> to send, <code>@KafkaListener</code> to receive, <code>DefaultErrorHandler</code> or <code>@RetryableTopic</code> for retries and a DLT (dead-letter topic), Testcontainers for tests.</li>
+</ul></div>
+<p>General queue and publish/subscribe concepts (point-to-point vs pub/sub, outbox, idempotent consumers, sagas) are on <a href="arch-messaging.html">Messaging architecture</a>. RabbitMQ interview questions are on <a href="q-rabbitmq.html">RabbitMQ Q&amp;A</a>. This page is about Kafka itself.</p>
+
+<h2 id="log">Log vs queue: the core idea <span class="lvl l1">Basics</span></h2>
+<p>A traditional queue (RabbitMQ, JMS (Java Message Service), SQS) is like a <b>to-do pile</b>: a worker takes a task, finishes it, and the task is gone. Kafka is like a <b>ship's logbook</b>: entries are written at the end, never changed, and anyone can read from any page. Each reader keeps a bookmark (its offset).</p>
+<figure>
+<svg viewBox="0 0 760 300" role="img" aria-label="Queue deletes messages on ack, Kafka log keeps them and each consumer group has its own offset">
+  <text x="10" y="22" font-weight="700">Traditional queue: message removed after ack</text>
+  <rect class="box" x="20" y="40" width="60" height="40" rx="6"/><text x="50" y="65" text-anchor="middle">P</text>
+  <path class="line" d="M80,60 L120,60" marker-end="url(#ah)"/>
+  <rect class="box2" x="125" y="40" width="44" height="40"/><text x="147" y="65" text-anchor="middle">m5</text>
+  <rect class="box2" x="169" y="40" width="44" height="40"/><text x="191" y="65" text-anchor="middle">m4</text>
+  <rect class="box2" x="213" y="40" width="44" height="40"/><text x="235" y="65" text-anchor="middle">m3</text>
+  <path class="line" d="M260,60 L300,60" marker-end="url(#ah)"/>
+  <rect class="box3" x="305" y="40" width="80" height="40" rx="6"/><text x="345" y="65" text-anchor="middle">worker A</text>
+  <text x="400" y="56" font-size="13" class="muted">m1, m2 acked = deleted.</text>
+  <text x="400" y="74" font-size="13" class="muted">Broker tracks per-message state, pushes to consumers.</text>
+
+  <text x="10" y="128" font-weight="700">Kafka partition: append-only log, consumers keep their own offset</text>
+  <rect class="box" x="20" y="150" width="60" height="40" rx="6"/><text x="50" y="175" text-anchor="middle">P</text>
+  <g font-size="13">
+  <rect class="box2" x="100" y="150" width="50" height="40"/><text x="125" y="175" text-anchor="middle">0</text>
+  <rect class="box2" x="150" y="150" width="50" height="40"/><text x="175" y="175" text-anchor="middle">1</text>
+  <rect class="box2" x="200" y="150" width="50" height="40"/><text x="225" y="175" text-anchor="middle">2</text>
+  <rect class="box2" x="250" y="150" width="50" height="40"/><text x="275" y="175" text-anchor="middle">3</text>
+  <rect class="box2" x="300" y="150" width="50" height="40"/><text x="325" y="175" text-anchor="middle">4</text>
+  <rect class="box2" x="350" y="150" width="50" height="40"/><text x="375" y="175" text-anchor="middle">5</text>
+  <rect class="box4" x="400" y="150" width="50" height="40" stroke-dasharray="4 3"/><text x="425" y="175" text-anchor="middle">6…</text>
+  </g>
+  <path class="line" d="M80,170 L398,140" marker-end="url(#ah)"/>
+  <text x="300" y="138" font-size="12" class="muted">append at end</text>
+  <path class="line" d="M175,250 L175,194" marker-end="url(#ah)"/>
+  <rect class="box3" x="110" y="252" width="140" height="36" rx="6"/><text x="180" y="275" text-anchor="middle" font-size="13">group "billing" @1</text>
+  <path class="line" d="M375,250 L375,194" marker-end="url(#ah)"/>
+  <rect class="box3" x="310" y="252" width="150" height="36" rx="6"/><text x="385" y="275" text-anchor="middle" font-size="13">group "search" @5</text>
+  <text x="480" y="168" font-size="13">Old records stay until retention</text>
+  <text x="480" y="186" font-size="13">(e.g. 7 days) or compaction.</text>
+  <text x="480" y="204" font-size="13">New group can replay from 0.</text>
+  <text x="480" y="222" font-size="13">Consumers <b>pull</b> in batches.</text>
+</svg>
+<figcaption>In a queue, consuming is destructive. In Kafka, consuming only moves a bookmark. Many independent groups can read the same data at their own speed, and you can rewind.</figcaption>
+</figure>
+<div class="grid2">
+<div class="card"><h4>Traditional broker (RabbitMQ style)</h4><ul>
+<li>Smart broker: routing (exchanges), per-message ack, redelivery, priorities, TTL (time to live).</li>
+<li>Message gone once acked. Replay is not a built-in feature.</li>
+<li>Great for task distribution and complex routing.</li>
+</ul></div>
+<div class="card"><h4>Kafka (log style)</h4><ul>
+<li>Simple broker, smart clients: broker stores bytes, consumer tracks its offset.</li>
+<li>Retention by time/size, replay, many readers, very high throughput (sequential disk I/O, batching, zero-copy).</li>
+<li>Great for event streaming, event sourcing, CDC (change data capture), analytics pipelines.</li>
+</ul></div>
+</div>
+<p><b>Event streaming</b> means treating business facts ("OrderPlaced", "PaymentFailed") as a continuous, durable stream that many systems react to, now or later. Kafka is the de-facto platform for that.</p>
+
+<h2 id="concepts">Topics, partitions, offsets <span class="lvl l1">Basics</span></h2>
+<p>A <b>topic</b> is a named stream ("orders"). It is split into <b>partitions</b> so it can be spread over many machines and read in parallel. Every record in a partition gets a sequential number, the <b>offset</b>.</p>
+<pre class="mermaid">flowchart LR
+  P1["Producer (key = orderId)"] --> T
+  subgraph T["topic: orders (3 partitions)"]
+    direction TB
+    p0["partition 0: offsets 0..812"]
+    p1["partition 1: offsets 0..790"]
+    p2["partition 2: offsets 0..805"]
+  end
+  p0 --> B1["broker 1 (leader of p0)"]
+  p1 --> B2["broker 2 (leader of p1)"]
+  p2 --> B3["broker 3 (leader of p2)"]
+</pre>
+<ul>
+<li><b>Record</b> (a.k.a. message, event): key (optional bytes), value (bytes), headers, timestamp. Kafka itself does not care about the format: serialization is the client's job.</li>
+<li><b>Partition</b>: an ordered, immutable sequence of records. The unit of parallelism, ordering, and replication.</li>
+<li><b>Offset</b>: the position of a record in its partition (64-bit, only grows). A consumer's committed offset means "next record I will read".</li>
+<li><b>Broker</b>: one Kafka server. A <b>cluster</b> is several brokers. Each partition has one <b>leader</b> broker that handles writes and (by default) reads.</li>
+<li><b>Key</b>: decides the partition. Same key → same partition → strict order for that key.</li>
+</ul>
+<div class="callout"><b class="t">Rule of thumb</b>If you need "events for the same entity processed in order", make the entity id the key. There is no global order across partitions, and you should not need it.</div>
+
+<h3>Segments, retention, compaction</h3>
+<p>On disk a partition is a directory of <b>segment</b> files (default up to 1 GiB, <code>segment.bytes</code>), each with an offset index and a time index. Only the newest (active) segment is written to. Old segments are deleted or compacted as a whole, which is why deletion is cheap.</p>
+<figure>
+<svg viewBox="0 0 760 230" role="img" aria-label="Partition segments and log compaction keeping only latest value per key">
+  <text x="10" y="22" font-weight="700">orders-0/ on disk</text>
+  <g font-size="13">
+  <rect class="box4" x="20" y="35" width="170" height="44" rx="4"/><text x="105" y="55" text-anchor="middle">00000000.log</text><text x="105" y="71" text-anchor="middle" class="muted">offsets 0..4999 (old)</text>
+  <rect class="box2" x="200" y="35" width="170" height="44" rx="4"/><text x="285" y="55" text-anchor="middle">00005000.log</text><text x="285" y="71" text-anchor="middle" class="muted">5000..9999</text>
+  <rect class="box3" x="380" y="35" width="170" height="44" rx="4"/><text x="465" y="55" text-anchor="middle">00010000.log</text><text x="465" y="71" text-anchor="middle" class="muted">active, appended</text>
+  <text x="565" y="55">+ .index, .timeindex</text>
+  <text x="565" y="73" class="muted">per segment</text>
+  </g>
+  <text x="10" y="120" font-weight="700">cleanup.policy=compact: keep the latest value per key</text>
+  <g font-size="13">
+  <rect class="box" x="20" y="135" width="60" height="36"/><text x="50" y="158" text-anchor="middle">A=1</text>
+  <rect class="box" x="80" y="135" width="60" height="36"/><text x="110" y="158" text-anchor="middle">B=1</text>
+  <rect class="box" x="140" y="135" width="60" height="36"/><text x="170" y="158" text-anchor="middle">A=2</text>
+  <rect class="box" x="200" y="135" width="60" height="36"/><text x="230" y="158" text-anchor="middle">C=1</text>
+  <rect class="box" x="260" y="135" width="70" height="36"/><text x="295" y="158" text-anchor="middle">B=null</text>
+  <rect class="box" x="330" y="135" width="60" height="36"/><text x="360" y="158" text-anchor="middle">A=3</text>
+  <path class="line" d="M400,153 L450,153" marker-end="url(#ah)"/>
+  <rect class="box3" x="460" y="135" width="60" height="36"/><text x="490" y="158" text-anchor="middle">C=1</text>
+  <rect class="box3" x="520" y="135" width="60" height="36"/><text x="550" y="158" text-anchor="middle">A=3</text>
+  <text x="590" y="150">B deleted</text><text x="590" y="166" class="muted">(tombstone)</text>
+  <text x="20" y="200" class="muted">Offsets are kept (C keeps offset 3, A keeps 5): compaction leaves gaps, never renumbers.</text>
+  </g>
+</svg>
+<figcaption>Retention deletes whole old segments. Compaction rewrites closed segments to keep only the latest record for each key. A record with a null value (tombstone) deletes the key after <code>delete.retention.ms</code>.</figcaption>
+</figure>
+<table>
+<tr><th>Setting (topic level)</th><th>Default</th><th>Meaning</th></tr>
+<tr><td><code>cleanup.policy</code></td><td><code>delete</code></td><td><code>delete</code> (by time/size), <code>compact</code> (by key), or <code>compact,delete</code>.</td></tr>
+<tr><td><code>retention.ms</code></td><td>604800000 (7 days)</td><td>Age after which closed segments are deleted. <code>-1</code> = forever.</td></tr>
+<tr><td><code>retention.bytes</code></td><td>-1 (no limit)</td><td>Per-partition size limit.</td></tr>
+<tr><td><code>segment.bytes</code></td><td>1 GiB</td><td>When to roll a new segment. Retention cannot delete the active segment.</td></tr>
+<tr><td><code>min.compaction.lag.ms</code></td><td>0</td><td>Minimum age before a record may be compacted away.</td></tr>
+</table>
+<p>Compacted topics act like a <b>durable key-value table</b>: Kafka Connect stores its offsets and configs this way, Kafka stores consumer offsets in the compacted internal topic <code>__consumer_offsets</code>, and Kafka Streams backs its state stores with compacted changelog topics.</p>
+
+<h2 id="first">First producer and consumer <span class="lvl l1">Basics</span></h2>
+<p>Before Spring, the plain Java client shows what really happens: a producer sends to a topic, a consumer in a group polls in a loop.</p>
+<pre><code class="language-java">// Producer (kafka-clients 4.x)
+var props = new Properties();
+props.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, "localhost:9092");
+props.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
+props.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
+try (var producer = new KafkaProducer&lt;String, String&gt;(props)) {
+    producer.send(new ProducerRecord&lt;&gt;("orders", "order-42", "{\"status\":\"PLACED\"}"),
+        (metadata, ex) -&gt; {               // callback runs on the producer I/O thread: keep it short
+            if (ex != null) log.error("send failed", ex);
+            else log.info("p{} @{}", metadata.partition(), metadata.offset());
+        });
+}
+
+// Consumer
+props = new Properties();
+props.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, "localhost:9092");
+props.put(ConsumerConfig.GROUP_ID_CONFIG, "billing");
+props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest"); // where to start when the group has no offset
+props.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class);
+props.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class);
+try (var consumer = new KafkaConsumer&lt;String, String&gt;(props)) {
+    consumer.subscribe(List.of("orders"));
+    while (running) {
+        ConsumerRecords&lt;String, String&gt; records = consumer.poll(Duration.ofMillis(500));
+        for (var r : records) handle(r.key(), r.value());
+        // enable.auto.commit=true (client default) commits in the background every 5 s
+    }
+}</code></pre>
+<div class="callout warn"><b class="t">KafkaConsumer is not thread-safe</b>One consumer instance = one thread. Parallelism comes from more consumers (more partitions), not from sharing one consumer. <code>KafkaProducer</code> <i>is</i> thread-safe and should be shared. Thread basics: <a href="multithreading.html">Multithreading</a>.</div>
+<p>Command-line tools from the Kafka distribution, handy in a local Docker setup (<a href="devops-docker.html">Docker</a>):</p>
+<pre><code class="language-bash">docker run -d --name kafka -p 9092:9092 apache/kafka:4.1.0     # single-node KRaft broker
+bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic orders --partitions 6 --replication-factor 1
+bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic orders --property parse.key=true --property key.separator=:
+bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic orders --group cli --from-beginning --property print.key=true
+bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group billing   # shows LAG per partition</code></pre>
+
+<h2 id="replication">Brokers and replication <span class="lvl l1">Basics</span></h2>
+<p>Each partition is copied to several brokers (the <b>replication factor</b>, usually 3). One copy is the <b>leader</b>, the others are <b>followers</b> that keep fetching from the leader. If the leader's broker dies, an up-to-date follower takes over.</p>
+<figure>
+<svg viewBox="0 0 760 250" role="img" aria-label="Partition leader on broker 1, followers on broker 2 and 3, ISR and high watermark">
+  <rect class="box" x="20" y="30" width="220" height="150" rx="10"/><text x="130" y="52" text-anchor="middle" font-weight="700">broker 1</text>
+  <rect class="box" x="270" y="30" width="220" height="150" rx="10"/><text x="380" y="52" text-anchor="middle" font-weight="700">broker 2</text>
+  <rect class="box" x="520" y="30" width="220" height="150" rx="10"/><text x="630" y="52" text-anchor="middle" font-weight="700">broker 3</text>
+  <g font-size="13">
+  <rect class="box3" x="40" y="66" width="180" height="40" rx="6"/><text x="130" y="84" text-anchor="middle" font-weight="600">orders-0 LEADER</text><text x="130" y="100" text-anchor="middle">log end offset 105</text>
+  <rect class="box2" x="290" y="66" width="180" height="40" rx="6"/><text x="380" y="84" text-anchor="middle">orders-0 follower (ISR)</text><text x="380" y="100" text-anchor="middle">fetched up to 105</text>
+  <rect class="box4" x="540" y="66" width="180" height="40" rx="6"/><text x="630" y="84" text-anchor="middle">orders-0 follower</text><text x="630" y="100" text-anchor="middle">at 90, lagging: out of ISR</text>
+  <text x="130" y="135" text-anchor="middle">high watermark = 105</text>
+  <text x="130" y="153" text-anchor="middle" class="muted">consumers see up to here</text>
+  </g>
+  <path class="line" d="M288,86 L222,86" marker-end="url(#ah)"/>
+  <path class="dash" d="M538,96 C450,140 300,140 222,100" marker-end="url(#ah)"/>
+  <text x="380" y="160" text-anchor="middle" font-size="12" class="muted">followers FETCH from the leader</text>
+  <rect class="box" x="20" y="200" width="100" height="36" rx="6"/><text x="70" y="223" text-anchor="middle">producer</text>
+  <path class="line" d="M70,198 L100,110" marker-end="url(#ah)"/>
+  <text x="140" y="222" font-size="13">ISR = {1, 2}. With acks=all the write is acked once every ISR member has it.</text>
+</svg>
+<figcaption>The ISR (in-sync replicas) is the set of replicas that are caught up (within <code>replica.lag.time.max.ms</code>, default 30 s). Only ISR members can be elected leader, unless you allow unclean leader election (data loss).</figcaption>
+</figure>
+<h3>acks and min.insync.replicas</h3>
+<table>
+<tr><th>Producer <code>acks</code></th><th>Producer waits for</th><th>Risk</th></tr>
+<tr><td><code>0</code></td><td>Nothing (fire and forget)</td><td>Lost on any error. Only for metrics you can afford to lose.</td></tr>
+<tr><td><code>1</code></td><td>Leader wrote it to its log</td><td>Lost if the leader dies before followers copy it.</td></tr>
+<tr><td><code>all</code> (= <code>-1</code>, default since Kafka 3.0)</td><td>All current ISR members have it</td><td>Safe, as long as the ISR has more than one member: see below.</td></tr>
+</table>
+<p><code>acks=all</code> alone is not enough: if the ISR shrinks to only the leader, "all" means "one". The broker/topic setting <code>min.insync.replicas</code> (default 1) makes the leader <b>reject</b> writes (<code>NotEnoughReplicasException</code>) when the ISR is smaller than this number.</p>
+<div class="callout ok"><b class="t">The standard durable setup</b><code>replication.factor=3</code>, <code>min.insync.replicas=2</code>, producer <code>acks=all</code>, <code>unclean.leader.election.enable=false</code> (default). You survive one broker down with no data loss and keep accepting writes. Two down: writes stop (availability traded for consistency).</div>
+
+<h2 id="kraft">KRaft: Kafka without ZooKeeper <span class="lvl l2">How it works</span></h2>
+<p>A cluster needs someone to remember metadata (which topics exist, who leads each partition) and to elect leaders. That used to be Apache ZooKeeper, a separate system. <b>KRaft</b> (Kafka Raft) moves this into Kafka itself using the Raft consensus algorithm.</p>
+<pre class="mermaid">flowchart LR
+  subgraph Q["controller quorum (Raft)"]
+    C1["controller 1 (active)"]
+    C2["controller 2"]
+    C3["controller 3"]
+  end
+  C1 -- replicate __cluster_metadata --> C2
+  C1 -- replicate __cluster_metadata --> C3
+  B1["broker 1"] -- fetch metadata log --> C1
+  B2["broker 2"] -- fetch metadata log --> C1
+  B3["broker 3"] -- fetch metadata log --> C1
+</pre>
+<ul>
+<li>Metadata is itself a log, the internal topic <code>__cluster_metadata</code>, replicated among <b>controllers</b> with Raft. One controller is active; the others are hot standbys.</li>
+<li>Each node has <code>process.roles=broker</code>, <code>controller</code>, or <code>broker,controller</code> (combined mode: fine for dev, separate controllers recommended for production).</li>
+<li>KRaft was production-ready in 3.3, ZooKeeper was deprecated in 3.5, and <b>Kafka 4.0 (March 2025) removed ZooKeeper entirely</b>. Migration from a ZooKeeper cluster has to happen on 3.x (3.9 is the bridge release) before upgrading to 4.x.</li>
+<li>Benefits: one system to run, faster controller failover, and many more partitions per cluster (metadata changes are log appends, not ZooKeeper writes).</li>
+<li>Kafka 4.0 also raised the Java baseline: brokers need Java 17, clients Java 11.</li>
+</ul>
+
+<h2 id="producer">Producers: keys, batching, idempotence <span class="lvl l2">How it works</span></h2>
+<p>The producer is not a simple "send one message" client. It serializes, picks a partition, puts the record into a per-partition <b>batch</b> in memory, and a background I/O thread ships full (or old enough) batches to the leaders.</p>
+<pre class="mermaid">flowchart LR
+  A["send(record)"] --> S["serializer (key, value)"]
+  S --> P["partitioner"]
+  P --> B0["batch for p0"]
+  P --> B1["batch for p1"]
+  P --> B2["batch for p2"]
+  B0 --> IO["sender thread"]
+  B1 --> IO
+  B2 --> IO
+  IO -- "ProduceRequest (compressed batches)" --> L["partition leaders"]
+  L -- "ack / error" --> IO
+  IO -- "retry or complete future" --> A
+</pre>
+<h3>Partitioning</h3>
+<ul>
+<li><b>With a key</b>: <code>partition = murmur2(keyBytes) % numPartitions</code>. Same key always lands in the same partition, <i>as long as the partition count does not change</i>.</li>
+<li><b>Without a key</b>: since Kafka 3.3 (KIP-794 (Kafka Improvement Proposal)) the built-in partitioner is "sticky": it fills a batch for one partition, then switches, and adaptively avoids slow brokers. Older clients did round-robin, which made tiny batches.</li>
+<li>You can also set the partition explicitly in <code>ProducerRecord</code>, or plug in a custom <code>Partitioner</code> (rarely needed).</li>
+</ul>
+<div class="callout warn"><b class="t">Hot partitions</b>A skewed key (one huge tenant, a "null-ish" default key such as <code>"unknown"</code>) puts most traffic on one partition and one consumer. Check key distribution before blaming Kafka.</div>
+<h3>Throughput settings</h3>
+<table>
+<tr><th>Setting</th><th>Default (Kafka 4.x)</th><th>Effect</th></tr>
+<tr><td><code>batch.size</code></td><td>16384 bytes</td><td>Max bytes per partition batch. Bigger = fewer requests.</td></tr>
+<tr><td><code>linger.ms</code></td><td>5 ms (was 0 before 4.0, KIP-1030)</td><td>How long to wait for a batch to fill. A few ms of latency buys much larger batches.</td></tr>
+<tr><td><code>compression.type</code></td><td><code>none</code></td><td><code>gzip</code>, <code>snappy</code>, <code>lz4</code>, <code>zstd</code>. Whole batches are compressed, stored compressed on the broker, and decompressed by consumers. <code>lz4</code>/<code>zstd</code> are good defaults for JSON.</td></tr>
+<tr><td><code>buffer.memory</code></td><td>32 MiB</td><td>Total memory for unsent batches. When full, <code>send()</code> blocks up to <code>max.block.ms</code> (60 s).</td></tr>
+<tr><td><code>delivery.timeout.ms</code></td><td>120000 (2 min)</td><td>Upper bound for a send including retries. After this the future fails.</td></tr>
+<tr><td><code>max.in.flight.requests.per.connection</code></td><td>5</td><td>Unacked requests per broker. Must be ≤ 5 for idempotence to keep order.</td></tr>
+</table>
+<h3>Idempotent producer</h3>
+<p>Problem: the broker wrote the batch but the ack got lost; the producer retries and the record is stored twice. The <b>idempotent producer</b> (default since Kafka 3.0, <code>enable.idempotence=true</code>) gets a producer id (PID) and numbers every batch per partition. The broker drops a batch with a sequence number it has already seen and rejects gaps, so retries do not create duplicates or reorder records.</p>
+<p>This protects one producer session against its own retries. It does <i>not</i> help if your application calls <code>send()</code> twice for the same business event, or if the producer restarts with a new PID. For that you need transactions or idempotent consumers.</p>
+<h3>Transactions</h3>
+<p>A transaction lets one producer write to several partitions (and commit consumer offsets) <b>atomically</b>: either all records become visible to <code>read_committed</code> consumers, or none do.</p>
+<pre><code class="language-java">props.put(ProducerConfig.TRANSACTIONAL_ID_CONFIG, "payment-svc-1"); // stable per producer instance
+var producer = new KafkaProducer&lt;String, String&gt;(props);
+producer.initTransactions();              // fences older producers with the same transactional.id ("zombies")
+try {
+    producer.beginTransaction();
+    producer.send(new ProducerRecord&lt;&gt;("payments", key, paid));
+    producer.send(new ProducerRecord&lt;&gt;("audit", key, entry));
+    producer.sendOffsetsToTransaction(offsets, consumer.groupMetadata()); // consume-process-produce
+    producer.commitTransaction();
+} catch (ProducerFencedException e) {
+    producer.close();                     // another instance took over: stop
+} catch (KafkaException e) {
+    producer.abortTransaction();
+}</code></pre>
+
+<h2 id="consumers">Consumers and consumer groups <span class="lvl l2">How it works</span></h2>
+<p>A <b>consumer group</b> is a team of consumers with the same <code>group.id</code> that splits the work: every partition is assigned to exactly one member of the group. Different groups are independent and each sees every record (that is pub/sub). Within a group it behaves like a queue, but at partition granularity.</p>
+<pre class="mermaid">flowchart LR
+  subgraph T["topic orders (6 partitions)"]
+    p0["p0"]
+    p1["p1"]
+    p2["p2"]
+    p3["p3"]
+    p4["p4"]
+    p5["p5"]
+  end
+  subgraph G1["group billing (3 members)"]
+    c1["consumer A"]
+    c2["consumer B"]
+    c3["consumer C"]
+  end
+  subgraph G2["group search (1 member)"]
+    s1["consumer S"]
+  end
+  p0 --> c1
+  p1 --> c1
+  p2 --> c2
+  p3 --> c2
+  p4 --> c3
+  p5 --> c3
+  T -.->|"all 6 partitions"| s1
+</pre>
+<ul>
+<li>More consumers than partitions? The extras sit <b>idle</b>. Partition count is your ceiling for parallelism in a group.</li>
+<li>Fewer consumers than partitions? Some consumers own several partitions.</li>
+<li>A broker acts as <b>group coordinator</b>: it tracks members (heartbeats) and stores committed offsets in <code>__consumer_offsets</code>.</li>
+<li>Liveness: <code>session.timeout.ms</code> (default 45 s) for heartbeats, and <code>max.poll.interval.ms</code> (default 5 min) between <code>poll()</code> calls. Process too slowly and the member is kicked out, its partitions move, and records it was handling get reprocessed by someone else.</li>
+</ul>
+
+<h3>Rebalancing</h3>
+<p>When a member joins, leaves, or dies, or partitions are added, the group <b>rebalances</b>: partitions are reassigned.</p>
+<pre class="mermaid">sequenceDiagram
+  participant A as consumer A
+  participant B as consumer B (new)
+  participant GC as group coordinator
+  B->>GC: JoinGroup
+  GC-->>A: rebalance in progress (via heartbeat)
+  A->>GC: JoinGroup (owned p0..p5)
+  GC-->>A: you are leader, here are members
+  A->>GC: SyncGroup (assignment A gets p0-p2, B gets p3-p5)
+  GC-->>B: SyncGroup response p3-p5
+  Note over A,B: eager protocol revokes ALL partitions first (stop the world)
+  Note over A,B: cooperative protocol only moves p3-p5, A keeps p0-p2 running
+</pre>
+<table>
+<tr><th>Assignor / protocol</th><th>How it behaves</th></tr>
+<tr><td><code>RangeAssignor</code> (eager)</td><td>Per topic, contiguous ranges. Everyone revokes everything at each rebalance.</td></tr>
+<tr><td><code>RoundRobinAssignor</code> / <code>StickyAssignor</code> (eager)</td><td>Better balance / tries to keep previous assignment, but still stop-the-world.</td></tr>
+<tr><td><code>CooperativeStickyAssignor</code></td><td>Incremental: only partitions that actually move are revoked, in two quick rounds. Others keep processing. Client default list since 3.0 is <code>[RangeAssignor, CooperativeStickyAssignor]</code> to allow rolling upgrade.</td></tr>
+<tr><td>New protocol <code>group.protocol=consumer</code> (KIP-848, GA in Kafka 4.0)</td><td>The <b>broker</b> computes assignments (server-side assignors <code>uniform</code>, <code>range</code> via <code>group.remote.assignor</code>). No group-wide barrier: each member reconciles independently via heartbeats. Faster, simpler clients. <code>partition.assignment.strategy</code> is not used with it.</td></tr>
+</table>
+<div class="callout ok"><b class="t">Reduce rebalance pain</b>Use the new protocol (<code>group.protocol=consumer</code>) on Kafka 4.x clusters, or <code>CooperativeStickyAssignor</code> with the classic one. Set <code>group.instance.id</code> (static membership) so a pod restart within the session timeout does not trigger a rebalance. Keep per-poll work bounded (<code>max.poll.records</code>, default 500).</div>
+
+<h3>Offset commits</h3>
+<p>The committed offset is "where the group resumes after a restart or rebalance". When you commit relative to when you process decides your delivery guarantee.</p>
+<figure>
+<svg viewBox="0 0 760 170" role="img" aria-label="Commit after processing gives at-least-once, commit before processing gives at-most-once">
+  <text x="10" y="22" font-weight="700">Commit after processing → at-least-once (crash = reprocess)</text>
+  <g font-size="13">
+  <rect class="box2" x="20" y="34" width="110" height="34" rx="6"/><text x="75" y="56" text-anchor="middle">poll 10..19</text>
+  <path class="line" d="M130,51 L160,51" marker-end="url(#ah)"/>
+  <rect class="box3" x="165" y="34" width="120" height="34" rx="6"/><text x="225" y="56" text-anchor="middle">process all</text>
+  <path class="line" d="M285,51 L315,51" marker-end="url(#ah)"/>
+  <rect class="box4" x="320" y="34" width="120" height="34" rx="6"/><text x="380" y="56" text-anchor="middle">commit 20</text>
+  <text x="460" y="56">crash before commit → 10..19 again</text>
+  </g>
+  <text x="10" y="102" font-weight="700">Commit before processing → at-most-once (crash = lost)</text>
+  <g font-size="13">
+  <rect class="box2" x="20" y="114" width="110" height="34" rx="6"/><text x="75" y="136" text-anchor="middle">poll 10..19</text>
+  <path class="line" d="M130,131 L160,131" marker-end="url(#ah)"/>
+  <rect class="box4" x="165" y="114" width="120" height="34" rx="6"/><text x="225" y="136" text-anchor="middle">commit 20</text>
+  <path class="line" d="M285,131 L315,131" marker-end="url(#ah)"/>
+  <rect class="box3" x="320" y="114" width="120" height="34" rx="6"/><text x="380" y="136" text-anchor="middle">process all</text>
+  <text x="460" y="136">crash mid-way → rest never processed</text>
+  </g>
+</svg>
+<figcaption>Auto-commit in the plain client commits on a timer during <code>poll()</code>, so it is "mostly at-least-once" but can commit records that a different thread has not finished. Commit after processing, explicitly.</figcaption>
+</figure>
+<ul>
+<li><b>Auto commit</b> (<code>enable.auto.commit=true</code>, every <code>auto.commit.interval.ms</code> = 5 s): simple, OK when processing is synchronous inside the poll loop.</li>
+<li><b>Manual</b>: <code>commitSync()</code> (blocks, retries) or <code>commitAsync()</code> (fast, no retry; do a final <code>commitSync()</code> on shutdown). Spring Kafka does this for you (see <a href="#spring">ack modes</a>).</li>
+<li><code>auto.offset.reset</code>: what to do when there is no committed offset (new group, or offset expired): <code>latest</code> (client default), <code>earliest</code>, or <code>none</code> (throw).</li>
+</ul>
+
+<h2 id="ordering">Ordering and delivery semantics <span class="lvl l2">How it works</span></h2>
+<p>Kafka guarantees order <b>per partition</b>, from one producer, as long as retries cannot reorder (idempotence on). Everything else is your design.</p>
+<table>
+<tr><th>Guarantee</th><th>How you get it</th><th>Cost</th></tr>
+<tr><td><b>At-most-once</b></td><td><code>acks=0</code> or commit before processing</td><td>Data loss possible</td></tr>
+<tr><td><b>At-least-once</b> (the normal choice)</td><td><code>acks=all</code>, retries, commit after processing</td><td>Duplicates possible: make consumers idempotent</td></tr>
+<tr><td><b>Exactly-once</b> (EOS, exactly-once semantics)</td><td>Idempotent producer + transactions + <code>isolation.level=read_committed</code>, for Kafka → Kafka flows</td><td>Latency (commit interval), more complexity</td></tr>
+</table>
+<h3>How EOS works: consume-process-produce</h3>
+<pre class="mermaid">sequenceDiagram
+  participant C as consumer (read_committed)
+  participant App as service
+  participant P as transactional producer
+  participant TC as transaction coordinator
+  participant K as output topic + __consumer_offsets
+  C->>App: records from input topic
+  App->>P: beginTransaction
+  P->>TC: AddPartitionsToTxn
+  P->>K: send output records (uncommitted)
+  P->>TC: sendOffsetsToTransaction (input offsets)
+  P->>TC: commitTransaction
+  TC->>K: write COMMIT markers
+  Note over K: read_committed consumers now see outputs and the offset move together
+</pre>
+<div class="callout warn"><b class="t">Exactly-once stops at the Kafka boundary</b>If your listener also writes to PostgreSQL, calls a REST (Representational State Transfer) API or sends an email, Kafka transactions cannot roll those back. Use an <b>idempotent consumer</b> (store processed event ids with a unique constraint, or upsert by business key) and the <b>transactional outbox</b> for DB-then-publish. Details: <a href="arch-messaging.html">Messaging architecture</a>, <a href="postgresql.html">PostgreSQL</a>.</div>
+<h3>Ordering pitfalls</h3>
+<ul>
+<li>Increasing partition count re-maps keys (<code>hash % n</code> changes): new events of a key may go to a different partition than old ones. Plan partitions up front for keyed topics.</li>
+<li>Retrying a failed record later (retry topic) lets newer records of the same key overtake it. Fine for independent events, wrong for state transitions.</li>
+<li>Processing records of one partition in a thread pool destroys order. If you need parallelism inside a partition, parallelize per key (e.g. Confluent Parallel Consumer) or add partitions.</li>
+</ul>
+
+<h2 id="errors">Poison pills and dead-letter topics <span class="lvl l2">How it works</span></h2>
+<p>A <b>poison pill</b> is a record the consumer can never process (bad JSON, unknown schema, a bug). Because a partition is read in order, one poison pill blocks everything behind it, forever, unless you move it aside. A <b>DLT</b> (dead-letter topic) is where it goes.</p>
+<pre class="mermaid">flowchart LR
+  R["record"] --> D{"deserializes?"}
+  D -- no --> DLT["orders.DLT (with exception headers)"]
+  D -- yes --> L{"listener ok?"}
+  L -- yes --> OK["commit offset"]
+  L -- "no, transient" --> RT["retry: in place (blocking) or via retry topic (non-blocking)"]
+  RT --> L
+  L -- "no, fatal or retries exhausted" --> DLT
+  DLT --> OPS["alert, inspect, fix, replay"]
+</pre>
+<ul>
+<li><b>Deserialization errors</b> happen inside <code>poll()</code> before your code runs. Wrap the real deserializer in Spring's <code>ErrorHandlingDeserializer</code> so the failure becomes a normal error the error handler can route to the DLT.</li>
+<li><b>Classify exceptions</b>: validation errors, <code>ClassCastException</code>, <code>MethodArgumentResolutionException</code> are not retryable. Timeouts and 503s are.</li>
+<li>A DLT needs an owner: alerting on its size, a way to inspect, and a replay tool. A DLT nobody reads is just slower data loss.</li>
+</ul>
+<p>Kafka itself does not have a DLQ (dead-letter queue) for normal consumers. Spring Kafka, Kafka Connect (<code>errors.deadletterqueue.topic.name</code>) and, since 4.2, Kafka Streams exception handlers (KIP-1034) add one.</p>
+
+<h2 id="share">Share groups: queues for Kafka <span class="lvl l2">How it works</span></h2>
+<p>Consumer groups cap parallelism at the partition count and block on slow records. <b>Share groups</b> (KIP-932, "Queues for Kafka") let many consumers read the <i>same</i> partition, with per-record acknowledgement, like a classic work queue on top of the log.</p>
+<pre class="mermaid">flowchart LR
+  subgraph T["topic jobs (2 partitions)"]
+    p0["p0"]
+    p1["p1"]
+  end
+  subgraph SG["share group workers (5 members)"]
+    w1["w1"]
+    w2["w2"]
+    w3["w3"]
+    w4["w4"]
+    w5["w5"]
+  end
+  p0 --> w1
+  p0 --> w2
+  p0 --> w3
+  p1 --> w3
+  p1 --> w4
+  p1 --> w5
+</pre>
+<ul>
+<li>Records are <b>acquired</b> with a time-limited lock (<code>group.share.record.lock.duration.ms</code>, default 30 s). The consumer acknowledges each one: <code>ACCEPT</code> (done), <code>RELEASE</code> (give back for redelivery), <code>REJECT</code> (unprocessable), and since 4.2 <code>RENEW</code> (extend the lock).</li>
+<li>After a delivery-count limit (<code>group.share.delivery.count.limit</code>, default 5) a record is archived instead of redelivered.</li>
+<li><b>No ordering guarantee</b>, by design. Use share groups for independent jobs (send email, render a PDF (Portable Document Format)), not for per-entity state changes.</li>
+<li>Status: early access in Kafka 4.0, preview in 4.1, <b>production-ready in 4.2</b> (February 2026). Client API: <code>KafkaShareConsumer</code>. Spring Kafka 4.0 added early support (<code>ShareKafkaListenerContainerFactory</code>), promoted to full support in Spring Kafka 4.1.</li>
+</ul>
+<pre><code class="language-java">@Bean
+ShareConsumerFactory&lt;String, String&gt; shareConsumerFactory(KafkaProperties boot) {
+    return new DefaultShareConsumerFactory&lt;&gt;(boot.buildConsumerProperties());
+}
+@Bean
+ShareKafkaListenerContainerFactory&lt;String, String&gt; shareKafkaListenerContainerFactory(
+        ShareConsumerFactory&lt;String, String&gt; cf) {
+    return new ShareKafkaListenerContainerFactory&lt;&gt;(cf);   // default ack mode: container ACCEPTs on success
+}
+
+@KafkaListener(topics = "jobs", groupId = "workers", containerFactory = "shareKafkaListenerContainerFactory", concurrency = "5")
+void work(ConsumerRecord&lt;String, String&gt; job) { render(job.value()); } // exception → REJECT by default</code></pre>
+
+<h2 id="schema">Schemas: Avro, Protobuf, Schema Registry <span class="lvl l3">Deep dive</span></h2>
+<p>Kafka moves bytes. Producer and consumer must agree on what the bytes mean, and they are deployed at different times. A <b>schema registry</b> is a shared catalog of versioned schemas plus rules about which changes are allowed.</p>
+<pre class="mermaid">sequenceDiagram
+  participant P as producer (KafkaAvroSerializer)
+  participant SR as Schema Registry
+  participant K as Kafka
+  participant C as consumer (KafkaAvroDeserializer)
+  P->>SR: register or look up schema for subject orders-value
+  SR-->>P: schema id 17 (cached afterwards)
+  P->>K: magic byte + id 17 + Avro binary
+  K->>C: same bytes
+  C->>SR: get schema 17 (cached afterwards)
+  C->>C: decode with writer schema 17 into reader schema
+</pre>
+<ul>
+<li><b>JSON</b>: easy, human-readable, no enforced contract. Fine for small teams; add JSON Schema if you need validation.</li>
+<li><b>Avro</b>: compact binary, schema in JSON (<code>.avsc</code>), strong evolution rules (defaults), Java classes generated by a Maven/Gradle plugin. Classic Kafka choice.</li>
+<li><b>Protobuf</b> (Protocol Buffers): compact, <code>.proto</code> files, also used for gRPC (gRPC Remote Procedure Calls), field numbers make evolution natural.</li>
+<li>Registries: Confluent Schema Registry (Confluent Community License), Apicurio Registry (Apache 2.0), cloud-managed ones. The subject name defaults to <code>&lt;topic&gt;-key</code> / <code>&lt;topic&gt;-value</code> (TopicNameStrategy).</li>
+</ul>
+<table>
+<tr><th>Compatibility mode</th><th>Guarantee</th><th>Allowed (Avro)</th><th>Deploy order</th></tr>
+<tr><td><code>BACKWARD</code> (Confluent default)</td><td>New schema can read data written with the previous one</td><td>Delete fields, add fields <i>with defaults</i></td><td>Consumers first</td></tr>
+<tr><td><code>FORWARD</code></td><td>Old schema can read data written with the new one</td><td>Add fields, delete fields that had defaults</td><td>Producers first</td></tr>
+<tr><td><code>FULL</code></td><td>Both</td><td>Add/remove only fields with defaults</td><td>Any order</td></tr>
+<tr><td><code>*_TRANSITIVE</code></td><td>Same, checked against <i>all</i> previous versions, not just the last</td><td></td><td>Needed when consumers may replay old data</td></tr>
+<tr><td><code>NONE</code></td><td>No check</td><td>Anything</td><td>Breakage likely</td></tr>
+</table>
+<div class="callout ok"><b class="t">Practical rules</b>Treat event schemas as a public API (<a href="api-design.html">API design</a>). Never rename or change the type of a field; add a new optional field instead. Register schemas from CI (continuous integration) rather than letting every producer auto-register in production (<code>auto.register.schemas=false</code>).</div>
+
+<h2 id="connect">Kafka Connect and CDC with Debezium <span class="lvl l3">Deep dive</span></h2>
+<p><b>Kafka Connect</b> is a framework for moving data in and out of Kafka with configuration instead of code: <b>source connectors</b> pull from a system into topics, <b>sink connectors</b> push from topics to a system. <b>Debezium</b> is a family of source connectors that do CDC (change data capture): they read the database's transaction log and emit one event per inserted, updated or deleted row.</p>
+<pre class="mermaid">flowchart LR
+  APP["order service"] -->|"INSERT order + outbox row (1 DB tx)"| PG[("PostgreSQL")]
+  PG -->|"WAL via logical replication (pgoutput)"| DBZ["Debezium PostgreSQL connector"]
+  subgraph KC["Kafka Connect cluster"]
+    DBZ
+    SINK["Elasticsearch / S3 sink connector"]
+  end
+  DBZ -->|"outbox event router SMT"| T["topic order-events"]
+  T --> SINK
+  T --> SVC["other services (@KafkaListener)"]
+</pre>
+<ul>
+<li>Connect runs as a separate cluster of <b>workers</b> (distributed mode) managed via a REST API. It stores connector configs, offsets and status in compacted Kafka topics, so workers are stateless.</li>
+<li><b>SMTs</b> (Single Message Transforms) do light per-record changes: rename fields, route by a field, Debezium's <code>EventRouter</code> for the outbox pattern.</li>
+<li>Debezium event shape: <code>before</code>, <code>after</code>, <code>op</code> (<code>c</code>/<code>u</code>/<code>d</code>/<code>r</code> for snapshot read), <code>source</code> (LSN (log sequence number), table, transaction id). Deletes are followed by a tombstone so compacted topics drop the key.</li>
+<li>Why CDC instead of "save to DB then <code>kafkaTemplate.send</code>": the dual write can fail halfway. With the outbox table written in the same DB transaction and Debezium publishing it, the event is emitted if and only if the transaction committed.</li>
+</ul>
+<div class="callout warn"><b class="t">Replication slots</b>A Debezium PostgreSQL connector holds a replication slot. If the connector is down for long, PostgreSQL keeps all WAL (write-ahead log) for it and the disk fills up. Monitor slot lag (<code>pg_replication_slots</code>), see <a href="postgresql.html">PostgreSQL</a>.</div>
+
+<h2 id="streams">Kafka Streams basics <span class="lvl l3">Deep dive</span></h2>
+<p><b>Kafka Streams</b> is a Java library (not a cluster) for processing topics into other topics: filter, map, join, aggregate, window. Your app is a normal Spring Boot service; scaling means running more instances, and Kafka partitions the work among them like a consumer group.</p>
+<div class="grid2">
+<div class="card"><h4>KStream</h4>An unbounded stream of independent events. "Order 42 placed", "order 42 shipped" are two facts. Like an INSERT-only table.</div>
+<div class="card"><h4>KTable</h4>A changelog view: latest value per key. "Order 42 status = SHIPPED". A new record for a key is an UPDATE; a null value is a DELETE. <code>GlobalKTable</code> = full copy on every instance (for small lookup data).</div>
+</div>
+<pre><code class="language-java">@Configuration
+@EnableKafkaStreams   // Spring Kafka creates and starts the KafkaStreams instance from spring.kafka.streams.*
+class OrderStats {
+    @Bean
+    KStream&lt;String, Order&gt; pipeline(StreamsBuilder builder) {
+        KStream&lt;String, Order&gt; orders = builder.stream("orders",
+                Consumed.with(Serdes.String(), new JacksonJsonSerde&lt;&gt;(Order.class)));
+
+        KTable&lt;String, Customer&gt; customers = builder.table("customers",
+                Consumed.with(Serdes.String(), new JacksonJsonSerde&lt;&gt;(Customer.class)));
+
+        orders.filter((id, o) -&gt; o.total() &gt; 0)
+              .selectKey((id, o) -&gt; o.customerId())                         // repartition by customer
+              .join(customers, (o, c) -&gt; new EnrichedOrder(o, c.tier()))    // stream-table join
+              .groupByKey()
+              .windowedBy(TimeWindows.ofSizeWithNoGrace(Duration.ofMinutes(5)))
+              .count(Materialized.as("orders-per-customer-5m"))              // state store
+              .toStream()
+              .map((wk, n) -&gt; KeyValue.pair(wk.key(), n))
+              .to("order-counts", Produced.with(Serdes.String(), Serdes.Long()));
+        return orders;
+    }
+}</code></pre>
+<ul>
+<li><b>Stateful operations</b> (<code>count</code>, <code>aggregate</code>, <code>reduce</code>, joins) keep a local <b>state store</b> (RocksDB on disk by default) backed by a compacted <b>changelog topic</b>. If an instance dies, another restores the store from the changelog (standby replicas, <code>num.standby.replicas</code>, make this fast).</li>
+<li>Changing the key (<code>selectKey</code>, <code>groupBy</code>) creates an internal <b>repartition topic</b> so all records of a key meet on one instance.</li>
+<li><code>processing.guarantee=exactly_once_v2</code> turns on EOS using transactions under the hood.</li>
+<li>Kafka 4.2 made the new Streams rebalance protocol (KIP-1071, broker-side like KIP-848) generally available with a limited feature set.</li>
+<li>Alternatives: Apache Flink for large stateful jobs or SQL (Structured Query Language) on streams; ksqlDB (Confluent) for SQL on Kafka.</li>
+</ul>
+
+<h2 id="spring">Spring for Apache Kafka in depth <span class="lvl l3">Deep dive</span></h2>
+<p>Spring for Apache Kafka wraps the clients: <code>KafkaTemplate</code> for producing, listener containers driving <code>@KafkaListener</code> methods for consuming, plus error handling, retries, transactions and test support. Spring Boot auto-configures all of it from <code>spring.kafka.*</code>. Bean and proxy basics: <a href="spring-basics.html">Spring basics</a>, <a href="spring-core.html">Spring core</a>.</p>
+<h3>Configuration</h3>
+<pre><code class="language-yaml">spring:
+  kafka:
+    bootstrap-servers: localhost:9092
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      # Spring Kafka 4.0 (Jackson 3). On 3.x use ...serializer.JsonSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JacksonJsonSerializer
+      acks: all
+      compression-type: zstd
+      properties:
+        linger.ms: 20
+    consumer:
+      group-id: billing
+      auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.springframework.kafka.support.serializer.ErrorHandlingDeserializer
+      properties:
+        spring.deserializer.value.delegate.class: org.springframework.kafka.support.serializer.JacksonJsonDeserializer
+        spring.json.trusted.packages: "com.acme.events"   # never "*" for topics others can write to
+        spring.json.value.default.type: com.acme.events.OrderEvent
+        group.protocol: consumer                          # KIP-848 (Kafka 4.x brokers)
+    listener:
+      ack-mode: record        # default is batch
+      concurrency: 3
+      observation-enabled: true</code></pre>
+<div class="callout"><b class="t">Jackson 3 in Spring Kafka 4.0</b><code>JsonSerializer</code>, <code>JsonDeserializer</code>, <code>JsonSerde</code> and <code>JsonMessageConverter</code> (Jackson 2) are deprecated; the replacements are <code>JacksonJsonSerializer</code>, <code>JacksonJsonDeserializer</code>, <code>JacksonJsonSerde</code>, <code>JacksonJsonMessageConverter</code>. Spring Kafka 4.0 also removed all ZooKeeper support and its dependency on Spring Retry (it uses Spring Framework 7's core retry).</div>
+<p>By default the JSON serializer adds a <code>__TypeId__</code> header with the producer's class name. That couples services to each other's package names. Either set <code>spring.json.add.type.headers: false</code> and a fixed <code>spring.json.value.default.type</code> on the consumer, or map logical names with <code>spring.json.type.mapping: order:com.acme.events.OrderEvent</code> on both sides.</p>
+
+<h3>Producing with KafkaTemplate</h3>
+<pre><code class="language-java">@Service
+class OrderPublisher {
+    private final KafkaTemplate&lt;String, OrderEvent&gt; kafka;
+    OrderPublisher(KafkaTemplate&lt;String, OrderEvent&gt; kafka) { this.kafka = kafka; }
+
+    CompletableFuture&lt;SendResult&lt;String, OrderEvent&gt;&gt; publish(OrderEvent e) {
+        return kafka.send("orders", e.orderId(), e)        // key = orderId → per-order ordering
+            .whenComplete((res, ex) -&gt; {
+                if (ex != null) log.error("publish failed for {}", e.orderId(), ex);
+                else log.debug("sent to {}", res.getRecordMetadata());
+            });
+    }
+}</code></pre>
+<ul>
+<li><code>send()</code> is asynchronous and returns <code>CompletableFuture&lt;SendResult&gt;</code> (since Spring Kafka 3.0; 2.x returned <code>ListenableFuture</code>). Calling <code>.get()</code> on every send kills batching: only block where you really need a synchronous confirmation. See <a href="sync-tools.html">CompletableFuture</a>.</li>
+<li>Use <code>ProducerRecord</code> or <code>MessageBuilder</code> with <code>KafkaHeaders.TOPIC</code>/<code>KEY</code> to add headers (correlation id, event type).</li>
+<li>Create topics as beans: <code>@Bean NewTopic orders() { return TopicBuilder.name("orders").partitions(12).replicas(3).config(TopicConfig.MIN_IN_SYNC_REPLICAS_CONFIG, "2").build(); }</code>. <code>KafkaAdmin</code> creates them at startup if missing (in production, many teams manage topics with Terraform or GitOps instead).</li>
+</ul>
+
+<h3>Consuming with @KafkaListener</h3>
+<pre><code class="language-java">@Component
+class BillingListener {
+    @KafkaListener(topics = "orders", groupId = "billing", concurrency = "3")
+    void onOrder(OrderEvent event,
+                 @Header(KafkaHeaders.RECEIVED_KEY) String key,
+                 @Header(KafkaHeaders.RECEIVED_PARTITION) int partition,
+                 @Header(KafkaHeaders.OFFSET) long offset) {
+        billing.charge(event);            // throw → error handler decides (retry, DLT)
+    }
+}</code></pre>
+<pre class="mermaid">flowchart LR
+  subgraph C["ConcurrentMessageListenerContainer (concurrency = 3)"]
+    K1["KafkaMessageListenerContainer 1 (thread, KafkaConsumer)"]
+    K2["container 2 (thread, KafkaConsumer)"]
+    K3["container 3 (thread, KafkaConsumer)"]
+  end
+  K1 --> M["@KafkaListener method"]
+  K2 --> M
+  K3 --> M
+  K1 --> EH["CommonErrorHandler (DefaultErrorHandler)"]
+</pre>
+<ul>
+<li><b>Concurrency</b> = number of consumer threads (each its own <code>KafkaConsumer</code>) in this instance. Total consumers across all pods should be ≤ partitions; extra ones idle. Your listener bean is called from several threads at once, so keep it stateless (<a href="multithreading.html">thread safety</a>).</li>
+<li><b>Ack modes</b> (<code>ContainerProperties.AckMode</code>): <code>BATCH</code> (default: commit after all records from a poll are processed), <code>RECORD</code> (after each record), <code>TIME</code>/<code>COUNT</code>, <code>MANUAL</code> / <code>MANUAL_IMMEDIATE</code> (you call <code>Acknowledgment.acknowledge()</code>). Spring sets <code>enable.auto.commit=false</code> unless you set it explicitly.</li>
+<li>Listener method can receive <code>ConsumerRecord&lt;K,V&gt;</code>, the payload with <code>@Payload</code>, headers, <code>Acknowledgment</code>, <code>Consumer&lt;?,?&gt;</code>. Validation: add <code>@Valid</code> and configure a validator on the <code>KafkaListenerEndpointRegistrar</code>.</li>
+<li><code>@SendTo("replies")</code> forwards the return value to another topic. <code>ReplyingKafkaTemplate</code> does request/reply (rarely a good fit for Kafka).</li>
+<li>Virtual threads: listener containers run on an executor you can set (<code>containerProperties.setListenerTaskExecutor(...)</code>); with Boot 3.2+ and <code>spring.threads.virtual.enabled=true</code> Boot uses virtual threads for them. It does not raise parallelism beyond partitions.</li>
+</ul>
+
+<h3>Batch listeners</h3>
+<pre><code class="language-java">@KafkaListener(topics = "clicks", groupId = "analytics", batch = "true")   // or spring.kafka.listener.type: batch
+void onBatch(List&lt;ConsumerRecord&lt;String, Click&gt;&gt; records) {
+    repository.saveAll(records.stream().map(ConsumerRecord::value).toList()); // one DB round trip
+}</code></pre>
+<p>For batches, a failing record should be signalled with <code>throw new BatchListenerFailedException("bad", ex, index)</code>: the <code>DefaultErrorHandler</code> then commits the records before <code>index</code>, retries from the failed one, and eventually sends only that record to the DLT. Any other exception retries the whole batch.</p>
+
+<h3>Blocking retries: DefaultErrorHandler</h3>
+<pre><code class="language-java">@Bean
+DefaultErrorHandler errorHandler(KafkaTemplate&lt;Object, Object&gt; template) {
+    var recoverer = new DeadLetterPublishingRecoverer(template);   // default target: &lt;topic&gt;.DLT, same partition
+    var backOff = new ExponentialBackOffWithMaxRetries(4);
+    backOff.setInitialInterval(500);
+    backOff.setMultiplier(2.0);
+    var handler = new DefaultErrorHandler(recoverer, backOff);
+    handler.addNotRetryableExceptions(ValidationException.class, JsonParseException.class);
+    return handler;   // Boot wires a single CommonErrorHandler bean into the default container factory
+}</code></pre>
+<ul>
+<li>Default without your bean: <code>FixedBackOff(0, 9)</code> = 10 attempts with no delay, then the record is logged and skipped.</li>
+<li>The handler <b>seeks</b> back to the failed offset and re-polls, so retries happen in place: order kept, partition blocked during back-off. Keep total back-off well below <code>max.poll.interval.ms</code>.</li>
+<li>Deserialization exceptions (via <code>ErrorHandlingDeserializer</code>) and some framework exceptions are not retryable by default and go straight to the recoverer.</li>
+<li>The DLT record keeps key and value and gets headers such as <code>kafka_dlt-exception-message</code>, <code>kafka_dlt-exception-stacktrace</code>, <code>kafka_dlt-original-topic</code>, <code>kafka_dlt-original-offset</code>. The DLT must have at least as many partitions as the source (or provide a custom destination resolver).</li>
+</ul>
+
+<h3>Non-blocking retries: @RetryableTopic</h3>
+<p>Instead of blocking the partition, the failed record is republished to a retry topic and consumed again later, while the main topic keeps flowing.</p>
+<pre class="mermaid">flowchart LR
+  M["orders"] -->|fail| R1["orders-retry-1000"]
+  R1 -->|"fail after 1 s"| R2["orders-retry-2000"]
+  R2 -->|"fail after 2 s"| D["orders-dlt"]
+  R1 -->|ok| OK["done"]
+  R2 -->|ok| OK
+  D --> H["@DltHandler"]
+</pre>
+<pre><code class="language-java">@RetryableTopic(
+    attempts = "3",                                                  // 1 main + 2 retries (default 3)
+    backOff = @BackOff(delay = 1000, multiplier = 2),                // Spring Kafka 4.0. In 3.x: backoff = @Backoff(...)
+    exclude = { ValidationException.class },                         // straight to DLT
+    topicSuffixingStrategy = TopicSuffixingStrategy.SUFFIX_WITH_INDEX_VALUE)
+@KafkaListener(topics = "orders", groupId = "billing")
+void onOrder(OrderEvent event) { billing.charge(event); }
+
+@DltHandler
+void dlt(OrderEvent event, @Header(KafkaHeaders.EXCEPTION_MESSAGE) String error) {
+    log.error("gave up on {}: {}", event.orderId(), error);
+}</code></pre>
+<ul>
+<li>Retry and DLT topics are auto-created (suffixes <code>-retry</code>/<code>-dlt</code> by default; with exponential delays the suffix is the delay value unless you pick index suffixing). Delays are implemented by pausing the retry topic's partition until the record's due time.</li>
+<li>Trade-off: <b>ordering per key is lost</b> for retried records. Use blocking retries (<code>DefaultErrorHandler</code>) when order matters, non-blocking when throughput matters and events are independent.</li>
+<li>Global config instead of annotations: a <code>RetryTopicConfiguration</code> bean built with <code>RetryTopicConfigurationBuilder</code>.</li>
+</ul>
+
+<h3>Transactions in Spring</h3>
+<pre><code class="language-yaml">spring.kafka.producer.transaction-id-prefix: billing-tx-   # enables transactions, Boot creates KafkaTransactionManager
+spring.kafka.consumer.isolation-level: read_committed      # downstream consumers ignore aborted data</code></pre>
+<pre><code class="language-java">// 1) Listener container with a transaction manager: consume-process-produce is one Kafka transaction.
+//    Sends via KafkaTemplate inside the listener join it, and the consumed offset is committed with it.
+@KafkaListener(topics = "orders", groupId = "billing")
+void onOrder(OrderEvent e) {
+    kafka.send("payments", e.orderId(), charge(e));   // aborted together with offset if this method throws
+}
+
+// 2) Producer-only transaction outside a listener
+kafka.executeInTransaction(ops -&gt; {
+    ops.send("payments", key, p);
+    ops.send("audit", key, a);
+    return true;
+});</code></pre>
+<div class="callout warn"><b class="t">DB + Kafka in one @Transactional is not atomic</b>Spring can synchronize a Kafka transaction with a JPA (Jakarta Persistence API) one (commit Kafka right after the DB), but that is "best effort 1PC (one-phase commit)": a crash between the two commits still leaves them out of sync. For real consistency use the outbox + CDC pattern above and idempotent consumers. JPA details: <a href="jpa-hibernate.html">JPA and Hibernate</a>.</div>
+
+<h2 id="testing">Testing: EmbeddedKafka vs Testcontainers <span class="lvl l3">Deep dive</span></h2>
+<p>Unit-test your listener logic as plain methods. For integration tests you need a broker: an in-JVM one (<code>@EmbeddedKafka</code>) or a real Docker one (Testcontainers). More on test slices: <a href="spring-testing.html">Spring testing</a>.</p>
+<div class="grid2">
+<div class="card"><h4>@EmbeddedKafka (spring-kafka-test)</h4><ul>
+<li>Starts a KRaft broker inside the test JVM (Spring Kafka 4.0 removed the ZooKeeper variant).</li>
+<li>No Docker, fast start, good for CI without Docker.</li>
+<li>Pulls broker jars onto the test classpath (version conflicts), not the exact broker you run in production.</li>
+</ul></div>
+<div class="card"><h4>Testcontainers <code>KafkaContainer</code></h4><ul>
+<li>Real <code>apache/kafka</code> (or Confluent) image, same version as production.</li>
+<li>Needs Docker. Combine with Schema Registry, Debezium, PostgreSQL containers.</li>
+<li><code>@ServiceConnection</code> (Boot 3.1+) wires <code>spring.kafka.bootstrap-servers</code> automatically.</li>
+</ul></div>
+</div>
+<pre><code class="language-java">@SpringBootTest
+@EmbeddedKafka(partitions = 1, topics = "orders",
+               bootstrapServersProperty = "spring.kafka.bootstrap-servers")
+class BillingEmbeddedTest { /* ... */ }
+
+@SpringBootTest
+@Testcontainers
+class BillingIT {
+    @Container @ServiceConnection
+    static KafkaContainer kafka = new KafkaContainer("apache/kafka:4.1.0");   // org.testcontainers.kafka.KafkaContainer
+
+    @Autowired KafkaTemplate&lt;String, OrderEvent&gt; template;
+    @MockitoBean BillingService billing;   // Boot 3.4+, replaces @MockBean
+
+    @Test
+    void chargesOrder() {
+        template.send("orders", "42", new OrderEvent("42", 100));
+        await().atMost(Duration.ofSeconds(10))          // Awaitility: consumption is asynchronous
+               .untilAsserted(() -&gt; verify(billing).charge(any()));
+    }
+}</code></pre>
+<div class="callout warn"><b class="t">Flaky Kafka tests</b>Set <code>auto-offset-reset: earliest</code> in tests (otherwise a consumer that joins after the send misses it), use a unique group id per test class, never <code>Thread.sleep</code>: poll with Awaitility. Test the failure path too: send a broken payload and assert it lands in the DLT.</div>
+
+<h2 id="ops">Operations: lag, partitions, sizing <span class="lvl l3">Deep dive</span></h2>
+<p>Running Kafka is mostly about watching one number (consumer <b>lag</b>) and choosing a few numbers up front (partitions, replication, retention).</p>
+<h3>Consumer lag</h3>
+<p><b>Lag</b> = log end offset − committed offset, per partition. Growing lag means consumers are slower than producers. It is the single most important Kafka alert.</p>
+<ul>
+<li>Check: <code>kafka-consumer-groups.sh --describe --group billing</code> (columns CURRENT-OFFSET, LOG-END-OFFSET, LAG).</li>
+<li>Export: client metric <code>records-lag-max</code> (Micrometer exposes it as <code>kafka.consumer.fetch.manager.records.lag.max</code>), or a broker-side exporter (Burrow, kminion, Kafka Lag Exporter) so lag is visible even when the consumer is down. See <a href="observability.html">Observability</a>.</li>
+<li>Alert on lag in <i>time</i> ("oldest unprocessed record is 5 min old") rather than raw count; 10 000 records can be 1 s or 1 h.</li>
+<li>Also watch: under-replicated partitions (<code>UnderReplicatedPartitions</code> &gt; 0), offline partitions, ISR shrink rate, request latency, disk usage, rebalance rate of your groups.</li>
+</ul>
+<h3>How many partitions?</h3>
+<ul>
+<li>Partitions ≥ the maximum number of consumers you will ever want in one group.</li>
+<li>Throughput estimate: <code>max(target MB/s ÷ per-partition producer MB/s, target MB/s ÷ per-partition consumer MB/s)</code>. Measure per-partition throughput with <code>kafka-producer-perf-test.sh</code> and your real consumer; the consumer (your processing) is usually the limit.</li>
+<li>You can <b>add</b> partitions later but never remove them, and adding breaks key→partition mapping. For keyed topics, over-provision a bit (e.g. 12, 24 or 48: numbers with many divisors spread evenly over consumer counts).</li>
+<li>Too many partitions cost: more open files, more replication traffic, slower leader failover, smaller batches. KRaft raised the cluster ceiling a lot, but "thousands per topic" is still rarely right.</li>
+</ul>
+<h3>Sizing and tuning cheat list</h3>
+<table>
+<tr><th>Concern</th><th>Knob</th></tr>
+<tr><td>Disk</td><td>ingress MB/s × retention seconds × replication factor (+ headroom ~30%). Tiered storage (KIP-405, GA in 3.9) can offload old segments to object storage.</td></tr>
+<tr><td>Producer throughput</td><td><code>linger.ms</code> 5–50, <code>batch.size</code> 64–256 KiB, <code>compression.type=zstd/lz4</code></td></tr>
+<tr><td>Consumer throughput</td><td>more partitions + consumers, batch listeners, <code>fetch.min.bytes</code>, <code>max.poll.records</code></td></tr>
+<tr><td>Slow processing / rebalances</td><td>Lower <code>max.poll.records</code> or raise <code>max.poll.interval.ms</code>, static membership, KIP-848</td></tr>
+<tr><td>Large messages</td><td>Default limit ~1 MB (<code>message.max.bytes</code>/<code>max.request.size</code>). Prefer storing the blob in object storage and sending a reference ("claim check").</td></tr>
+<tr><td>Security</td><td>TLS (Transport Layer Security) for transport, SASL (Simple Authentication and Security Layer: SCRAM, OAUTHBEARER) or mTLS for auth, ACLs (access control lists) per topic/group. See <a href="net-http-tls.html">TLS</a>, <a href="net-auth.html">auth</a>.</td></tr>
+</table>
+<p>Managed options remove most of this: Confluent Cloud, Amazon MSK (Managed Streaming for Apache Kafka), Aiven, Google Cloud Managed Service for Apache Kafka (<a href="gcp.html">GCP</a>). On Kubernetes, the Strimzi operator is the common choice (<a href="arch-kubernetes.html">Kubernetes</a>).</p>
+
+<h2 id="compare">Kafka vs RabbitMQ vs Google Pub/Sub <span class="lvl l3">Deep dive</span></h2>
+<table>
+<tr><th></th><th>Apache Kafka</th><th>RabbitMQ</th><th>Google Cloud Pub/Sub</th></tr>
+<tr><td>Model</td><td>Partitioned, replicated log. Consumers pull and track offsets.</td><td>Broker with exchanges routing to queues. Push to consumers, per-message ack. Also has append-only "streams" since 3.9.</td><td>Managed topics + subscriptions, push or pull, per-message ack with deadline.</td></tr>
+<tr><td>Retention / replay</td><td>By time/size or compaction, replay by resetting offsets</td><td>Deleted on ack (classic/quorum queues). Streams keep data.</td><td>Unacked up to 7 days (default), topic retention up to 31 days, seek to timestamp/snapshot</td></tr>
+<tr><td>Ordering</td><td>Per partition (key)</td><td>Per queue with a single consumer</td><td>Per ordering key (opt-in)</td></tr>
+<tr><td>Scaling consumers</td><td>Up to partition count per group (share groups: beyond)</td><td>Competing consumers on a queue, any number</td><td>Automatic, no partitions to manage</td></tr>
+<tr><td>Routing</td><td>By topic only; filtering is client-side or in Streams</td><td>Rich: direct, topic, fanout, headers exchanges</td><td>Subscription filters on attributes</td></tr>
+<tr><td>Retries / DLQ</td><td>Client-side (Spring retry topics, DLT)</td><td>Built in: dead-letter exchanges, TTL, delivery limit (quorum)</td><td>Built in: dead-letter topic, retry policy</td></tr>
+<tr><td>Exactly-once</td><td>Within Kafka via transactions</td><td>No (at-least-once + idempotency)</td><td>Exactly-once delivery option for pull subscriptions (regional)</td></tr>
+<tr><td>Throughput</td><td>Very high (millions msg/s per cluster)</td><td>High (tens of thousands msg/s per queue)</td><td>Very high, auto-scaled</td></tr>
+<tr><td>Ops</td><td>You run brokers (or use managed)</td><td>You run brokers (or use managed)</td><td>Fully managed, pay per use</td></tr>
+<tr><td>Pick it for</td><td>Event streaming, event sourcing, CDC, analytics, many independent readers</td><td>Task queues, RPC (remote procedure call)-ish workflows, complex routing, per-message TTL/priority</td><td>GCP-native async messaging without operating anything</td></tr>
+</table>
+<p>RabbitMQ details and interview angles: <a href="q-rabbitmq.html">RabbitMQ Q&amp;A</a>. Distributed-systems questions (consensus, idempotency, sagas): <a href="q-distributed.html">Distributed systems Q&amp;A</a>.</p>
+
+<h2 id="qa">Interview questions <span class="lvl l3">Deep dive</span></h2>
+<details class="qa"><summary><span class="qn">Q1</span>How does Kafka differ from a traditional message queue?</summary><div class="ans">Kafka is a durable, partitioned log. Consuming does not delete records; each consumer group keeps its own offset, so many groups can read the same data and replay it. Retention is time/size/compaction based. A classic queue deletes messages on ack and the broker tracks per-message state. Kafka trades rich routing and per-message features for throughput, replay and horizontal scale.</div></details>
+<details class="qa"><summary><span class="qn">Q2</span>How do you guarantee ordering for all events of one customer?</summary><div class="ans">Use the customer id as the record key so all events land in one partition; keep the idempotent producer on (default) so retries cannot reorder; process each partition sequentially on the consumer side (no thread pool per record); use blocking retries rather than retry topics for failures; avoid changing the partition count of the topic.</div></details>
+<details class="qa"><summary><span class="qn">Q3</span>What do acks=all and min.insync.replicas do together?</summary><div class="ans"><code>acks=all</code> makes the leader wait until every in-sync replica has the write. <code>min.insync.replicas</code> sets the minimum ISR size for accepting such writes; below it the producer gets <code>NotEnoughReplicasException</code>. With RF 3 and min ISR 2 an acked write is on at least two brokers, and the cluster tolerates one broker failure without losing acked data or availability.</div></details>
+<details class="qa"><summary><span class="qn">Q4</span>What happens with 10 consumers in a group on a topic with 6 partitions?</summary><div class="ans">Six consumers get one partition each; four are idle (hot standbys that take over on rebalance). To use more consumers you need more partitions, or a share group (Kafka 4.2+) if ordering is not needed.</div></details>
+<details class="qa"><summary><span class="qn">Q5</span>What is a rebalance and how do you make it less disruptive?</summary><div class="ans">Reassignment of partitions when group membership or subscriptions change. With eager assignors all consumers stop. Mitigations: the KIP-848 consumer protocol (broker-side, incremental, GA in Kafka 4.0), or <code>CooperativeStickyAssignor</code> on the classic protocol; static membership (<code>group.instance.id</code>); keep processing per poll short so <code>max.poll.interval.ms</code> is never exceeded; commit offsets in the revoke callback.</div></details>
+<details class="qa"><summary><span class="qn">Q6</span>Explain at-least-once vs exactly-once in Kafka.</summary><div class="ans">At-least-once: commit offsets after processing; a crash in between causes reprocessing, so consumers must be idempotent. Exactly-once (EOS): idempotent producer + transactions that atomically write outputs and commit input offsets, with downstream consumers on <code>read_committed</code>. It covers Kafka-to-Kafka pipelines only; side effects in databases or HTTP calls still need idempotency or the outbox pattern.</div></details>
+<details class="qa"><summary><span class="qn">Q7</span>What does the idempotent producer protect against, and what not?</summary><div class="ans">It prevents duplicates and reordering caused by the producer's own internal retries within one session (PID + per-partition sequence numbers checked by the broker). It does not prevent duplicates from the application sending the same event twice, from a restarted producer without a transactional id, or from consumer reprocessing.</div></details>
+<details class="qa"><summary><span class="qn">Q8</span>What is log compaction used for?</summary><div class="ans">Keeping the latest value per key indefinitely instead of deleting by age: changelog/state topics, configuration, "current state of each entity" topics, <code>__consumer_offsets</code>, Kafka Connect internals, Kafka Streams changelogs. Tombstones (null values) delete keys.</div></details>
+<details class="qa"><summary><span class="qn">Q9</span>Why was ZooKeeper removed and what replaced it?</summary><div class="ans">KRaft: a Raft quorum of controller nodes stores cluster metadata in the internal <code>__cluster_metadata</code> log. One system to operate, faster failover, more partitions. ZooKeeper mode was removed in Kafka 4.0; clusters must migrate on 3.x first.</div></details>
+<details class="qa"><summary><span class="qn">Q10</span>How do you handle a poison pill in Spring Kafka?</summary><div class="ans">Wrap deserializers in <code>ErrorHandlingDeserializer</code>, configure a <code>DefaultErrorHandler</code> with a <code>DeadLetterPublishingRecoverer</code> and a bounded back-off, mark non-retryable exceptions, and monitor and replay the DLT. Alternatively <code>@RetryableTopic</code> with a <code>@DltHandler</code> for non-blocking retries when ordering does not matter.</div></details>
+<details class="qa"><summary><span class="qn">Q11</span>Blocking vs non-blocking retries: when to use which?</summary><div class="ans">Blocking (<code>DefaultErrorHandler</code> seeks and retries in place): keeps per-partition order, but a long back-off stalls the partition and can exceed <code>max.poll.interval.ms</code>. Non-blocking (<code>@RetryableTopic</code>): main flow keeps going, retries with long delays are fine, but retried records lose order relative to newer ones of the same key.</div></details>
+<details class="qa"><summary><span class="qn">Q12</span>What does concurrency on @KafkaListener mean?</summary><div class="ans">The number of <code>KafkaMessageListenerContainer</code>s (each one thread with its own <code>KafkaConsumer</code>) created by the <code>ConcurrentMessageListenerContainer</code> in this app instance. Useful total = partitions across all instances. The listener method runs on several threads concurrently, so it must be thread-safe.</div></details>
+<details class="qa"><summary><span class="qn">Q13</span>How would you publish an event reliably after saving to the database?</summary><div class="ans">Not with "save, then <code>kafkaTemplate.send</code>" (dual write). Use the transactional outbox: write the business row and an outbox row in one DB transaction, then publish the outbox via Debezium CDC (Outbox Event Router) or a poller. Consumers deduplicate by event id because delivery is at-least-once.</div></details>
+<details class="qa"><summary><span class="qn">Q14</span>What is schema compatibility and which mode do you choose?</summary><div class="ans">Rules the schema registry enforces on new schema versions. <code>BACKWARD</code> (default) lets new consumers read old data: upgrade consumers first, add fields only with defaults. <code>FULL_TRANSITIVE</code> is safest when topics are long-lived and replayed. Never rename or retype fields.</div></details>
+<details class="qa"><summary><span class="qn">Q15</span>EmbeddedKafka or Testcontainers?</summary><div class="ans">EmbeddedKafka: fast, no Docker, fine for listener wiring tests. Testcontainers: a real broker image of your production version, plus Schema Registry or Debezium if needed, wired with <code>@ServiceConnection</code>. Most teams use Testcontainers for integration tests and plain unit tests for logic.</div></details>
+<details class="qa"><summary><span class="qn">Q16</span>How do you choose the number of partitions?</summary><div class="ans">At least the maximum consumer parallelism you need, and enough for target throughput divided by measured per-partition throughput (usually limited by consumer processing). Over-provision moderately for keyed topics because adding partitions later changes key placement, and partitions can never be removed. Too many partitions add overhead and slow failover.</div></details>
+
+<h2 id="sources">Sources and further reading</h2>
+<ul class="sources">
+<li><a href="https://kafka.apache.org/documentation/">Apache Kafka documentation (design, configuration, operations)</a></li>
+<li><a href="https://kafka.apache.org/40/generated/producer_config.html">Kafka 4.0 producer configs (linger.ms 5, acks all, idempotence defaults)</a></li>
+<li><a href="https://cwiki.apache.org/confluence/display/KAFKA/KIP-1030:+Change+constraints+and+default+values+for+various+configurations">KIP-1030: changed default values in 4.0</a></li>
+<li><a href="https://kafka.apache.org/blog/2026/02/17/apache-kafka-4.2.0-release-announcement/">Apache Kafka 4.2.0 release announcement (share groups production-ready, KIP-1071, KIP-1034)</a></li>
+<li><a href="https://cwiki.apache.org/confluence/spaces/KAFKA/pages/255070434/KIP-932+Queues+for+Kafka">KIP-932: Queues for Kafka</a></li>
+<li><a href="https://docs.spring.io/spring-kafka/reference/">Spring for Apache Kafka reference</a></li>
+<li><a href="https://docs.spring.io/spring-kafka/reference/4.0/whats-new.html">Spring for Apache Kafka 4.0: what's new (Jackson 3 classes, KRaft-only, @BackOff)</a></li>
+<li><a href="https://docs.spring.io/spring-kafka/reference/kafka/kafka-queues.html">Spring Kafka: Kafka Queues (share consumer)</a></li>
+<li><a href="https://spring.io/blog/2025/10/14/introducing-spring-kafka-share-consumer/">Spring blog: Introducing share consumer support</a></li>
+<li><a href="https://docs.confluent.io/platform/current/schema-registry/fundamentals/schema-evolution.html">Confluent: Schema evolution and compatibility</a></li>
+<li><a href="https://www.confluent.io/blog/transactions-apache-kafka/">Confluent blog: Transactions in Apache Kafka</a></li>
+<li><a href="https://debezium.io/documentation/reference/stable/connectors/postgresql.html">Debezium PostgreSQL connector</a></li>
+<li><a href="https://www.baeldung.com/spring-kafka">Baeldung: Intro to Apache Kafka with Spring</a></li>
+<li><a href="https://www.baeldung.com/spring-retry-kafka-consumer">Baeldung: Implementing retry in Kafka consumer</a></li>
+<li><a href="https://java.testcontainers.org/modules/kafka/">Testcontainers Kafka module</a></li>
+</ul>
+</main>
+</body>
+</html>

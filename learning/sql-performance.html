@@ -1,0 +1,419 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Efficient SQL, indexes and optimization</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"></script>
+<script src="assets/site.js"></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs></svg>
+<main>
+<h1>Efficient SQL, indexes and optimization</h1>
+<p class="lead">How the database turns your SQL into work, how B-tree indexes make that work small, how to read EXPLAIN, and the application-side habits (no N+1, keyset pagination, batching, right-sized pools) that keep a Spring service fast. Examples use PostgreSQL and the shop schema from <a href="sql-basics.html#schema">SQL basics</a>.</p>
+<div class="tldr"><b>In 30 seconds</b><ul>
+<li>The planner picks a plan by estimated cost, based on table statistics. Slow query? Run <code>EXPLAIN (ANALYZE, BUFFERS)</code> and compare estimated vs actual rows.</li>
+<li>A B-tree index is a sorted copy of some columns with pointers to rows. It helps equality, ranges, ORDER BY and, in composite indexes, only from the left-most column on.</li>
+<li>Indexes are skipped when you wrap the column in a function, use a leading wildcard, compare mismatched types, or when the filter matches a large share of the table.</li>
+<li>Every index slows down writes and takes space. Index for your real queries, not for every column.</li>
+<li>Most production slowness is in the app's access pattern: N+1 queries, OFFSET pagination, row-by-row inserts, too many connections.</li>
+</ul></div>
+<p>Short interview answers live in <a href="q-nosql-sql.html#q74">Q74 (indexes)</a> and <a href="q-nosql-sql.html#q75">Q75 (slow queries)</a>. This page goes deeper.</p>
+
+<h2 id="pipeline">How a database executes a query <span class="lvl l1">Basics</span></h2>
+<p>SQL says <i>what</i> you want. A query goes through a small compiler inside the database: check the grammar, figure out what the names mean, pick the cheapest way to do it, then do it. Like asking a navigation app for a route: it considers several routes and picks the fastest based on what it knows about traffic.</p>
+<pre class="mermaid">flowchart LR
+  A["SQL text"] --> P["Parser<br/>syntax check,<br/>parse tree"]
+  P --> R["Analyzer + Rewriter<br/>resolve tables, columns,<br/>expand views"]
+  R --> PL["Planner / Optimizer<br/>enumerate plans,<br/>estimate cost"]
+  ST[("statistics<br/>pg_statistic")] -.-> PL
+  PL --> E["Executor<br/>run plan tree,<br/>pull rows"]
+  E --> B[("shared buffers<br/>and disk")]
+  E --> C["rows to client"]
+</pre>
+<ul>
+<li><b>Parser</b>: turns text into a tree; a typo fails here.</li>
+<li><b>Analyzer/rewriter</b>: looks up tables and types in the catalog; replaces views by their definitions.</li>
+<li><b>Planner</b> (also "optimizer"): for each table chooses an access path (sequential scan, index scan…), for each join an algorithm and an order. It estimates rows with statistics and assigns each plan a <i>cost</i> in arbitrary units (1.0 = reading one page sequentially). The cheapest plan wins.</li>
+<li><b>Executor</b>: runs the plan as a tree of nodes; each node pulls rows from its children ("Volcano" or iterator model).</li>
+</ul>
+<p>Prepared statements (what JDBC <code>PreparedStatement</code> uses) skip parsing on reuse, and after five executions PostgreSQL may switch to a cached "generic" plan. See <a href="postgresql.html#arch">PostgreSQL architecture</a> for the processes around this.</p>
+
+<h2 id="btree">What a B-tree index is <span class="lvl l1">Basics</span></h2>
+<p>An index is the index at the back of a book: a sorted list of terms with page numbers. Without it you read the whole book (a sequential scan); with it you jump to the right page. A B-tree (balanced tree) is that sorted list, split into pages, with a small "table of contents" tree on top.</p>
+<figure><svg viewBox="0 0 760 300" role="img" aria-label="B-tree with root, branch and leaf pages, leaves linked, pointing to heap rows">
+<g font-size="13">
+<rect class="box" x="320" y="10" width="140" height="34" rx="6"/><text x="390" y="32" text-anchor="middle">root: 40 | 80</text>
+<rect class="box2" x="60" y="80" width="150" height="34" rx="6"/><text x="135" y="102" text-anchor="middle">branch: 10 | 25</text>
+<rect class="box2" x="315" y="80" width="150" height="34" rx="6"/><text x="390" y="102" text-anchor="middle">branch: 50 | 65</text>
+<rect class="box2" x="570" y="80" width="150" height="34" rx="6"/><text x="645" y="102" text-anchor="middle">branch: 90 | 120</text>
+<path class="line" d="M350,44 L150,78" marker-end="url(#ah)"/><path class="line" d="M390,44 L390,78" marker-end="url(#ah)"/><path class="line" d="M430,44 L630,78" marker-end="url(#ah)"/>
+<rect class="box3" x="10" y="160" width="110" height="34" rx="4"/><text x="65" y="182" text-anchor="middle">1 3 7 9</text>
+<rect class="box3" x="135" y="160" width="110" height="34" rx="4"/><text x="190" y="182" text-anchor="middle">10 14 21</text>
+<rect class="box3" x="260" y="160" width="110" height="34" rx="4"/><text x="315" y="182" text-anchor="middle">25 31 38</text>
+<rect class="box3" x="385" y="160" width="110" height="34" rx="4"/><text x="440" y="182" text-anchor="middle">40 44 47</text>
+<rect class="box3" x="510" y="160" width="110" height="34" rx="4"/><text x="565" y="182" text-anchor="middle">50 52 61</text>
+<text x="660" y="182" class="muted">… more leaves</text>
+<path class="line" d="M100,114 L65,158" marker-end="url(#ah)"/><path class="line" d="M135,114 L190,158" marker-end="url(#ah)"/><path class="line" d="M180,114 L315,158" marker-end="url(#ah)"/>
+<path class="line" d="M350,114 L440,158" marker-end="url(#ah)"/><path class="line" d="M400,114 L565,158" marker-end="url(#ah)"/>
+<path class="dash" d="M120,177 L133,177" marker-end="url(#ah)"/><path class="dash" d="M245,177 L258,177" marker-end="url(#ah)"/><path class="dash" d="M370,177 L383,177" marker-end="url(#ah)"/><path class="dash" d="M495,177 L508,177" marker-end="url(#ah)"/>
+<rect class="box4" x="10" y="240" width="740" height="44" rx="6"/><text x="380" y="260" text-anchor="middle">heap (the table): rows in no particular order, addressed by TID = (page, slot)</text>
+<text x="380" y="277" text-anchor="middle" class="muted">each leaf entry = key + TID pointer into the heap</text>
+<path class="dash" d="M440,194 L470,238" marker-end="url(#ah)"/><path class="dash" d="M315,194 L200,238" marker-end="url(#ah)"/>
+</g></svg><figcaption>Finding key 44: root (44 is between 40 and 80) → branch (below 50) → leaf → TID → heap page. Three or four page reads even for millions of rows. Leaves are linked left to right (dashed), so a range scan just walks along them.</figcaption></figure>
+<ul>
+<li><b>Balanced</b>: every leaf is at the same depth. Each page holds hundreds of entries, so depth stays tiny (3 levels ≈ tens of millions of keys). Lookup cost grows with log(n).</li>
+<li><b>Leaf chain</b>: leaves form a doubly linked list in key order. That is what makes ranges (<code>BETWEEN</code>) and <code>ORDER BY</code> cheap.</li>
+<li><b>Two steps</b>: walk the tree, then fetch rows from the table (the heap). The second step is the expensive one when many rows match and they are scattered across many pages.</li>
+<li>Primary keys and UNIQUE constraints create a B-tree automatically. Foreign keys do <b>not</b>: index <code>orders.customer_id</code> yourself.</li>
+</ul>
+
+<h2 id="use">How indexes are used <span class="lvl l1">Basics</span></h2>
+<p>A B-tree can answer anything that becomes "jump to a position in the sorted list, then walk": equality, ranges, prefixes and sort order.</p>
+<pre><code class="language-sql">CREATE INDEX orders_customer_created_idx ON orders (customer_id, created_at);
+
+SELECT * FROM orders WHERE customer_id = 42;                                 -- equality
+SELECT * FROM orders WHERE customer_id = 42 AND created_at &gt;= '2026-01-01';  -- equality + range
+SELECT * FROM orders WHERE customer_id = 42 ORDER BY created_at DESC LIMIT 10; -- no sort step: read backwards
+SELECT * FROM products WHERE sku LIKE 'MUG-%';    -- prefix: works with C collation or text_pattern_ops</code></pre>
+<h3>Composite indexes and the leftmost prefix</h3>
+<p>A composite index on <code>(customer_id, created_at)</code> is sorted like a phone book: by last name, then first name within the same last name. You can find "all Smiths" or "Smith, John", but not "everyone named John" without reading the whole book.</p>
+<table>
+<tr><th>Query filter</th><th>Index (customer_id, created_at) usable?</th></tr>
+<tr><td><code>customer_id = 42</code></td><td>yes (leftmost prefix)</td></tr>
+<tr><td><code>customer_id = 42 AND created_at &gt; X</code></td><td>yes, both columns narrow the range</td></tr>
+<tr><td><code>created_at &gt; X</code> only</td><td>not efficiently; full index scan at best (PostgreSQL 18 skip scan can help when <code>customer_id</code> has few distinct values)</td></tr>
+<tr><td><code>customer_id &gt; 40 AND created_at = X</code></td><td>only the first column narrows; created_at is checked per entry</td></tr>
+</table>
+<div class="callout ok"><b class="t">Column order rule</b>Put columns tested with <b>equality first</b>, then the <b>range or sort</b> column last. Among equality columns, order by which other queries can reuse the prefix. "Most selective first" is a myth for equality-only indexes; what matters is equality before range.</div>
+<h3>Covering indexes and index-only scans</h3>
+<p>If the index already contains every column the query needs, the database can skip the heap entirely: an <b>index-only scan</b>.</p>
+<pre><code class="language-sql">CREATE INDEX orders_cust_inc_idx ON orders (customer_id) INCLUDE (status, total);  -- PG 11+
+SELECT status, total FROM orders WHERE customer_id = 42;   -- Index Only Scan</code></pre>
+<p><code>INCLUDE</code> columns are stored in leaves only, not used for searching. In PostgreSQL the index-only scan still has to check the visibility map (are all rows on this page visible to everyone?), so it is only fast on tables that are well vacuumed; watch <code>Heap Fetches</code> in EXPLAIN.</p>
+
+<h2 id="notused">When indexes are NOT used <span class="lvl l2">How it works</span></h2>
+<p>The index is sorted by the raw column value. Anything that hides the raw value, or makes the planner believe reading the whole table is cheaper, means no index.</p>
+<table>
+<tr><th>Cause</th><th>Bad</th><th>Fix</th></tr>
+<tr><td>Function on the column</td><td><code>WHERE lower(email) = 'ana@ex.com'</code><br><code>WHERE date(created_at) = '2026-11-28'</code></td><td>expression index <code>ON customers (lower(email))</code>; or rewrite as a range: <code>created_at &gt;= '2026-11-28' AND created_at &lt; '2026-11-29'</code></td></tr>
+<tr><td>Arithmetic on the column</td><td><code>WHERE total * 1.2 &gt; 100</code></td><td>move math to the constant side: <code>total &gt; 100 / 1.2</code></td></tr>
+<tr><td>Leading wildcard</td><td><code>WHERE name LIKE '%mug%'</code></td><td>trigram GIN index (<code>pg_trgm</code>) or full-text search</td></tr>
+<tr><td>Implicit cast / type mismatch</td><td><code>varchar</code> column compared to a numeric parameter; Java sends <code>Long</code> for a <code>text</code> column</td><td>match parameter types to column types</td></tr>
+<tr><td>Low selectivity</td><td><code>WHERE status = 'PAID'</code> when 90% of rows are PAID</td><td>nothing to fix: a seq scan <i>is</i> cheaper. A partial index on the rare values helps queries for those.</td></tr>
+<tr><td>OR across columns</td><td><code>WHERE customer_id = 1 OR email = 'x'</code></td><td>PostgreSQL can combine two indexes with BitmapOr; otherwise rewrite as <code>UNION ALL</code></td></tr>
+<tr><td>Not the leftmost prefix</td><td>filter on 2nd column of a composite index</td><td>reorder or add an index</td></tr>
+<tr><td>Stale statistics</td><td>planner thinks table has 10 rows</td><td><code>ANALYZE orders</code></td></tr>
+<tr><td><code>!=</code>, <code>NOT IN</code></td><td>"everything except one value" matches most rows</td><td>usually fine as seq scan</td></tr>
+</table>
+<div class="callout"><b class="t">Selectivity, roughly</b>An index scan with random heap reads beats a sequential scan only while it touches a small fraction of the table (often a few percent; it depends on row width, caching and <code>random_page_cost</code>). The planner decides; your job is to give it good statistics and useful indexes.</div>
+
+<h2 id="types">Other index types <span class="lvl l2">How it works</span></h2>
+<p>B-tree handles sorting and comparison. Other index types answer other questions: "does this document contain this word?", "do these ranges overlap?", "is this block of a giant log table in date range?".</p>
+<table>
+<tr><th>Type</th><th>Good for</th><th>Example</th></tr>
+<tr><td><b>B-tree</b> (default)</td><td><code>= &lt; &gt; BETWEEN</code>, sorting, prefix LIKE</td><td>almost everything</td></tr>
+<tr><td><b>Hash</b></td><td>only <code>=</code>; can be smaller for long keys. WAL-logged and crash-safe since PostgreSQL 10</td><td>rarely worth it over B-tree</td></tr>
+<tr><td><b>GIN</b> (Generalized Inverted Index)</td><td>values containing many elements: <code>jsonb</code>, arrays, full-text <code>tsvector</code>, trigrams</td><td><code>USING gin (attributes jsonb_path_ops)</code></td></tr>
+<tr><td><b>GiST</b> (Generalized Search Tree)</td><td>geometry, ranges, overlap <code>&amp;&amp;</code>, nearest neighbour, exclusion constraints</td><td>PostGIS, <code>tstzrange</code></td></tr>
+<tr><td><b>SP-GiST</b></td><td>space-partitioned data (quadtrees, IP ranges)</td><td><code>inet</code></td></tr>
+<tr><td><b>BRIN</b> (Block Range INdex)</td><td>huge tables whose physical order follows the column (append-only logs by time). Stores min/max per block range: tiny</td><td><code>USING brin (created_at)</code></td></tr>
+</table>
+<p>Two modifiers work with any type:</p>
+<pre><code class="language-sql">-- partial index: only index the rows you query; small and fast
+CREATE INDEX orders_open_idx ON orders (created_at) WHERE status = 'NEW';
+-- partial unique: one active cart per customer
+CREATE UNIQUE INDEX one_open_cart ON orders (customer_id) WHERE status = 'NEW';
+-- expression index: the query must use the same expression
+CREATE INDEX customers_email_lower_idx ON customers (lower(email));
+-- build without blocking writes (cannot run inside a transaction)
+CREATE INDEX CONCURRENTLY orders_customer_idx ON orders (customer_id);</code></pre>
+<p>See <a href="postgresql.html#jsonb">JSONB with GIN</a> and <a href="postgresql.html#fts">full-text search</a> for GIN in practice.</p>
+
+<h2 id="writecost">The cost of indexes on writes <span class="lvl l2">How it works</span></h2>
+<p>Every index is another sorted structure to keep up to date. An INSERT into a table with 6 indexes is 1 heap write plus 6 index insertions, each possibly splitting pages and writing WAL (Write-Ahead Log).</p>
+<ul>
+<li>Inserts and deletes touch every index. Updates touch every index unless PostgreSQL can do a <b>HOT</b> (Heap-Only Tuple) update: no indexed column changed and there is free space on the same page. Indexing a frequently updated column (like <code>updated_at</code>) disables HOT for those updates.</li>
+<li>Indexes take disk and, more importantly, cache memory (shared buffers, OS page cache).</li>
+<li>Random keys (UUID v4) spread inserts across the whole index, causing more page splits and cache misses than sequential keys (see <a href="sql-basics.html#keys">keys</a>).</li>
+<li>Find unused indexes: <code>SELECT indexrelname, idx_scan FROM pg_stat_user_indexes WHERE idx_scan = 0;</code> (check every replica before dropping).</li>
+<li>For bulk loads: drop or postpone secondary indexes, load with <code>COPY</code>, then create indexes.</li>
+</ul>
+
+<h2 id="explain">Reading EXPLAIN and EXPLAIN ANALYZE <span class="lvl l2">How it works</span></h2>
+<p><code>EXPLAIN</code> shows the plan the planner picked with its <i>estimates</i>. <code>EXPLAIN ANALYZE</code> actually runs the query and adds <i>real</i> times and row counts. The gap between the two is where the bugs hide.</p>
+<pre><code class="language-sql">EXPLAIN (ANALYZE, BUFFERS)
+SELECT c.name, o.id, o.total
+FROM   customers c JOIN orders o ON o.customer_id = c.id
+WHERE  c.country = 'PT' AND o.created_at &gt;= now() - interval '30 days';</code></pre>
+<pre><code class="language-bash">Hash Join  (cost=245.10..1890.55 rows=1200 width=29) (actual time=3.1..18.4 rows=1310 loops=1)
+  Hash Cond: (o.customer_id = c.id)
+  Buffers: shared hit=820 read=96
+  -&gt;  Bitmap Heap Scan on orders o  (cost=120.4..1700.2 rows=9800 width=21) (actual time=1.2..12.0 rows=10120 loops=1)
+        Recheck Cond: (created_at &gt;= (now() - '30 days'::interval))
+        Heap Blocks: exact=640
+        -&gt;  Bitmap Index Scan on orders_created_idx  (cost=0.00..118.0 rows=9800 width=0) (actual time=1.0..1.0 rows=10120 loops=1)
+              Index Cond: (created_at &gt;= (now() - '30 days'::interval))
+  -&gt;  Hash  (cost=110.0..110.0 rows=1500 width=16) (actual time=1.8..1.8 rows=1480 loops=1)
+        -&gt;  Seq Scan on customers c  (cost=0.00..110.0 rows=1500 width=16) (actual time=0.01..1.4 rows=1480 loops=1)
+              Filter: (country = 'PT'::text)
+              Rows Removed by Filter: 3520
+Planning Time: 0.4 ms
+Execution Time: 18.9 ms</code></pre>
+<h3>How to read it, step by step</h3>
+<ol>
+<li><b>Read inside-out, bottom-up.</b> The most indented nodes run first and feed their parent. Here: seq scan customers → build hash; bitmap index scan → bitmap heap scan orders; then hash join.</li>
+<li><b>cost=A..B</b>: estimated startup cost (before the first row) .. total cost. Units are relative, compare them only within one plan.</li>
+<li><b>rows= estimated vs actual rows=</b>: the key check. A 10× or 100× difference means bad statistics or a correlation the planner can't see, and probably a bad plan choice.</li>
+<li><b>loops</b>: how often the node ran. Actual time and rows are <i>per loop</i>; multiply by loops for the total (important in nested loops).</li>
+<li><b>Buffers</b>: <code>hit</code> = pages found in shared buffers, <code>read</code> = pages fetched from OS/disk. High read counts explain slow first runs.</li>
+<li><b>Rows Removed by Filter</b>: work done for nothing. Large values hint at a missing index or a non-sargable condition ("sargable" = can use an index: Search ARGument ABLE).</li>
+</ol>
+<div class="callout warn"><b class="t">ANALYZE executes the statement</b><code>EXPLAIN ANALYZE DELETE ...</code> really deletes. Wrap it: <code>BEGIN; EXPLAIN ANALYZE ...; ROLLBACK;</code>. Also run it with realistic data volumes; plans on a 100-row dev database say nothing about production.</div>
+<h3>Scan nodes</h3>
+<table>
+<tr><th>Node</th><th>What it does</th><th>Chosen when</th></tr>
+<tr><td><b>Seq Scan</b></td><td>read every page of the table in order</td><td>no usable index, or a large fraction of rows match, or the table is small</td></tr>
+<tr><td><b>Index Scan</b></td><td>walk the index, fetch each matching heap row</td><td>few rows, or rows needed in index order (ORDER BY ... LIMIT)</td></tr>
+<tr><td><b>Index Only Scan</b></td><td>answer from the index alone</td><td>covering index and mostly all-visible pages</td></tr>
+<tr><td><b>Bitmap Index + Bitmap Heap Scan</b></td><td>collect matching TIDs into a bitmap, sort by page, read each heap page once</td><td>medium number of rows; combining indexes with BitmapAnd/BitmapOr</td></tr>
+</table>
+<h3>Join algorithms</h3>
+<pre class="mermaid">flowchart TB
+  Q{"How many rows<br/>on each side?"} -->|"outer small, inner has index"| NL["Nested Loop<br/>for each outer row,<br/>index lookup in inner"]
+  Q -->|"both big, equality join,<br/>no useful order"| HJ["Hash Join<br/>build hash table on smaller,<br/>probe with larger"]
+  Q -->|"both already sorted<br/>on the join key"| MJ["Merge Join<br/>walk both sorted inputs<br/>like a zipper"]
+</pre>
+<table>
+<tr><th>Algorithm</th><th>Cost (roughly)</th><th>Strength</th><th>Watch out</th></tr>
+<tr><td>Nested Loop</td><td>outer rows × cost of one inner lookup</td><td>fast first row, great with small outer + index on inner; only option for non-equality joins</td><td>disaster when the outer estimate was 10 and the actual is 100,000</td></tr>
+<tr><td>Hash Join</td><td>read both once + build hash</td><td>big unsorted equality joins</td><td>hash must fit in <code>work_mem</code> or it spills to disk in batches (<code>Batches: 8</code>)</td></tr>
+<tr><td>Merge Join</td><td>sort both (if needed) + one pass</td><td>inputs already sorted via indexes; very large joins</td><td>sorts can spill (<code>Sort Method: external merge</code>)</td></tr>
+</table>
+<p>For a nicer view paste plans into <a href="https://explain.dalibo.com/">explain.dalibo.com</a> or explain.depesz.com. To see slow queries across the whole system use <a href="postgresql.html#ext">pg_stat_statements</a>.</p>
+
+<h2 id="nplus1">The N+1 query problem <span class="lvl l2">How it works</span></h2>
+<p>N+1 means: one query to fetch a list, then one more query per element of the list. Fifty orders on a page becomes 51 round trips. Each is fast, together they are slow, and they don't show up as a "slow query" anywhere.</p>
+<pre class="mermaid">sequenceDiagram
+  participant App
+  participant DB
+  App->>DB: SELECT * FROM orders LIMIT 50
+  DB-->>App: 50 rows
+  loop for each order (50 times)
+    App->>DB: SELECT * FROM customers WHERE id = ?
+    DB-->>App: 1 row
+  end
+  Note over App,DB: 51 round trips instead of 1
+</pre>
+<p>It usually comes from JPA lazy loading: <code>orders.forEach(o -&gt; o.getCustomer().getName())</code>. Fixes:</p>
+<pre><code class="language-java">// 1. fetch join (JPQL): one query
+@Query("select o from Order o join fetch o.customer where o.status = :status")
+List&lt;Order&gt; findWithCustomer(@Param("status") String status);
+
+// 2. entity graph on a Spring Data method
+@EntityGraph(attributePaths = "customer")
+List&lt;Order&gt; findByStatus(String status);
+
+// 3. batch fetching: lazy loads in chunks of IN (?, ?, ...) instead of one by one
+//    spring.jpa.properties.hibernate.default_batch_fetch_size=50
+
+// 4. read model: a DTO (Data Transfer Object) projection with exactly the columns you need
+@Query("select new com.shop.OrderRow(o.id, o.total, c.name) from Order o join o.customer c")
+List&lt;OrderRow&gt; listRows();</code></pre>
+<p>Detect it by logging SQL in tests and counting statements (Hibernate statistics, or a datasource proxy). Details in <a href="jpa-hibernate.html">JPA and Hibernate</a>.</p>
+
+<h2 id="pagination">Pagination: OFFSET vs keyset <span class="lvl l2">How it works</span></h2>
+<p><code>OFFSET 100000</code> does not jump; it reads 100,000 rows and throws them away. Keyset pagination ("seek method") remembers where the last page ended and continues from there through the index.</p>
+<div class="grid2">
+<div class="card"><h4>OFFSET (slow on deep pages)</h4>
+<pre><code class="language-sql">SELECT id, created_at, total
+FROM orders
+ORDER BY created_at DESC, id DESC
+LIMIT 20 OFFSET 100000;
+-- reads 100,020 rows
+-- rows shift if new orders arrive:
+-- duplicates / skipped rows</code></pre></div>
+<div class="card"><h4>Keyset (constant cost)</h4>
+<pre><code class="language-sql">SELECT id, created_at, total
+FROM orders
+WHERE (created_at, id) &lt; (:lastCreatedAt, :lastId)
+ORDER BY created_at DESC, id DESC
+LIMIT 20;
+-- index (created_at DESC, id DESC)
+-- reads 20 rows, stable under inserts</code></pre></div>
+</div>
+<ul>
+<li>The sort must be unique: add the id as a tiebreaker, otherwise rows with equal timestamps get lost between pages.</li>
+<li>The row-value comparison <code>(a, b) &lt; (x, y)</code> is supported by PostgreSQL and can use a composite index directly.</li>
+<li>Trade-off: no "jump to page 37" and no cheap total count. Fine for feeds, infinite scroll, APIs (Application Programming Interfaces) with a cursor token, and batch jobs walking a table. Spring Data offers <code>ScrollPosition.keyset()</code> with <code>Window&lt;T&gt;</code> since Spring Data 3.1.</li>
+<li>Avoid <code>count(*)</code> on every page request of a large table; it is a full scan in PostgreSQL.</li>
+</ul>
+
+<h2 id="batching">Batching, round trips and SELECT * <span class="lvl l2">How it works</span></h2>
+<p>A round trip to the database costs about the same whether it carries one row or a hundred. So send fewer, fuller requests.</p>
+<pre><code class="language-java">// JDBC batch: one network round trip per batch instead of per row
+jdbcTemplate.batchUpdate(
+    "INSERT INTO order_items (order_id, product_id, quantity, unit_price) VALUES (?, ?, ?, ?)",
+    items, 500,
+    (ps, it) -&gt; { ps.setLong(1, it.orderId()); ps.setLong(2, it.productId());
+                  ps.setInt(3, it.qty());       ps.setBigDecimal(4, it.price()); });</code></pre>
+<pre><code class="language-yaml"># Hibernate batching (IDENTITY ids disable insert batching; use a SEQUENCE with allocationSize)
+spring.jpa.properties.hibernate.jdbc.batch_size: 50
+spring.jpa.properties.hibernate.order_inserts: true
+spring.jpa.properties.hibernate.order_updates: true
+# PostgreSQL JDBC driver: rewrite batched inserts into multi-row VALUES
+spring.datasource.hikari.data-source-properties.reWriteBatchedInserts: true</code></pre>
+<ul>
+<li>Fetch many ids at once: <code>WHERE id = ANY(?)</code> with a <code>java.sql.Array</code>, instead of a loop.</li>
+<li>Very large loads: <code>COPY ... FROM STDIN</code> (PostgreSQL <code>CopyManager</code>) is the fastest path.</li>
+<li>Huge updates/deletes: do them in chunks (<code>WHERE id IN (SELECT id ... LIMIT 5000)</code>) to keep transactions and locks short.</li>
+</ul>
+<div class="callout bad"><b class="t">Why not SELECT *</b>
+<ul><li>Sends columns nobody uses (big <code>text</code>/<code>jsonb</code> values are fetched from TOAST, The Oversized-Attribute Storage Technique, only when selected).</li>
+<li>Prevents index-only scans.</li>
+<li>Breaks or changes silently when columns are added, renamed or reordered.</li></ul>
+Name the columns, or use a projection/DTO in JPA.</div>
+
+<h2 id="stats">Statistics and ANALYZE <span class="lvl l2">How it works</span></h2>
+<p>The planner never looks at your data while planning; it reads a summary. If the summary is old ("this table has 10 rows" while it has 10 million), it picks plans for the wrong table.</p>
+<ul>
+<li><code>ANALYZE orders;</code> samples rows and stores per-column statistics: null fraction, number of distinct values, most common values with frequencies, and a histogram. Autovacuum runs it automatically after enough rows change; run it manually after a bulk load.</li>
+<li>Look at them: <code>SELECT attname, n_distinct, most_common_vals FROM pg_stats WHERE tablename = 'orders';</code></li>
+<li>Skewed columns: raise detail with <code>ALTER TABLE orders ALTER COLUMN status SET STATISTICS 1000;</code> (default target is 100).</li>
+<li>Correlated columns (country and city): the planner assumes independence and underestimates. Fix with extended statistics: <code>CREATE STATISTICS ON country, city FROM customers;</code></li>
+<li>Since PostgreSQL 18, <code>pg_upgrade</code> keeps planner statistics, so plans are good right after a major upgrade.</li>
+</ul>
+
+<h2 id="locking">Locking: row locks, FOR UPDATE, SKIP LOCKED, deadlocks <span class="lvl l3">Deep dive</span></h2>
+<p>In PostgreSQL readers never block writers and writers never block readers (thanks to MVCC, Multi-Version Concurrency Control; see <a href="postgresql.html#mvcc">MVCC</a>). Locks matter when two transactions want to <i>change</i> the same thing.</p>
+<table>
+<tr><th>Lock</th><th>Taken by</th><th>Blocks</th></tr>
+<tr><td>Row: <code>FOR UPDATE</code></td><td><code>UPDATE</code>/<code>DELETE</code> (implicit), <code>SELECT ... FOR UPDATE</code></td><td>other writers and lockers of that row, until commit</td></tr>
+<tr><td>Row: <code>FOR NO KEY UPDATE</code></td><td>UPDATE not touching key columns</td><td>like FOR UPDATE but lets FK checks (<code>FOR KEY SHARE</code>) through</td></tr>
+<tr><td>Row: <code>FOR SHARE</code> / <code>FOR KEY SHARE</code></td><td>explicit; FK checks take KEY SHARE on the parent</td><td>writers of that row</td></tr>
+<tr><td>Table: <code>ACCESS EXCLUSIVE</code></td><td>most <code>ALTER TABLE</code>, <code>DROP</code>, <code>VACUUM FULL</code></td><td>everything, even SELECT</td></tr>
+</table>
+<h3>Pessimistic read-modify-write</h3>
+<pre><code class="language-sql">BEGIN;
+SELECT stock FROM products WHERE id = 7 FOR UPDATE;     -- others wait here
+UPDATE products SET stock = stock - 2 WHERE id = 7;
+COMMIT;
+-- FOR UPDATE NOWAIT: fail immediately instead of waiting
+-- SET lock_timeout = '2s': wait at most 2 seconds</code></pre>
+<p>In Spring Data: <code>@Lock(LockModeType.PESSIMISTIC_WRITE)</code> on a repository method generates <code>FOR UPDATE</code>.</p>
+<h3>SKIP LOCKED: a job queue in a table</h3>
+<pre><code class="language-sql">-- each worker grabs up to 10 jobs nobody else is holding
+WITH next AS (
+  SELECT id FROM jobs
+  WHERE status = 'READY'
+  ORDER BY id
+  LIMIT 10
+  FOR UPDATE SKIP LOCKED
+)
+UPDATE jobs SET status = 'RUNNING', started_at = now()
+FROM next WHERE jobs.id = next.id
+RETURNING jobs.*;</code></pre>
+<p>Many workers can run this concurrently without blocking or double-processing: locked rows are simply skipped. It is how outbox relays and libraries like db-scheduler or JobRunr-style queues work (see <a href="arch-messaging.html">messaging</a> for the outbox pattern).</p>
+<h3>Deadlocks</h3>
+<pre class="mermaid">sequenceDiagram
+  participant T1 as Tx 1
+  participant P7 as row product 7
+  participant P9 as row product 9
+  participant T2 as Tx 2
+  T1->>P7: UPDATE (locks 7)
+  T2->>P9: UPDATE (locks 9)
+  T1->>P9: UPDATE, waits for Tx 2
+  T2->>P7: UPDATE, waits for Tx 1
+  Note over T1,T2: cycle. After deadlock_timeout (1s) PG aborts one with SQLSTATE 40P01
+</pre>
+<ul>
+<li>Prevent: lock rows in a consistent order (sort product ids before updating), keep transactions short, don't call remote services inside a transaction.</li>
+<li>Handle: catch the error (Spring maps it to <code>CannotAcquireLockException</code>/<code>DeadlockLoserDataAccessException</code>) and retry the whole transaction.</li>
+<li>DDL (Data Definition Language) danger: <code>ALTER TABLE</code> waits for an ACCESS EXCLUSIVE lock and every query behind it queues too. Set <code>lock_timeout</code> in migrations.</li>
+<li>Inspect live blocking with <a href="postgresql.html#views">pg_locks and pg_blocking_pids()</a>.</li>
+</ul>
+
+<h2 id="schema">Schema optimization <span class="lvl l3">Deep dive</span></h2>
+<p>Sometimes the query is fine and the shape of the data is the problem: too wide, too big, or computed again and again.</p>
+<ul>
+<li><b>Right types</b>: <code>bigint</code> not <code>numeric</code> for ids, <code>timestamptz</code> not text, <code>uuid</code> not <code>varchar(36)</code>, <code>boolean</code> not strings. Smaller rows = more rows per page = fewer pages to read. Column order matters a little in PostgreSQL because of alignment padding (put 8-byte columns first).</li>
+<li><b>Partitioning</b>: split a huge table into child tables by range (month), list (country) or hash. Queries that filter by the partition key read only matching partitions (partition pruning), and dropping an old month is <code>DROP TABLE</code> instead of a giant <code>DELETE</code>. It adds complexity; usually worth it from hundreds of millions of rows or when you need cheap retention. See <a href="postgresql.html#partitioning">partitioning in PostgreSQL</a>.</li>
+<li><b>Archiving</b>: move cold rows (orders older than 2 years) to an archive table or cheaper storage, so hot tables and their indexes stay small enough for memory.</li>
+<li><b>Denormalization</b>: store a derived value (<code>orders.total</code>, <code>customers.order_count</code>) to avoid a join or aggregate on hot paths. Pay with update logic and the risk of drift. See <a href="sql-basics.html#normalization">normalization</a>.</li>
+<li><b>Materialized views</b>: the result of a query stored as a table, refreshed on demand. Great for dashboards that can be minutes old.</li>
+</ul>
+<pre><code class="language-sql">CREATE MATERIALIZED VIEW daily_revenue AS
+SELECT date_trunc('day', created_at) AS day, sum(total) AS revenue, count(*) AS orders
+FROM orders WHERE status = 'PAID' GROUP BY 1;
+
+CREATE UNIQUE INDEX ON daily_revenue (day);            -- required for CONCURRENTLY
+REFRESH MATERIALIZED VIEW CONCURRENTLY daily_revenue;  -- readers are not blocked</code></pre>
+<p>Beyond the database: read replicas for read-heavy traffic and caches for hot keys (<a href="caching.html">caching</a>, <a href="redis.html">Redis</a>).</p>
+
+<h2 id="pool">Connection pooling and HikariCP sizing <span class="lvl l3">Deep dive</span></h2>
+<p>Opening a database connection takes a TCP (Transmission Control Protocol) handshake, TLS (Transport Layer Security), authentication, and in PostgreSQL a whole new server process. A pool keeps a few connections open and lends them out per transaction, like a taxi rank instead of buying a car for every trip.</p>
+<pre class="mermaid">flowchart LR
+  subgraph App["Spring Boot app (200 request threads)"]
+    T1["thread"] & T2["thread"] & T3["thread ..."]
+  end
+  T1 --> H["HikariCP pool<br/>10 connections"]
+  T2 --> H
+  T3 --> H
+  H --> PG[("PostgreSQL<br/>10 backend processes")]
+</pre>
+<p>HikariCP is the default pool in Spring Boot. Bigger is <b>not</b> better: the database has a fixed number of CPU cores and disks; beyond that, more concurrent queries just queue inside the database and fight over locks and caches. HikariCP's "About Pool Sizing" guide starts from:</p>
+<div class="callout"><b class="t">Starting formula</b><code>connections = (core_count × 2) + effective_spindle_count</code><br>A 4-core database server with an SSD (Solid State Drive): around 9-10 connections. Then measure and adjust. Sum the pools of <b>all</b> app instances: 20 pods × 10 = 200 connections against the database's <code>max_connections</code>.</div>
+<pre><code class="language-yaml">spring:
+  datasource:
+    hikari:
+      maximum-pool-size: 10        # default 10
+      minimum-idle: 10             # fixed-size pool is recommended
+      connection-timeout: 3000     # ms to wait for a free connection before failing (default 30000)
+      max-lifetime: 1800000        # 30 min; keep below any DB/proxy/firewall idle timeout
+      leak-detection-threshold: 20000  # log a stack trace if a connection is held over 20s</code></pre>
+<ul>
+<li>Pool exhaustion (<code>Connection is not available, request timed out after 3000ms</code>) is usually long transactions, not a too-small pool: slow queries, remote HTTP calls inside <code>@Transactional</code>, or <code>spring.jpa.open-in-view=true</code> holding a connection for the whole request (set it to false).</li>
+<li>With virtual threads (<a href="multithreading.html">multithreading</a>) you can have thousands of concurrent requests; the pool becomes the natural limiter, so it must stay small and requests should time out quickly.</li>
+<li>Many app instances or serverless: put <a href="postgresql.html#pgbouncer">PgBouncer</a> in front of PostgreSQL.</li>
+<li>Monitor <code>hikaricp_connections_active</code>, <code>_pending</code> and <code>_acquire</code> metrics via Micrometer (<a href="observability.html">observability</a>).</li>
+</ul>
+
+<h2 id="cheatsheet">Cheat sheet and interview questions <span class="lvl l3">Deep dive</span></h2>
+<table>
+<tr><th>Symptom</th><th>First thing to check</th></tr>
+<tr><td>One query slow</td><td><code>EXPLAIN (ANALYZE, BUFFERS)</code>: estimates vs actual, seq scan on a big table, Rows Removed by Filter, sort/hash spilling</td></tr>
+<tr><td>Everything slow at peak</td><td><code>pg_stat_statements</code> by total time; pool waits; lock waits in <code>pg_stat_activity</code></td></tr>
+<tr><td>Page with a list slow</td><td>count SQL statements: N+1?</td></tr>
+<tr><td>Deep pages slow</td><td>OFFSET: switch to keyset</td></tr>
+<tr><td>Inserts slow</td><td>too many indexes, row-by-row inserts, random UUID keys</td></tr>
+<tr><td>Plan changed overnight</td><td>statistics changed: <code>ANALYZE</code>, check correlated columns, generic vs custom plan</td></tr>
+</table>
+<details class="qa"><summary><span class="qn">Q1</span>Composite index (a, b): which queries can use it?</summary><div class="ans"><p><code>a = ?</code>, <code>a = ? AND b = ?</code>, <code>a = ? AND b &gt; ?</code>, <code>a = ? ORDER BY b</code>. Not efficiently <code>b = ?</code> alone (PostgreSQL 18 skip scan helps only when <code>a</code> has few distinct values). Put equality columns first, range/sort last.</p></div></details>
+<details class="qa"><summary><span class="qn">Q2</span>Why would the planner choose a seq scan even though an index exists?</summary><div class="ans"><p>The filter matches a large share of rows (random heap access would cost more), the table is small, statistics are stale, the column is wrapped in a function or cast, or the parameter type does not match the column type.</p></div></details>
+<details class="qa"><summary><span class="qn">Q3</span>Index scan vs bitmap heap scan vs index-only scan?</summary><div class="ans"><p>Index scan: per matching entry, fetch the heap row (good for few rows or ordered output). Bitmap: gather all matching TIDs, sort by page, read each page once (good for medium counts and combining indexes). Index-only: all needed columns are in the index and pages are all-visible, no heap access.</p></div></details>
+<details class="qa"><summary><span class="qn">Q4</span>Nested loop vs hash join vs merge join?</summary><div class="ans"><p>Nested loop: small outer side with an index on the inner, fast first row. Hash join: large unsorted equality joins, needs work_mem for the hash table. Merge join: both sides sorted on the key, large joins. A bad row estimate making the planner pick nested loop for a large outer is a classic slow-query cause.</p></div></details>
+<details class="qa"><summary><span class="qn">Q5</span>What is N+1 and how do you fix it in Spring Data JPA?</summary><div class="ans"><p>One query for a list and one per element for a lazy association. Fix with <code>join fetch</code>, <code>@EntityGraph</code>, <code>hibernate.default_batch_fetch_size</code>, or DTO projections. Detect by counting statements in tests.</p></div></details>
+<details class="qa"><summary><span class="qn">Q6</span>Why is OFFSET pagination slow and what replaces it?</summary><div class="ans"><p>OFFSET n reads and discards n rows, so deep pages get linearly slower, and concurrent inserts shift pages. Keyset pagination filters by the last seen sort key (<code>WHERE (created_at, id) &lt; (?, ?)</code>) with a matching index: constant cost, stable results.</p></div></details>
+<details class="qa"><summary><span class="qn">Q7</span>How do you build a job queue on PostgreSQL that many workers can poll?</summary><div class="ans"><p><code>SELECT ... FOR UPDATE SKIP LOCKED LIMIT n</code> inside a short transaction, mark rows as running, commit. Workers never block each other and never take the same row.</p></div></details>
+<details class="qa"><summary><span class="qn">Q8</span>How big should the HikariCP pool be?</summary><div class="ans"><p>Small: start near <code>cores × 2 + spindles</code> of the database server, and count all app instances against <code>max_connections</code>. If threads wait for connections, look for long transactions first. Use PgBouncer when there are many instances.</p></div></details>
+<details class="qa"><summary><span class="qn">Q9</span>What does an index cost?</summary><div class="ans"><p>Slower INSERT/DELETE and non-HOT UPDATE, extra WAL, disk and cache memory, longer vacuum. Drop indexes with <code>idx_scan = 0</code> after checking all replicas.</p></div></details>
+<details class="qa"><summary><span class="qn">Q10</span>How do you avoid deadlocks?</summary><div class="ans"><p>Acquire locks in a consistent order, keep transactions short, avoid user think-time or remote calls inside transactions, and retry on SQLSTATE 40P01.</p></div></details>
+
+<h2 id="sources">Sources and further reading</h2>
+<ul class="sources">
+<li><a href="https://use-the-index-luke.com/">Use The Index, Luke: SQL indexing and tuning (Markus Winand)</a>, especially <a href="https://use-the-index-luke.com/sql/where-clause/the-equals-operator/concatenated-keys">concatenated keys</a> and <a href="https://use-the-index-luke.com/no-offset">no-offset</a></li>
+<li><a href="https://www.postgresql.org/docs/current/using-explain.html">PostgreSQL docs: Using EXPLAIN</a></li>
+<li><a href="https://www.postgresql.org/docs/current/indexes.html">PostgreSQL docs: Indexes (types, multicolumn, partial, expression, index-only scans)</a></li>
+<li><a href="https://www.postgresql.org/docs/current/planner-stats.html">PostgreSQL docs: Statistics used by the planner</a></li>
+<li><a href="https://www.postgresql.org/docs/current/explicit-locking.html">PostgreSQL docs: Explicit locking</a> and <a href="https://www.postgresql.org/docs/current/sql-select.html#SQL-FOR-UPDATE-SHARE">SELECT locking clause</a></li>
+<li><a href="https://www.postgresql.org/docs/current/overview.html">PostgreSQL docs: Overview of PostgreSQL internals (parser, planner, executor)</a></li>
+<li><a href="https://www.postgresql.org/docs/release/18.0/">PostgreSQL 18 release notes (skip scan, statistics kept by pg_upgrade)</a></li>
+<li><a href="https://github.com/brettwooldridge/HikariCP/wiki/About-Pool-Sizing">HikariCP wiki: About Pool Sizing</a></li>
+<li><a href="https://www.baeldung.com/hikaricp">Baeldung: Introduction to HikariCP</a>, <a href="https://www.baeldung.com/spring-boot-hikari">Configuring Hikari with Spring Boot</a></li>
+</ul>
+</main>
+</body>
+</html>

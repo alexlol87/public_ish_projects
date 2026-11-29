@@ -1,0 +1,799 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Design patterns for systems</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"></script>
+<script src="assets/site.js"></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs></svg>
+<main>
+<h1>Design patterns for systems</h1>
+<p class="lead">The named, reusable shapes for putting services, databases, queues and networks together: how to structure one application, how services talk, how they survive failures, how they scale and how they keep data consistent without a global transaction. After this page you can pick the right pattern for a problem and defend the trade-off in an interview.</p>
+<div class="tldr"><b>In 30 seconds</b><ul>
+<li><b>Code patterns</b> (see <a href="patterns-code.html">patterns-code.html</a>) organise classes. <b>System patterns</b> organise processes, databases and the network between them.</li>
+<li>Inside one app: keep business logic in the middle and push frameworks to the edge (<b>hexagonal / clean / onion</b>). Start as a <b>modular monolith</b>, split later.</li>
+<li>Between services: one database per service, talk through APIs or events, and replace distributed transactions with a <b>Saga</b> plus a <b>transactional outbox</b>.</li>
+<li>Assume the network fails: <b>timeouts, retries with jitter, circuit breakers, bulkheads, idempotency keys</b>.</li>
+<li>To scale: make services <b>stateless</b>, add instances, put a <b>cache</b> and a <b>queue</b> in front of slow things.</li>
+<li>Every pattern trades simplicity for something. The best answer in an interview always says what you give up.</li>
+</ul></div>
+
+<h2 id="what">What a system design pattern is <span class="lvl l1">Basics</span></h2>
+<p>A pattern is a <b>named solution to a problem that keeps coming back</b>, plus the forces that make it a good or bad fit. Think of it as a recipe card: "if your sauce splits, add an egg yolk", with a note about when that ruins the dish.</p>
+<p>Code-level patterns (Strategy, Factory, Decorator) live inside one JVM (Java Virtual Machine). System patterns live <em>between</em> things that fail independently: processes, machines, data centres. That changes everything, because the network can be slow, drop messages, deliver them twice or deliver them out of order. Most patterns on this page exist to cope with exactly those four facts.</p>
+<table>
+<tr><th>Family</th><th>Question it answers</th><th>Examples</th></tr>
+<tr><td>Architectural styles</td><td>How do I structure one application (or the whole system)?</td><td>Layered, hexagonal, clean, modular monolith, event-driven, CQRS</td></tr>
+<tr><td>Scalability</td><td>How do I handle 10x the traffic?</td><td>Stateless services, horizontal scaling, cache-aside, CDN, queue-based load leveling</td></tr>
+<tr><td>Messaging</td><td>How do services send each other work and facts?</td><td>Pub/sub, point-to-point, request-reply, dead-letter queue, claim check</td></tr>
+<tr><td>Integration</td><td>How do clients and services find and call each other?</td><td>API gateway, BFF, service discovery, sidecar, service mesh, strangler fig</td></tr>
+<tr><td>Reliability</td><td>How do I survive a failing dependency?</td><td>Timeout, retry, circuit breaker, bulkhead, rate limiter, health checks</td></tr>
+<tr><td>Data</td><td>How do I keep data consistent across services?</td><td>Database per service, Saga, outbox, CDC, idempotent consumer, sharding</td></tr>
+</table>
+
+<h2 id="layered">Layered architecture <span class="lvl l1">Basics</span></h2>
+<p>The classic Spring shape: <b>controller → service → repository → database</b>. Each layer only calls the one below it, like floors of a building where you can only take the stairs down.</p>
+<pre class="mermaid">flowchart TB
+  C["Presentation (@RestController)"] --> S["Business (@Service)"]
+  S --> R["Persistence (@Repository, JPA)"]
+  R --> DB[("Database")]
+</pre>
+<div class="grid2">
+<div class="card"><h4>Good</h4><ul><li>Everybody knows it. Spring Initializr projects look like this.</li><li>Clear place for each kind of code.</li><li>Fine for CRUD (Create, Read, Update, Delete) apps.</li></ul></div>
+<div class="card"><h4>Trade-offs</h4><ul><li>The business layer <em>depends on</em> persistence, so JPA (Jakarta Persistence API) entities leak upwards and domain logic ends up shaped by tables.</li><li>Hard to test business rules without a database.</li><li>Packages by layer (<code>controller/</code>, <code>service/</code>) scatter one feature across the tree.</li></ul></div>
+</div>
+<div class="callout ok"><b class="t">Cheap upgrade</b>Package <b>by feature</b> (<code>order/</code>, <code>payment/</code>), each with its own controller, service and repository, and make most classes package-private. You keep the layered simplicity but get boundaries that later become modules or services.</div>
+
+<h2 id="hexagonal">Hexagonal (ports and adapters), onion, clean <span class="lvl l1">Basics</span></h2>
+<p>Turn the layers inside out: the <b>domain sits in the middle and knows nothing about Spring, HTTP or SQL</b>. The outside world plugs in through sockets. A laptop (domain) has USB-C ports; whether you plug in a monitor or a charger is the adapter's business.</p>
+<ul>
+<li><b>Port</b>: an interface owned by the domain. <i>Inbound/driving</i> ports are use cases the outside calls (<code>PlaceOrderUseCase</code>). <i>Outbound/driven</i> ports are what the domain needs (<code>OrderRepository</code>, <code>PaymentGateway</code>).</li>
+<li><b>Adapter</b>: implements or calls a port using a technology. A REST controller is a driving adapter; a JPA repository or a Kafka producer is a driven adapter.</li>
+<li><b>Dependency rule</b>: source code dependencies point <em>inwards</em> only. Adapters depend on the domain, never the reverse. This is dependency inversion (the D in SOLID) applied to the whole app.</li>
+</ul>
+<pre class="mermaid">flowchart LR
+  REST["REST controller (driving adapter)"] --> IN["PlaceOrderUseCase (inbound port)"]
+  KC["Kafka listener (driving adapter)"] --> IN
+  IN --> D["Domain: Order, rules"]
+  D --> OUT1["OrderRepository (outbound port)"]
+  D --> OUT2["PaymentGateway (outbound port)"]
+  JPA["JPA adapter"] -.implements.-> OUT1
+  HTTP["Stripe HTTP adapter"] -.implements.-> OUT2
+</pre>
+<pre><code class="language-java">// domain module: plain Java, no Spring imports
+public interface PaymentGateway {              // outbound port
+    PaymentResult charge(OrderId id, Money amount);
+}
+
+public class PlaceOrderService implements PlaceOrderUseCase {   // inbound port impl
+    private final OrderRepository orders;
+    private final PaymentGateway payments;
+    public PlaceOrderService(OrderRepository orders, PaymentGateway payments) {
+        this.orders = orders; this.payments = payments;
+    }
+    public OrderId place(PlaceOrderCommand cmd) {
+        Order order = Order.create(cmd.customerId(), cmd.lines()); // rules live here
+        orders.save(order);
+        payments.charge(order.id(), order.total());
+        return order.id();
+    }
+}
+
+// adapter module: Spring lives here
+@Component
+class StripePaymentAdapter implements PaymentGateway {
+    private final RestClient stripe;
+    StripePaymentAdapter(RestClient.Builder b) { this.stripe = b.baseUrl("https://api.stripe.com").build(); }
+    public PaymentResult charge(OrderId id, Money amount) { /* HTTP call, map DTOs */ return PaymentResult.ok(); }
+}
+
+@Configuration
+class WiringConfig {   // domain classes are wired without annotations on them
+    @Bean PlaceOrderUseCase placeOrder(OrderRepository r, PaymentGateway p) { return new PlaceOrderService(r, p); }
+}</code></pre>
+<h3>Onion and clean: same idea, different drawings</h3>
+<table>
+<tr><th>Style</th><th>Author, year</th><th>Rings (inside → outside)</th></tr>
+<tr><td>Hexagonal (ports and adapters)</td><td>Alistair Cockburn, 2005</td><td>Application core ↔ ports ↔ adapters. Only "inside" and "outside".</td></tr>
+<tr><td>Onion</td><td>Jeffrey Palermo, 2008</td><td>Domain model → domain services → application services → infrastructure/UI/tests</td></tr>
+<tr><td>Clean architecture</td><td>Robert C. Martin, 2012</td><td>Entities → use cases → interface adapters (controllers, presenters, gateways) → frameworks and drivers</td></tr>
+</table>
+<p>All three share one rule: <b>dependencies point inwards</b>, and the core can be tested with plain JUnit and fakes, no Spring context, no database.</p>
+<div class="callout warn"><b class="t">Pitfall: ceremony</b>For a CRUD service with no real rules, a port, an adapter, a domain object, a JPA entity and two mappers per table is pure overhead. Use hexagonal where business rules are rich or where you expect to swap infrastructure (tests, another broker, another payment provider). You can enforce the dependency rule with ArchUnit tests instead of separate Maven modules.</div>
+
+<h2 id="modulith">Modular monolith <span class="lvl l1">Basics</span></h2>
+<p>One deployable, but split inside into <b>modules with hard boundaries</b>: each owns its data and exposes a small API. Like a building with separate flats: one address, but you do not walk through your neighbour's kitchen.</p>
+<pre class="mermaid">flowchart LR
+  subgraph App["one Spring Boot app, one deploy"]
+    O["order module"] -- "public API or event" --> P["payment module"]
+    O -- "OrderPlaced event" --> I["inventory module"]
+    P -. "forbidden" .-> IX["inventory internals"]
+  end
+  App --> DB[("one DB, schema per module")]
+</pre>
+<ul>
+<li><b>Why</b>: you get most of the design benefits of microservices (boundaries, ownership) without the distributed-systems tax (network failures, sagas, separate deploys). Martin Fowler's advice "MonolithFirst" is to start here.</li>
+<li><b>Spring Modulith</b> (official Spring project) treats each top-level package under your main class as a module, verifies that modules only use each other's public API, and publishes events between modules with an <b>event publication registry</b> (a built-in outbox).</li>
+<li>Later, a module that needs independent scaling can be extracted into a service with little rework, because its boundary already exists.</li>
+</ul>
+<pre><code class="language-java">// test that fails the build on illegal cross-module access
+class ModularityTests {
+    @Test void verifiesModules() {
+        ApplicationModules.of(ShopApplication.class).verify();
+    }
+}
+
+// order module publishes, inventory module reacts after commit, asynchronously
+@Service class OrderService {
+    private final ApplicationEventPublisher events;
+    OrderService(ApplicationEventPublisher events) { this.events = events; }
+    @Transactional public void place(Order o) { /* save */ events.publishEvent(new OrderPlaced(o.id())); }
+}
+@Component class InventoryListener {
+    @ApplicationModuleListener   // = @Async + @Transactional + @TransactionalEventListener
+    void on(OrderPlaced e) { /* reserve stock */ }
+}</code></pre>
+<div class="callout"><b class="t">Monolith vs microservices in one line</b>Microservices buy <b>independent deployment and scaling per team</b>. If you have one team, or modules that always deploy together, you pay the cost and get nothing. See <a href="arch-microservices.html">arch-microservices.html</a>.</div>
+
+<h2 id="scaling">Scaling: stateless services and horizontal scaling <span class="lvl l1">Basics</span></h2>
+<p><b>Vertical scaling</b> = a bigger machine. <b>Horizontal scaling</b> = more machines behind a load balancer. A restaurant can buy a bigger oven (vertical) or open more kitchens (horizontal); more kitchens only works if any cook can serve any order, i.e. no cook keeps the order in their head.</p>
+<pre class="mermaid">flowchart LR
+  U["Clients"] --> LB["Load balancer"]
+  LB --> A1["app instance 1"]
+  LB --> A2["app instance 2"]
+  LB --> A3["app instance 3"]
+  A1 --> R[("Redis: sessions, cache")]
+  A2 --> R
+  A3 --> R
+  A1 --> DB[("Database")]
+  A2 --> DB
+  A3 --> DB
+</pre>
+<ul>
+<li><b>Stateless service</b>: no request depends on in-memory state from a previous request. Sessions go to Redis (Spring Session) or into a signed token (JWT, JSON Web Token); uploaded files go to object storage; scheduled jobs use a lock (see <a href="#leader">leader election</a>).</li>
+<li>Then any instance can handle any request, instances can be killed at any time, and Kubernetes HPA (Horizontal Pod Autoscaler) can add pods on CPU or custom metrics. See <a href="arch-kubernetes.html">arch-kubernetes.html</a>.</li>
+<li><b>Sticky sessions</b> (load balancer pins a user to one instance) are a crutch: uneven load, lost sessions when the pod dies.</li>
+<li>The state does not disappear, it moves to the database. Horizontal scaling of the app shifts the bottleneck to the data tier, which is why <a href="#replicas">read replicas</a>, <a href="#sharding">sharding</a> and <a href="#cache">caching</a> follow.</li>
+</ul>
+
+<h2 id="cache">Caching patterns and CDN <span class="lvl l1">Basics</span></h2>
+<p>Keep a copy of expensive data close to where it is needed. Deep dive in <a href="caching.html">caching.html</a> and <a href="redis.html">redis.html</a>; here are the four shapes you must be able to name.</p>
+<table>
+<tr><th>Pattern</th><th>Read path</th><th>Write path</th><th>Trade-off</th></tr>
+<tr><td><b>Cache-aside</b> (lazy loading)</td><td>App checks cache; on miss reads DB and fills cache</td><td>App writes DB, then deletes the cache key</td><td>Most common (Spring <code>@Cacheable</code>/<code>@CacheEvict</code>). First read is slow, stale data possible between write and evict.</td></tr>
+<tr><td><b>Read-through</b></td><td>App asks cache only; cache loads from DB on miss</td><td>(usually combined with write-through)</td><td>Simpler app code, needs a cache that knows how to load (Caffeine <code>LoadingCache</code>).</td></tr>
+<tr><td><b>Write-through</b></td><td>Cache always fresh</td><td>Write goes to cache and DB synchronously</td><td>Consistent, but every write pays two latencies and you cache data nobody reads.</td></tr>
+<tr><td><b>Write-behind</b> (write-back)</td><td>Cache always fresh</td><td>Write to cache, flushed to DB later in batches</td><td>Very fast writes, but data loss if the cache dies before flushing.</td></tr>
+</table>
+<pre class="mermaid">sequenceDiagram
+  participant A as App
+  participant C as Cache (Redis)
+  participant D as Database
+  A->>C: GET product:42
+  C-->>A: miss
+  A->>D: SELECT product 42
+  D-->>A: row
+  A->>C: SET product:42 with TTL 10 min
+  Note over A,D: on update - write DB first, then DEL product:42
+</pre>
+<p><b>CDN (Content Delivery Network)</b>: a cache run by someone else (Cloudflare, Cloud CDN, CloudFront) at edge locations near users. Ideal for static assets and public, cacheable GET responses. You control it with HTTP headers: <code>Cache-Control: public, max-age=3600</code>, <code>ETag</code>, and fingerprinted file names (<code>app.3f9a.js</code>) so you never need to purge. See <a href="net-http-tls.html">net-http-tls.html</a>.</p>
+
+<h2 id="queues">Queue-based load leveling, competing consumers, priority queue, throttling <span class="lvl l1">Basics</span></h2>
+<p>Put a queue between a bursty producer and a slower consumer. The queue is a <b>shock absorber</b>: a Black Friday spike fills the queue instead of knocking over the database, and workers drain it at their own pace.</p>
+<pre class="mermaid">flowchart LR
+  W["web tier (bursty)"] -->|enqueue| Q[["queue"]]
+  Q --> C1["worker 1"]
+  Q --> C2["worker 2"]
+  Q --> C3["worker 3"]
+  C1 --> DB[("DB at steady rate")]
+  C2 --> DB
+  C3 --> DB
+</pre>
+<ul>
+<li><b>Queue-based load leveling</b>: protects the downstream from peaks. Cost: the caller no longer gets the result synchronously (return <code>202 Accepted</code> plus a status URL), and the queue can grow without bound, so alert on queue depth and age of oldest message.</li>
+<li><b>Competing consumers</b>: several workers read the same queue, each message goes to exactly one. Scale workers with queue depth (KEDA, Kubernetes Event-Driven Autoscaling, does this). Order across messages is lost; in Kafka a partition is consumed by only one consumer in the group, so parallelism is capped by partition count. See <a href="kafka.html">kafka.html</a>, <a href="producer-consumer.html">producer-consumer.html</a> for the in-JVM version.</li>
+<li><b>Priority queue</b>: urgent messages overtake others. Either a broker feature (RabbitMQ queue argument <code>x-max-priority</code>) or, more robust, separate queues per priority with more consumers on the high one. Watch out for starvation of low priority work.</li>
+<li><b>Throttling</b>: deliberately limit how much a tenant or a feature can consume (requests per second, concurrent jobs) and degrade or reject the rest, so that one noisy customer cannot exhaust shared capacity. It is the policy; a <a href="#rate">rate limiter</a> is the mechanism.</li>
+</ul>
+<pre><code class="language-java">// competing consumers with Spring AMQP: 3 to 10 concurrent consumers on one queue
+@RabbitListener(queues = "image.resize", concurrency = "3-10")
+void resize(ResizeJob job) { imageService.resize(job); }</code></pre>
+
+<h2 id="messaging">Messaging patterns <span class="lvl l2">How it works</span></h2>
+<p>From <a href="https://www.enterpriseintegrationpatterns.com/patterns/messaging/">Enterprise Integration Patterns</a>. A message is a letter: the sender drops it in a mailbox and carries on; the post office (broker) delivers it. Detailed broker behaviour is in <a href="arch-messaging.html">arch-messaging.html</a>, <a href="kafka.html">kafka.html</a> and <a href="q-rabbitmq.html">q-rabbitmq.html</a>.</p>
+<h3>Point-to-point vs publish-subscribe</h3>
+<pre class="mermaid">flowchart LR
+  subgraph P2P["Point-to-point: a command, one receiver"]
+    S1["Order svc"] --> Q1[["queue: charge-payment"]] --> R1["Payment worker A or B"]
+  end
+  subgraph PS["Pub/sub: an event, every subscriber gets a copy"]
+    S2["Order svc"] --> T[["topic: order-placed"]]
+    T --> E1["Email svc"]
+    T --> E2["Inventory svc"]
+    T --> E3["Analytics"]
+  end
+</pre>
+<ul>
+<li><b>Point-to-point channel</b>: each message consumed by one receiver. Use for <b>commands</b> ("charge this card"). RabbitMQ queue; Kafka topic with one consumer group.</li>
+<li><b>Publish-subscribe channel</b>: each subscriber gets its own copy. Use for <b>events</b> ("order was placed"). The publisher does not know who listens, which is the decoupling. RabbitMQ fanout/topic exchange bound to one queue per subscriber; Kafka topic with one consumer group per subscriber.</li>
+<li><b>Fan-out</b>: one message triggers many parallel deliveries or tasks (pub/sub is fan-out of the same message; a splitter that creates N sub-jobs is fan-out of work). Often paired with <b>fan-in</b> / aggregator that waits for all N results.</li>
+</ul>
+<h3>Request-reply over messaging</h3>
+<p>The requester sends a message with a <b>reply-to</b> address and a <b>correlation ID</b>; the responder sends the answer to that address, and the requester matches it by correlation ID. Useful when the responder is behind a queue (long jobs, load leveling) but you still want an answer. Spring AMQP <code>RabbitTemplate.convertSendAndReceive</code> and Spring Kafka <code>ReplyingKafkaTemplate</code> implement it. If you need it everywhere, plain HTTP may be simpler.</p>
+<h3>Dead-letter queue (DLQ)</h3>
+<p>A message that keeps failing (a <b>poison message</b>: bad JSON, a bug, missing reference) must not block the queue or be retried forever. After N attempts it is moved to a dead-letter queue, where you alert, inspect, fix and replay.</p>
+<pre><code class="language-java">// Spring Kafka: retry 3 times with 1 s gap, then publish to "orders.DLT"
+@Bean
+DefaultErrorHandler errorHandler(KafkaTemplate&lt;Object, Object&gt; template) {
+    var recoverer = new DeadLetterPublishingRecoverer(template);   // default target: topic + ".DLT"
+    var handler = new DefaultErrorHandler(recoverer, new FixedBackOff(1000L, 3));
+    handler.addNotRetryableExceptions(JsonParseException.class);  // poison: skip retries
+    return handler;
+}</code></pre>
+<p>In RabbitMQ the queue is declared with arguments <code>x-dead-letter-exchange</code> (and optionally <code>x-dead-letter-routing-key</code>); rejected or expired messages are re-routed there.</p>
+<div class="callout warn"><b class="t">A DLQ nobody watches is a data-loss bin</b>Alert on DLQ size above zero, keep the original headers and exception in the dead-lettered message, and have a replay tool.</div>
+<h3>Claim check</h3>
+<p>Brokers dislike big messages (Kafka default max is about 1 MB; Azure Service Bus standard tier 256 KB). Store the payload in blob storage (GCS, S3) and send only a <b>reference</b> (the "claim check ticket") through the broker. The consumer fetches the payload with it. Also useful to keep sensitive data out of the broker. Cost: an extra store to manage, and lifecycle rules to delete payloads once consumed.</p>
+<pre class="mermaid">flowchart LR
+  P["Producer"] -->|"1 upload 50 MB video"| B[("Blob storage")]
+  P -->|"2 send blobId"| Q[["queue"]]
+  Q --> C["Consumer"]
+  C -->|"3 download by blobId"| B
+</pre>
+
+<h2 id="gateway">API gateway and backend for frontend (BFF) <span class="lvl l2">How it works</span></h2>
+<p>An <b>API gateway</b> is the single front door for all clients. Like a hotel reception: guests do not wander into the kitchen, they ask reception, which routes, checks the key card and keeps out troublemakers.</p>
+<pre class="mermaid">flowchart LR
+  WEB["Web SPA"] --> BW["Web BFF"]
+  MOB["Mobile app"] --> BM["Mobile BFF"]
+  BW --> GW["API gateway: TLS, auth, rate limit, routing"]
+  BM --> GW
+  GW --> O["order-service"]
+  GW --> U["user-service"]
+  GW --> C["catalog-service"]
+</pre>
+<ul>
+<li><b>Gateway jobs</b> (cross-cutting, "gateway offloading"): TLS (Transport Layer Security) termination, authentication (validate the JWT), rate limiting, request routing, CORS (Cross-Origin Resource Sharing), request IDs and logging. Products: Spring Cloud Gateway, Kong, Envoy, NGINX, Google Cloud API Gateway / Apigee.</li>
+<li><b>Gateway aggregation</b>: one client call fans out to several services and merges results, cutting chatty round trips from mobile networks.</li>
+<li><b>Backend for frontend (BFF)</b>, named by Sam Newman: one small backend <em>per client type</em>, owned by that frontend team, shaping data exactly as that UI needs it. A BFF is also the standard place to keep OAuth tokens server-side for browser apps (see <a href="net-auth.html">net-auth.html</a>).</li>
+<li><b>Trade-offs</b>: a gateway is a single point of failure and a possible bottleneck (run several, keep it thin). Never put business logic in it, or it becomes a new monolith everyone must change.</li>
+</ul>
+<pre><code class="language-yaml"># Spring Cloud Gateway (2025.x, WebFlux flavour). Older versions used spring.cloud.gateway.routes
+spring:
+  cloud:
+    gateway:
+      server:
+        webflux:
+          routes:
+            - id: orders
+              uri: lb://order-service          # lb:// = resolve through service discovery
+              predicates:
+                - Path=/api/orders/**
+              filters:
+                - StripPrefix=1
+                - name: RequestRateLimiter     # token bucket in Redis
+                  args:
+                    redis-rate-limiter.replenishRate: 10
+                    redis-rate-limiter.burstCapacity: 20</code></pre>
+
+<h2 id="discovery">Service discovery <span class="lvl l2">How it works</span></h2>
+<p>Instances come and go with changing IP addresses, so callers need a phone book. Each instance registers itself in a <b>service registry</b>; callers look up a healthy address by name.</p>
+<div class="grid2">
+<div class="card"><h4>Client-side discovery</h4><p>The caller queries the registry and load-balances itself. Netflix Eureka + Spring Cloud LoadBalancer (<code>@LoadBalanced RestClient.Builder</code>, URLs like <code>http://order-service/</code>). More moving parts in every client.</p></div>
+<div class="card"><h4>Server-side discovery</h4><p>The caller hits a stable name; the platform routes. <b>Kubernetes Services</b>: <code>http://order-service.shop.svc.cluster.local</code> resolves via DNS (Domain Name System) to a virtual IP, kube-proxy spreads traffic over ready pods. On Kubernetes you normally need nothing else.</p></div>
+</div>
+
+<h2 id="sidecar">Sidecar, ambassador and service mesh <span class="lvl l2">How it works</span></h2>
+<p>A <b>sidecar</b> is a helper container deployed <em>next to</em> your app container in the same pod, sharing its network and lifecycle, like a sidecar on a motorbike. It adds features without touching your code and works for any language.</p>
+<ul>
+<li>Examples: log shipper (Fluent Bit), Cloud SQL Auth Proxy, Envoy proxy, Vault agent that writes secrets to a shared volume. Kubernetes 1.29+ has native sidecars (an init container with <code>restartPolicy: Always</code>) that start before and stop after the main container.</li>
+<li><b>Ambassador</b>: a specific sidecar that acts as an <em>outbound</em> proxy for the app. The app talks to <code>localhost</code>; the ambassador handles retries, TLS, routing and monitoring towards the remote service. Good for legacy apps you cannot change.</li>
+<li><b>Service mesh</b> (Istio, Linkerd): a sidecar proxy (or, in newer Istio ambient mode, a per-node proxy) in front of <em>every</em> service, plus a control plane that configures them all. You get mTLS (mutual TLS) between services, retries, timeouts, traffic splitting for canaries and uniform metrics without code changes.</li>
+</ul>
+<pre class="mermaid">flowchart LR
+  subgraph PodA["pod: order-service"]
+    A["app :8080"] --- EA["Envoy sidecar"]
+  end
+  subgraph PodB["pod: payment-service"]
+    EB["Envoy sidecar"] --- B["app :8080"]
+  end
+  EA -- "mTLS, retries, metrics" --> EB
+  CP["mesh control plane (istiod)"] -. config and certs .-> EA
+  CP -.-> EB
+</pre>
+<div class="callout warn"><b class="t">Do not double up</b>If the mesh retries 3 times and Resilience4j in the app also retries 3 times, one failing call becomes 9 (or 27 with a third layer). Decide which layer owns retries and timeouts. A mesh also costs latency (two extra proxy hops), memory per pod and real operational skill.</div>
+
+<h2 id="acl">Anti-corruption layer and strangler fig <span class="lvl l2">How it works</span></h2>
+<p>Two patterns for living with legacy systems.</p>
+<h3>Anti-corruption layer (ACL)</h3>
+<p>From Domain-Driven Design (DDD, Eric Evans). When you must talk to a system with a messy or foreign model (a mainframe, an ERP, Enterprise Resource Planning, a partner API), put a <b>translator</b> between them so its concepts do not leak into your clean domain. Like an interpreter who also refuses to repeat rude words.</p>
+<pre class="mermaid">flowchart LR
+  D["Your domain: Customer, Address"] --> ACL["ACL: adapter + translator + facade"]
+  ACL --> L["Legacy CRM: KUNNR, ADRNR, flag Z1"]
+</pre>
+<p>In hexagonal terms, the ACL is simply a driven adapter that maps between models. It costs a mapping layer and extra latency, and it is worth it whenever the other model is ugly or likely to change.</p>
+<h3>Strangler fig</h3>
+<p>Named by Martin Fowler after a vine that grows around a tree until it replaces it. Instead of a risky big-bang rewrite, put a <b>routing facade</b> (often the API gateway) in front of the legacy system and move features one by one to the new service. Each step is small and reversible; the old system shrinks until you can switch it off.</p>
+<pre class="mermaid">flowchart LR
+  C["Clients"] --> F["Facade / gateway"]
+  F -- "/invoices (migrated)" --> N["New invoice service"]
+  F -- "everything else" --> L["Legacy monolith"]
+  N -. "sync data during migration (CDC)" .- L
+</pre>
+<div class="callout"><b class="t">Practical tips</b>Migrate read paths first (lower risk), use <a href="#cdc">CDC</a> to keep the new store in sync while both are live, compare old and new results in shadow mode before switching, and set a date to delete the legacy code or it will live forever.</div>
+
+<h2 id="reliability">Reliability patterns in brief <span class="lvl l2">How it works</span></h2>
+<p>Every remote call can be slow or fail. These patterns stop one bad dependency from taking your whole service down (a <b>cascading failure</b>). The full treatment with Resilience4j configuration lives in <a href="resilience.html">resilience.html</a>; here is the map.</p>
+<pre class="mermaid">flowchart LR
+  IN["incoming request"] --> RL["rate limiter / load shedding"]
+  RL --> BH["bulkhead (max concurrent)"]
+  BH --> CB["circuit breaker"]
+  CB --> RT["retry with backoff + jitter"]
+  RT --> TO["timeout per attempt"]
+  TO --> DEP["remote dependency"]
+  CB -- open --> FB["fallback (cached, default, error)"]
+</pre>
+<table>
+<tr><th>Pattern</th><th>Problem</th><th>Idea</th><th>Watch out</th></tr>
+<tr><td><b>Timeout</b></td><td>A hung call holds a thread forever</td><td>Give up after a deadline. Set connect and read timeouts on every client.</td><td>Default timeouts are often infinite. Propagate a deadline budget through the call chain.</td></tr>
+<tr><td><b>Retry with exponential backoff and jitter</b></td><td>Transient blips (a pod restart, a 503)</td><td>Retry after 100 ms, 200 ms, 400 ms… each randomised</td><td>Only retry idempotent operations or with an idempotency key. Without jitter, all clients retry in sync (thundering herd).</td></tr>
+<tr><td><b>Circuit breaker</b></td><td>Calling a dead service wastes threads and adds load</td><td>After a failure rate threshold the breaker <i>opens</i> and fails fast; after a wait it lets a few trial calls through (<i>half-open</i>)</td><td>Tune per dependency. Always define a fallback or a clear error.</td></tr>
+<tr><td><b>Bulkhead</b></td><td>One slow dependency eats all threads</td><td>Separate pools or semaphores per dependency, like watertight ship compartments</td><td>Too small a bulkhead rejects healthy traffic.</td></tr>
+<tr><td><b>Rate limiter</b></td><td>Clients or you exceed a quota</td><td>Token bucket or sliding window; reject with <code>429 Too Many Requests</code> + <code>Retry-After</code></td><td>Per instance limits multiply with replicas; use Redis for a global limit.</td></tr>
+<tr><td><b>Load shedding</b></td><td>Overload: everyone gets slow</td><td>When saturated, reject low-priority requests early so the rest stay fast</td><td>Shed by priority (health checks and paying users last).</td></tr>
+<tr><td><b>Health check</b></td><td>Traffic sent to broken or starting instances</td><td>Liveness (restart me) and readiness (send me traffic) endpoints</td><td>Never check downstream services in liveness, or one outage restarts your whole fleet.</td></tr>
+<tr><td><b>Idempotency key</b></td><td>Retried POST charges twice</td><td>Client sends a unique key; server stores the result per key and replays it</td><td>See <a href="#inbox">idempotent consumer</a> and <a href="api-design.html">api-design.html</a>.</td></tr>
+</table>
+<pre class="mermaid">stateDiagram-v2
+  [*] --> Closed
+  Closed --> Open: failure rate over threshold
+  Open --> HalfOpen: wait duration elapsed
+  HalfOpen --> Closed: trial calls succeed
+  HalfOpen --> Open: trial calls fail
+</pre>
+<pre><code class="language-java">// Resilience4j (resilience4j-spring-boot3) annotations, configured per name in application.yml
+@CircuitBreaker(name = "payment", fallbackMethod = "pending")
+@Retry(name = "payment")
+public PaymentResult charge(ChargeRequest req) {
+    return paymentClient.charge(req);
+}
+private PaymentResult pending(ChargeRequest req, Throwable t) {
+    return PaymentResult.pending(req.id());   // accept now, reconcile later
+}
+
+// exponential backoff with jitter: 200 ms, ~400 ms, ~800 ms, each +/- 50 % random
+RetryConfig cfg = RetryConfig.custom()
+    .maxAttempts(4)
+    .intervalFunction(IntervalFunction.ofExponentialRandomBackoff(Duration.ofMillis(200), 2.0, 0.5))
+    .retryExceptions(IOException.class)
+    .build();</code></pre>
+<div class="callout"><b class="t">Spring Framework 7 built-ins</b>Spring Framework 7 (Boot 4) added core <code>@Retryable</code> and <code>@ConcurrencyLimit</code> annotations (enable with <code>@EnableResilientMethods</code>). They cover simple retry and bulkhead needs without a library; Resilience4j still adds circuit breakers and rate limiters.</div>
+<pre><code class="language-yaml"># health checks: Spring Boot Actuator exposes Kubernetes probe groups
+management:
+  endpoint:
+    health:
+      probes:
+        enabled: true      # /actuator/health/liveness and /actuator/health/readiness
+---
+# deployment.yaml (excerpt)
+livenessProbe:
+  httpGet: { path: /actuator/health/liveness, port: 8080 }
+readinessProbe:
+  httpGet: { path: /actuator/health/readiness, port: 8080 }</code></pre>
+<h3 id="leader">Leader election</h3>
+<p>Some work must run on exactly one instance at a time: a nightly report, a partition rebalancer, a scheduler. With 5 stateless replicas, <code>@Scheduled</code> runs 5 times. Leader election picks one instance to do it, and picks a new one if it dies.</p>
+<ul>
+<li><b>Lease-based</b>: instances compete for a lock with an expiry (a Kubernetes <code>Lease</code> object, a ZooKeeper/etcd node, a DB row, a Redis key). The holder renews it; if it stops renewing, another takes over.</li>
+<li><b>ShedLock</b> is the common lightweight choice for Spring: <code>@SchedulerLock(name = "nightlyReport", lockAtMostFor = "PT30M")</code> next to <code>@Scheduled</code> ensures one run per schedule using a DB table.</li>
+<li><b>Danger</b>: a paused leader (long GC, network partition) can wake up still believing it leads. Protect writes with a <b>fencing token</b> (a number that increases with each new lease; storage rejects writes with an older token).</li>
+</ul>
+
+<h2 id="eda">Event-driven architecture <span class="lvl l2">How it works</span></h2>
+<p>Services announce <b>facts</b> ("OrderPlaced") instead of giving <b>orders</b> ("reserve stock now"). Others react however they like. A town crier shouts the news; the baker, the guard and the tax collector each decide what to do. Martin Fowler distinguishes four flavours that people mix up:</p>
+<table>
+<tr><th>Flavour</th><th>What the event carries</th><th>Use</th></tr>
+<tr><td><b>Event notification</b></td><td>Just "order 42 changed", maybe an ID</td><td>Loose coupling; consumers call back for details (extra load on the source)</td></tr>
+<tr><td><b>Event-carried state transfer</b></td><td>The full new state of the order</td><td>Consumers keep a local copy and never call back. More data, eventual consistency.</td></tr>
+<tr><td><b>Event sourcing</b></td><td>Every change, as the source of truth</td><td>See <a href="#es">below</a></td></tr>
+<tr><td><b>CQRS</b></td><td>(separate read and write models, often fed by events)</td><td>See <a href="#cqrs">below</a></td></tr>
+</table>
+<pre class="mermaid">flowchart LR
+  O["order-service"] -- "OrderPlaced" --> K[["Kafka topic: orders"]]
+  K --> I["inventory: reserve"]
+  K --> N["notification: email"]
+  K --> S["search: update index"]
+  I -- "StockReserved" --> K2[["topic: inventory"]]
+  K2 --> O
+</pre>
+<div class="grid2">
+<div class="card"><h4>Gains</h4><ul><li>Producers do not know consumers: add a new consumer without touching the producer.</li><li>Temporal decoupling: consumer can be down; it catches up later.</li><li>Natural audit trail and integration point for analytics.</li></ul></div>
+<div class="card"><h4>Costs</h4><ul><li>Eventual consistency: the UI may not see its own write yet.</li><li>Flow is hard to follow ("who reacts to this?"): you need tracing and an event catalogue (AsyncAPI).</li><li>Event schemas become a public contract: version them (Avro/Protobuf + schema registry).</li><li>Must handle duplicates and out-of-order delivery.</li></ul></div>
+</div>
+
+<h2 id="cqrs">CQRS: command query responsibility segregation <span class="lvl l2">How it works</span></h2>
+<p>Use <b>one model to change data</b> (commands) and <b>a different model to read it</b> (queries). A library has a strict check-in desk that validates every returned book, and a separate public catalogue optimised for searching; they need not look alike.</p>
+<pre class="mermaid">flowchart LR
+  UI["Client"] -- "PlaceOrder (command)" --> W["Write model: aggregates, rules"]
+  W --> WDB[("PostgreSQL normalised")]
+  W -- "events or CDC" --> PROJ["Projector"]
+  PROJ --> RDB[("Read store: Elasticsearch / denormalised table / Redis")]
+  UI -- "GET /orders?customer=7 (query)" --> R["Read model: DTOs only"]
+  R --> RDB
+</pre>
+<ul>
+<li><b>Levels</b>: (1) separate command and query classes in one service and one database, read side uses SQL projections into DTOs (Data Transfer Objects) instead of loading JPA entities: cheap and often enough. (2) Separate read tables or a <a href="#matview">materialized view</a>. (3) Separate read database fed asynchronously by events.</li>
+<li><b>Use when</b>: reads and writes have very different shapes or loads (search, dashboards, 100:1 read ratio), or with event sourcing (where you have to build read models anyway).</li>
+<li><b>Trade-offs</b>: two models to maintain, and with separate stores the read side lags (eventual consistency). Do not apply it to a whole system; Fowler warns it suits specific bounded contexts only.</li>
+</ul>
+
+<h2 id="es">Event sourcing <span class="lvl l3">Deep dive</span></h2>
+<p>Instead of storing the current state and overwriting it, store <b>every change as an immutable event</b> and derive the current state by replaying them. A bank account is not a balance column; it is the list of transactions, and the balance is a sum.</p>
+<pre class="mermaid">flowchart LR
+  C["command: Withdraw 30"] --> A["Account aggregate"]
+  ES[("Event store: append-only")] -- "replay: Opened, Deposited 100, Withdrew 20" --> A
+  A -- "balance 80 covers 30, append Withdrew 30" --> ES
+  ES -- "subscribe" --> P1["Projection: balances table"]
+  ES -- "subscribe" --> P2["Projection: fraud analytics"]
+</pre>
+<pre><code class="language-sql">-- minimal event store table in PostgreSQL
+CREATE TABLE events (
+  stream_id   uuid        NOT NULL,          -- aggregate id, e.g. account id
+  version     int         NOT NULL,          -- 1, 2, 3 ... per stream
+  type        text        NOT NULL,          -- 'MoneyWithdrawn'
+  payload     jsonb       NOT NULL,
+  occurred_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (stream_id, version)           -- optimistic concurrency: two writers of v4, one fails
+);</code></pre>
+<pre><code class="language-java">sealed interface AccountEvent permits Opened, Deposited, Withdrawn {}
+record Opened(UUID id) implements AccountEvent {}
+record Deposited(long cents) implements AccountEvent {}
+record Withdrawn(long cents) implements AccountEvent {}
+
+final class Account {
+    private long balance; private int version;
+    static Account replay(List&lt;AccountEvent&gt; history) {
+        Account a = new Account();
+        history.forEach(a::apply);
+        return a;
+    }
+    List&lt;AccountEvent&gt; withdraw(long cents) {            // decide: validate, emit new events
+        if (cents &gt; balance) throw new InsufficientFunds();
+        return List.of(new Withdrawn(cents));
+    }
+    void apply(AccountEvent e) {                          // evolve: no validation, just state
+        switch (e) {
+            case Opened o    -&gt; balance = 0;
+            case Deposited d -&gt; balance += d.cents();
+            case Withdrawn w -&gt; balance -= w.cents();
+        }
+        version++;
+    }
+}</code></pre>
+<ul>
+<li><b>Gains</b>: perfect audit log, time travel ("what was the state on 1 March?"), rebuild or add projections from history, and events are already there for integration.</li>
+<li><b>Costs</b>: querying needs projections (so CQRS is almost mandatory), event schemas live forever (you need <i>upcasters</i> to read old versions), long streams need <b>snapshots</b>, GDPR (General Data Protection Regulation) erasure is hard in an immutable log (crypto-shredding: encrypt personal data per person and delete the key). Tools: Axon Framework, EventStoreDB (now KurrentDB), or a PostgreSQL table as above.</li>
+<li><b>Use</b> when the history is the business (ledgers, bookings, compliance). Do not use it as the default persistence for a whole system.</li>
+</ul>
+
+<h2 id="dbps">Database per service vs shared database <span class="lvl l3">Deep dive</span></h2>
+<p>In microservices, <b>each service owns its data</b> and nobody else may touch its tables; others go through its API or its events. Your fridge, your food: flatmates ask, they do not help themselves.</p>
+<div class="grid2">
+<div class="card"><h4>Database per service</h4><ul><li>Services change their schema and deploy independently.</li><li>Each can pick the best store (<a href="#polyglot">polyglot persistence</a>).</li><li>A slow query in one service does not hurt others.</li><li>Can be a private schema or private user on a shared server; it does not require separate servers.</li><li>Cost: no cross-service joins or ACID (Atomicity, Consistency, Isolation, Durability) transactions. You need Sagas, API composition or CQRS views.</li></ul></div>
+<div class="card"><h4>Shared database (anti-pattern for microservices)</h4><ul><li>Several services read and write the same tables.</li><li>Easy joins and transactions at first.</li><li>But: a column rename breaks three teams; nobody knows who owns a table; one service's locks stall others; you cannot deploy alone.</li><li>You have built a <b>distributed monolith</b>: all the costs of distribution and none of the independence.</li></ul></div>
+</div>
+<pre class="mermaid">flowchart LR
+  subgraph Good["database per service"]
+    O1["order"] --> D1[("orders db")]
+    P1["payment"] --> D2[("payments db")]
+    O1 -- "API / events" --> P1
+  end
+  subgraph Bad["shared database"]
+    O2["order"] --> SD[("one db, shared tables")]
+    P2["payment"] --> SD
+    R2["reporting"] --> SD
+  end
+</pre>
+<p><b>Querying across services</b> then uses one of: <b>API composition</b> (a composer calls several services and joins in memory: simple, but slow for large sets) or a <b>CQRS view</b> (a service subscribes to events and keeps a denormalised read store).</p>
+
+<h2 id="saga">Saga: choreography vs orchestration <span class="lvl l3">Deep dive</span></h2>
+<p>A business transaction that spans services ("place order" = create order, reserve stock, charge card) cannot use one database transaction, and two-phase commit (2PC, XA) is slow, blocks on coordinator failure and is not supported by most brokers and NoSQL stores. A <b>Saga</b> is a sequence of <b>local transactions</b>; if a step fails, the saga runs <b>compensating transactions</b> that semantically undo the earlier steps. Booking a trip: you book flight, then hotel; if the hotel is full, you cancel the flight (with a fee perhaps, because it is a business undo, not a rollback).</p>
+<h3>Choreography: services react to each other's events</h3>
+<pre class="mermaid">sequenceDiagram
+  participant O as Order
+  participant I as Inventory
+  participant P as Payment
+  O->>O: create order PENDING
+  O-)I: OrderCreated
+  I->>I: reserve stock
+  I-)P: StockReserved
+  P->>P: charge card fails
+  P-)I: PaymentFailed
+  I->>I: compensate - release stock
+  P-)O: PaymentFailed
+  O->>O: compensate - mark REJECTED
+</pre>
+<h3>Orchestration: one coordinator tells each service what to do</h3>
+<pre class="mermaid">sequenceDiagram
+  participant SO as Order saga orchestrator
+  participant I as Inventory
+  participant P as Payment
+  participant O as Order
+  SO->>I: ReserveStock
+  I-->>SO: StockReserved
+  SO->>P: ChargeCard
+  P-->>SO: PaymentFailed
+  SO->>I: ReleaseStock (compensation)
+  I-->>SO: StockReleased
+  SO->>O: RejectOrder
+</pre>
+<table>
+<tr><th></th><th>Choreography</th><th>Orchestration</th></tr>
+<tr><td>Control</td><td>Decentralised, each service listens and emits</td><td>Central state machine knows the whole flow</td></tr>
+<tr><td>Coupling</td><td>Low on paper; but services implicitly depend on each other's events, risk of cycles</td><td>Services depend only on the orchestrator's commands</td></tr>
+<tr><td>Visibility</td><td>Flow spread over many services; hard to answer "where is order 42?"</td><td>One place holds the state, easy to monitor and test</td></tr>
+<tr><td>Good for</td><td>2–4 simple steps</td><td>Many steps, branching, timeouts, human approval</td></tr>
+<tr><td>Tools</td><td>Kafka/RabbitMQ events</td><td>Temporal, Camunda, AWS Step Functions, Eventuate Tram Sagas, or a hand-written state machine table</td></tr>
+</table>
+<h3>Designing steps and compensations</h3>
+<ul>
+<li>Order steps as: <b>compensatable</b> steps (can be undone: reserve stock), then the <b>pivot</b> (point of no return: charge card), then <b>retriable</b> steps (must eventually succeed: send confirmation, retry forever).</li>
+<li>Compensations must be idempotent and must themselves be retried until they succeed.</li>
+<li>Sagas have no isolation (the I in ACID): other requests see intermediate states. Countermeasures: <b>semantic locks</b> (an order in status <code>PENDING</code> cannot be edited), commutative updates, re-reading values before acting.</li>
+<li>Every step must publish its message reliably along with its local commit, which is exactly what the <a href="#outbox">transactional outbox</a> is for.</li>
+</ul>
+<pre><code class="language-java">// a hand-rolled orchestrator: saga state persisted in its own table
+@Entity class OrderSaga {
+    @Id UUID orderId;
+    @Enumerated(EnumType.STRING) Step step;   // RESERVING, CHARGING, COMPENSATING, DONE, FAILED
+}
+
+@Component class OrderSagaHandler {
+    @Transactional
+    @KafkaListener(topics = "payment-replies")
+    void on(PaymentReply reply) {
+        OrderSaga saga = sagas.findById(reply.orderId()).orElseThrow();
+        if (saga.step != Step.CHARGING) return;            // duplicate or late reply: ignore
+        if (reply.success()) {
+            saga.step = Step.DONE;
+            outbox.save(OutboxMessage.of("order-commands", new ApproveOrder(saga.orderId)));
+        } else {
+            saga.step = Step.COMPENSATING;
+            outbox.save(OutboxMessage.of("inventory-commands", new ReleaseStock(saga.orderId)));
+        }
+    }
+}</code></pre>
+
+<h2 id="outbox">Transactional outbox and CDC with Debezium <span class="lvl l3">Deep dive</span></h2>
+<p><b>The dual-write problem</b>: you save an order in PostgreSQL and then publish <code>OrderCreated</code> to Kafka. If the app crashes between the two, the DB has the order and nobody hears about it. If you publish first and the DB commit fails, everyone hears about an order that does not exist. You cannot put a DB and a broker in one transaction.</p>
+<p><b>The fix</b>: write the event into an <b>outbox table in the same local transaction</b> as the business data. Either both commit or neither does. A separate relay then copies outbox rows to the broker. Like writing a letter and putting it in your own house's outbox tray: the postman picks it up later, but it can never be forgotten.</p>
+<pre class="mermaid">flowchart LR
+  subgraph TX["one local DB transaction"]
+    A["INSERT orders"] --- B["INSERT outbox"]
+  end
+  TX --> WAL["PostgreSQL WAL"]
+  WAL --> DBZ["Debezium connector (Kafka Connect)"]
+  DBZ -- "Outbox Event Router" --> K[["Kafka topic: order events"]]
+  K --> C["consumers (idempotent)"]
+</pre>
+<pre><code class="language-java">@Entity @Table(name = "outbox")
+class OutboxEvent {
+    @Id UUID id = UUID.randomUUID();
+    String aggregatetype;   // "order"   -&gt; routes to topic outbox.event.order
+    String aggregateid;     // order id  -&gt; Kafka message key (keeps per-order ordering)
+    String type;            // "OrderCreated"
+    @JdbcTypeCode(SqlTypes.JSON) String payload;
+}
+
+@Service class OrderService {
+    @Transactional
+    public Order place(PlaceOrder cmd) {
+        Order order = orders.save(Order.from(cmd));
+        outbox.save(OutboxEvent.of("order", order.getId(), "OrderCreated", json(order)));
+        return order;                     // both rows commit, or neither does
+    }
+}</code></pre>
+<p>Two ways to relay:</p>
+<ul>
+<li><b>Polling publisher</b>: a scheduled job runs <code>SELECT ... FROM outbox WHERE published = false ORDER BY created LIMIT 100 FOR UPDATE SKIP LOCKED</code>, publishes, marks rows. Simple, no extra infrastructure, but adds DB load and latency.</li>
+<li><b>Transaction log tailing (CDC)</b>: <b>Debezium</b> reads the database's write-ahead log (WAL, PostgreSQL logical replication) and streams every insert into the outbox to Kafka. Near-zero latency, no polling. Debezium's <b>Outbox Event Router</b> SMT (Single Message Transform) turns each outbox row into a clean event on a topic per aggregate type. Rows can even be deleted right after insert; the log still has them.</li>
+</ul>
+<pre><code class="language-json">{
+  "name": "orders-outbox",
+  "config": {
+    "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+    "plugin.name": "pgoutput",
+    "database.hostname": "orders-db",
+    "database.port": "5432",
+    "database.user": "debezium",
+    "database.password": "${file:/secrets/db.properties:password}",
+    "database.dbname": "orders",
+    "topic.prefix": "orders",
+    "table.include.list": "public.outbox",
+    "transforms": "outbox",
+    "transforms.outbox.type": "io.debezium.transforms.outbox.EventRouter",
+    "transforms.outbox.route.by.field": "aggregatetype",
+    "transforms.outbox.route.topic.replacement": "outbox.event.${routedByValue}"
+  }
+}</code></pre>
+<div class="callout warn"><b class="t">The outbox gives at-least-once, not exactly-once</b>The relay can crash after publishing but before recording progress, so it publishes again. Consumers must deduplicate: see the next section. Also: Spring Modulith's event publication registry is an in-process outbox for modular monoliths, and Spring Modulith can externalise events to Kafka from it.</div>
+
+<h2 id="inbox">Inbox and idempotent consumer <span class="lvl l3">Deep dive</span></h2>
+<p>Brokers deliver <b>at least once</b>: after a consumer crash, a rebalance or an outbox replay, the same message arrives twice. An <b>idempotent consumer</b> makes processing it twice have the same effect as once. A ticket inspector punches your ticket; showing it again does not cost you another ride.</p>
+<p>Three ways, from simplest:</p>
+<ol>
+<li><b>Naturally idempotent operations</b>: <code>SET status = 'PAID'</code> or an upsert by business key, instead of <code>balance = balance - 10</code>.</li>
+<li><b>Inbox / processed-messages table</b>: record each message ID <em>in the same transaction</em> as the business change. A primary key makes the second insert fail, so the duplicate is skipped.</li>
+<li><b>Version check</b>: apply an event only if its aggregate version is the next expected one (also handles out-of-order).</li>
+</ol>
+<pre class="mermaid">sequenceDiagram
+  participant K as Kafka
+  participant C as Consumer
+  participant DB as Consumer DB
+  K->>C: msg id=abc (first delivery)
+  C->>DB: BEGIN, insert inbox abc, update stock, COMMIT
+  C->>K: commit offset fails (crash)
+  K->>C: msg id=abc (redelivery)
+  C->>DB: insert inbox abc - conflict
+  C->>K: skip and commit offset
+</pre>
+<pre><code class="language-sql">CREATE TABLE inbox (
+  message_id  uuid PRIMARY KEY,
+  received_at timestamptz NOT NULL DEFAULT now()
+);</code></pre>
+<pre><code class="language-java">@KafkaListener(topics = "outbox.event.order")
+@Transactional
+public void on(@Header("id") String messageId, OrderCreated event) {
+    int inserted = jdbc.update(
+        "INSERT INTO inbox(message_id) VALUES (?::uuid) ON CONFLICT DO NOTHING", messageId);
+    if (inserted == 0) return;            // already processed: duplicate
+    stock.reserve(event.orderId(), event.lines());
+}</code></pre>
+<p>The same idea at the HTTP edge is an <b>idempotency key</b>: the client sends <code>Idempotency-Key: 7f3c…</code> with a POST; the server stores the key with the response and returns the stored response for a repeat. Purge old keys after a retention window (for example 24 h). Details in <a href="api-design.html">api-design.html</a>.</p>
+
+<h2 id="cdc">Change data capture and materialized views <span class="lvl l3">Deep dive</span></h2>
+<p><b>Change data capture (CDC)</b> turns a database's changes into a stream of events by reading its replication log (PostgreSQL WAL, MySQL binlog). The outbox uses CDC on one table, but CDC is a pattern of its own.</p>
+<ul>
+<li><b>Uses</b>: feed a search index or cache from the system of record, replicate to a data warehouse (BigQuery), keep a new service in sync during a <a href="#acl">strangler fig</a> migration, invalidate caches.</li>
+<li><b>Tools</b>: Debezium (Kafka Connect or Debezium Server), Google Datastream, AWS DMS.</li>
+<li><b>Gains</b>: no change to application code, captures every change including those from scripts and batch jobs, ordered per row.</li>
+<li><b>Costs</b>: raw CDC on business tables <b>publishes your internal schema</b> as a contract (rename a column, break consumers). Prefer the outbox for integration events between services and raw CDC for data pipelines you own. Replication slots also hold WAL on disk if the connector stops: monitor slot lag or the database disk fills up.</li>
+</ul>
+<pre class="mermaid">flowchart LR
+  DB[("orders PostgreSQL")] -- "WAL" --> D["Debezium"]
+  D --> K[["Kafka: orders.public.orders"]]
+  K --> ES["Elasticsearch sink: search"]
+  K --> BQ["BigQuery sink: analytics"]
+  K --> MV["order-summary service: materialized view"]
+</pre>
+<h3 id="matview">Materialized view</h3>
+<p>Precompute a query result and store it, so reads are a cheap lookup instead of an expensive join or aggregation. Two variants:</p>
+<ul>
+<li><b>Inside one database</b>: PostgreSQL <code>CREATE MATERIALIZED VIEW daily_sales AS SELECT ...</code>, refreshed with <code>REFRESH MATERIALIZED VIEW CONCURRENTLY daily_sales</code> (needs a unique index). Data is as fresh as the last refresh. See <a href="postgresql.html">postgresql.html</a>.</li>
+<li><b>Across services</b> (the Azure catalogue meaning): a service subscribes to events or CDC from several sources and maintains its own denormalised table, e.g. "customer with last 10 orders and loyalty points". This is the read side of <a href="#cqrs">CQRS</a>.</li>
+</ul>
+<p>Trade-off: staleness and extra storage; the view must be rebuildable from the source (keep the events or a full reload job).</p>
+
+<h2 id="replicas">Read replicas <span class="lvl l3">Deep dive</span></h2>
+<p>Copy the primary database to one or more read-only replicas through replication and send reads there. Most apps read far more than they write, so this multiplies read capacity without changing the data model.</p>
+<pre class="mermaid">flowchart LR
+  APP["app"] -- "writes + read-your-writes" --> PR[("primary")]
+  APP -- "reports, lists" --> R1[("replica 1")]
+  APP -- "reports, lists" --> R2[("replica 2")]
+  PR -- "async streaming replication" --> R1
+  PR -- "async streaming replication" --> R2
+</pre>
+<ul>
+<li><b>Replication lag</b>: with asynchronous replication a replica can be milliseconds to seconds behind. A user who just saved a form and is redirected to a page read from a replica may not see their change. Route "read your own writes" to the primary (for example for a few seconds after a write, or for that user's own data).</li>
+<li><b>In Spring</b>: a <code>AbstractRoutingDataSource</code> that chooses the replica when <code>TransactionSynchronizationManager.isCurrentTransactionReadOnly()</code> is true, combined with <code>@Transactional(readOnly = true)</code>, and wrapped in <code>LazyConnectionDataSourceProxy</code> so the decision is made after the transaction starts. Managed clouds (Cloud SQL, Aurora) give a separate replica endpoint.</li>
+<li>Replicas also serve as hot standbys for failover, but they do not help write throughput: that needs sharding.</li>
+</ul>
+
+<h2 id="sharding">Sharding <span class="lvl l3">Deep dive</span></h2>
+<p>Split <b>one logical dataset</b> across several databases, each holding a subset of rows (a <b>shard</b>), chosen by a <b>shard key</b>. A phone book split into A–H, I–P, Q–Z volumes: each is smaller and can sit on its own shelf. This is how you scale <em>writes</em> and total size beyond one machine.</p>
+<pre class="mermaid">flowchart LR
+  APP["app / router"] -- "hash(tenant_id) mod 3 = 0" --> S0[("shard 0")]
+  APP -- "= 1" --> S1[("shard 1")]
+  APP -- "= 2" --> S2[("shard 2")]
+  LK["lookup table / config"] -.-> APP
+</pre>
+<table>
+<tr><th>Strategy</th><th>How</th><th>Good</th><th>Bad</th></tr>
+<tr><td>Range</td><td>Key ranges (A–H, dates)</td><td>Range scans stay on one shard</td><td>Hot spots (all new orders go to the latest shard)</td></tr>
+<tr><td>Hash</td><td><code>hash(key) mod N</code> or consistent hashing</td><td>Even spread</td><td>Range queries hit all shards; changing N moves data unless you use consistent hashing or many virtual shards</td></tr>
+<tr><td>Directory / lookup</td><td>A table maps key to shard</td><td>Flexible, can move single tenants</td><td>Lookup is an extra hop and a critical dependency</td></tr>
+<tr><td>Geo / tenant</td><td>Shard by region or customer</td><td>Data residency, isolation of big tenants</td><td>Uneven tenant sizes</td></tr>
+</table>
+<ul>
+<li><b>Choose the key</b> so most queries and transactions stay within one shard (tenant ID, customer ID). Cross-shard joins and transactions are the price.</li>
+<li><b>Prefer not to build it yourself</b>: partitioning within one PostgreSQL server first (<code>PARTITION BY HASH</code>), then Citus, Vitess (MySQL), or a distributed SQL database (Cloud Spanner, CockroachDB) or a NoSQL store that shards natively (Cassandra, MongoDB). Kafka partitions are the same idea for logs.</li>
+<li>Resharding later is painful, so design the key early but shard late: read replicas and caching usually come first.</li>
+</ul>
+
+<h2 id="polyglot">Polyglot persistence <span class="lvl l3">Deep dive</span></h2>
+<p>Use <b>different data stores for different jobs</b> instead of one database for everything. A kitchen has a fridge, a freezer and a spice rack; you would not keep everything in the freezer.</p>
+<table>
+<tr><th>Need</th><th>Store</th></tr>
+<tr><td>Transactions, relations, reporting</td><td>PostgreSQL, MySQL, Cloud SQL (<a href="sql-basics.html">sql-basics.html</a>)</td></tr>
+<tr><td>Cache, sessions, counters, rate limits, leaderboards</td><td>Redis (<a href="redis.html">redis.html</a>)</td></tr>
+<tr><td>Full-text and faceted search</td><td>Elasticsearch / OpenSearch</td></tr>
+<tr><td>Flexible documents, per-aggregate reads</td><td>MongoDB, Firestore</td></tr>
+<tr><td>Huge write volume, time series, wide rows</td><td>Cassandra, Bigtable</td></tr>
+<tr><td>Event log and stream replay</td><td>Kafka</td></tr>
+<tr><td>Files and big blobs</td><td>GCS, S3</td></tr>
+<tr><td>Analytics</td><td>BigQuery, ClickHouse</td></tr>
+</table>
+<p>It follows naturally from <a href="#dbps">database per service</a>. Cost: every store needs backups, monitoring, upgrades, security and people who understand its failure modes; and data duplicated across stores must be kept in sync (CDC, events). PostgreSQL with JSONB, full-text search and extensions covers more than people expect, so add a store only for a clear need. See <a href="q-nosql-sql.html">q-nosql-sql.html</a>.</p>
+
+<h2 id="table">Problem → pattern table <span class="lvl l3">Deep dive</span></h2>
+<table>
+<tr><th>Problem</th><th>Pattern(s)</th><th>Main cost</th></tr>
+<tr><td>Business logic tangled with Spring, JPA, HTTP</td><td>Hexagonal / clean / onion</td><td>More interfaces and mapping</td></tr>
+<tr><td>Want boundaries but one team, one deploy</td><td>Modular monolith (Spring Modulith)</td><td>Discipline; scaled as one unit</td></tr>
+<tr><td>Replace a legacy system safely</td><td>Strangler fig + anti-corruption layer + CDC</td><td>Running two systems for a while</td></tr>
+<tr><td>Many clients, many services, cross-cutting auth</td><td>API gateway</td><td>Extra hop, must be highly available</td></tr>
+<tr><td>Web and mobile need different payloads</td><td>Backend for frontend</td><td>More services to run</td></tr>
+<tr><td>Instances with changing IPs</td><td>Service discovery (Kubernetes Service, Eureka)</td><td>Registry is critical infrastructure</td></tr>
+<tr><td>Same networking features for many languages</td><td>Sidecar, ambassador, service mesh</td><td>Latency, memory, operational skill</td></tr>
+<tr><td>Hung calls, slow dependency</td><td>Timeout + circuit breaker + bulkhead</td><td>Tuning, fallback design</td></tr>
+<tr><td>Transient failures</td><td>Retry with exponential backoff and jitter</td><td>Duplicates: needs idempotency</td></tr>
+<tr><td>Retried POST must not double-charge</td><td>Idempotency key</td><td>Key storage and expiry</td></tr>
+<tr><td>Overload or abusive clients</td><td>Rate limiter, throttling, load shedding</td><td>Some requests rejected</td></tr>
+<tr><td>Scheduled job running on every replica</td><td>Leader election (ShedLock, Kubernetes Lease)</td><td>Split-brain risk: fencing tokens</td></tr>
+<tr><td>Traffic spikes crush the database</td><td>Queue-based load leveling + competing consumers</td><td>Asynchronous result, queue monitoring</td></tr>
+<tr><td>Need to scale out the app tier</td><td>Stateless services + horizontal scaling</td><td>State moves to Redis/DB</td></tr>
+<tr><td>Repeated expensive reads</td><td>Cache-aside, CDN, read replicas</td><td>Staleness, invalidation</td></tr>
+<tr><td>Writes exceed one database</td><td>Sharding</td><td>Cross-shard queries, resharding</td></tr>
+<tr><td>Teams blocked by shared tables</td><td>Database per service</td><td>No joins or ACID across services</td></tr>
+<tr><td>Transaction across services</td><td>Saga (orchestration or choreography) with compensations</td><td>No isolation, complex failure paths</td></tr>
+<tr><td>Save to DB and publish event atomically</td><td>Transactional outbox (polling or Debezium CDC)</td><td>Extra table, relay, at-least-once</td></tr>
+<tr><td>Duplicate messages</td><td>Inbox / idempotent consumer</td><td>Dedup table and cleanup</td></tr>
+<tr><td>Query joining data from many services</td><td>API composition or CQRS materialized view</td><td>Latency or staleness</td></tr>
+<tr><td>Reads and writes differ hugely</td><td>CQRS</td><td>Two models, eventual consistency</td></tr>
+<tr><td>Need full history and audit</td><td>Event sourcing</td><td>Projections, schema evolution, snapshots</td></tr>
+<tr><td>Poison messages block a queue</td><td>Dead-letter queue</td><td>Must monitor and replay</td></tr>
+<tr><td>Message payload too big for broker</td><td>Claim check</td><td>Extra store, payload lifecycle</td></tr>
+<tr><td>One event, many interested services</td><td>Publish-subscribe, fan-out</td><td>Harder to trace flow</td></tr>
+</table>
+
+<h2 id="interview">Interview questions <span class="lvl l3">Deep dive</span></h2>
+<details class="qa"><summary><span class="qn">Q1</span>What is the difference between layered and hexagonal architecture?</summary><div class="ans">In layered architecture dependencies go top-down, so business logic depends on persistence. In hexagonal, the domain is in the centre and defines ports (interfaces); adapters for web, DB and messaging depend on the domain. Result: the domain can be tested without infrastructure and technologies can be swapped. Cost: more interfaces and mapping, overkill for CRUD.</div></details>
+<details class="qa"><summary><span class="qn">Q2</span>Would you start a new product with microservices?</summary><div class="ans">Usually no. Start with a modular monolith: clear modules, each owning its data, communicating through APIs or in-process events (Spring Modulith verifies the boundaries). Extract a service when there is a concrete reason: independent scaling, a different release cadence, a separate team, or a different technology need. Microservices bring network failures, distributed data and operational cost from day one.</div></details>
+<details class="qa"><summary><span class="qn">Q3</span>Why is a shared database an anti-pattern for microservices?</summary><div class="ans">It couples services at the schema level: one team's migration can break others, nobody clearly owns the data, locks and slow queries spread, and services cannot deploy independently. You end up with a distributed monolith. Database per service (which can still be a schema per service on one server) fixes that, at the cost of losing cross-service joins and transactions.</div></details>
+<details class="qa"><summary><span class="qn">Q4</span>How do you implement a transaction spanning order, inventory and payment services?</summary><div class="ans">With a Saga: a sequence of local transactions, each publishing an event or reply, with compensating transactions to undo completed steps on failure. Choose orchestration (a central state machine, e.g. Temporal or a saga table) for complex flows, choreography (services react to events) for simple ones. Put compensatable steps first, the pivot (charge card) next, retriable steps last. Make every step idempotent, publish reliably with an outbox, and handle the lack of isolation with semantic locks such as a PENDING status.</div></details>
+<details class="qa"><summary><span class="qn">Q5</span>Explain the transactional outbox. What delivery guarantee does it give?</summary><div class="ans">It solves dual writes: instead of writing to the DB and the broker separately, write the business change and an outbox row in one local transaction. A relay (polling or CDC with Debezium reading the WAL) publishes outbox rows to the broker. Guarantee: at-least-once delivery, in commit order per aggregate if you key by aggregate ID. Consumers must be idempotent because the relay can republish after a crash.</div></details>
+<details class="qa"><summary><span class="qn">Q6</span>How do you make a Kafka consumer idempotent?</summary><div class="ans">Prefer naturally idempotent writes (upserts, setting state). Otherwise store the message ID in an inbox table in the same DB transaction as the business change, with a primary key so a duplicate insert is detected and skipped. Or apply events only if their version is the next expected one. Kafka's idempotent producer and transactions only cover Kafka-to-Kafka, not your database side effects.</div></details>
+<details class="qa"><summary><span class="qn">Q7</span>CDC on business tables vs outbox: which would you use?</summary><div class="ans">For integration events between services, the outbox: you publish explicit, versioned domain events and keep your table schema private. Raw CDC on business tables is great for data pipelines you own (search index, warehouse, cache invalidation, migration sync) but it turns internal columns into a public contract and emits low-level row changes, not business intent.</div></details>
+<details class="qa"><summary><span class="qn">Q8</span>When is CQRS worth it, and does it require event sourcing?</summary><div class="ans">When the read and write sides have very different shapes or loads: complex searches or dashboards over a write model with strict rules, or heavy read traffic. It does not require event sourcing; the simplest form is separate command handlers and query DTOs in one database. Event sourcing almost requires CQRS, because you cannot query an event stream efficiently without projections.</div></details>
+<details class="qa"><summary><span class="qn">Q9</span>What are the downsides of event sourcing?</summary><div class="ans">Events are immutable and permanent, so schema evolution needs upcasters; queries need projections and are eventually consistent; long streams need snapshots; deleting personal data needs crypto-shredding; the team needs to think in events, and debugging is different. Use it where history is the core of the domain (ledgers, bookings, audit), not as a default.</div></details>
+<details class="qa"><summary><span class="qn">Q10</span>Explain the circuit breaker states and why you need jitter in retries.</summary><div class="ans">Closed: calls go through and failures are counted. Open: when the failure rate passes a threshold, calls fail fast without touching the dependency, giving it time to recover. Half-open: after a wait, a few trial calls decide whether to close or reopen. Jitter randomises retry delays so thousands of clients that failed at the same moment do not retry at the same moment and knock the recovering service down again (thundering herd). See <a href="resilience.html">resilience.html</a>.</div></details>
+<details class="qa"><summary><span class="qn">Q11</span>What goes in a liveness probe vs a readiness probe?</summary><div class="ans">Liveness answers "is this process stuck and should be restarted?" so it should only check the app itself. Readiness answers "should this pod receive traffic now?", so it can be false during startup, warm-up, or shutdown, and may consider critical local dependencies. Checking a shared downstream in liveness causes the whole fleet to restart during that downstream's outage.</div></details>
+<details class="qa"><summary><span class="qn">Q12</span>API gateway vs service mesh vs BFF?</summary><div class="ans">An API gateway handles north-south traffic (clients into the system): routing, auth, rate limiting, TLS. A service mesh handles east-west traffic (service to service): mTLS, retries, timeouts, traffic splitting, telemetry, via sidecar or node proxies. A BFF is an application-level backend per client type that shapes responses for that UI. They are complementary; a typical stack has all three.</div></details>
+<details class="qa"><summary><span class="qn">Q13</span>How would you migrate a monolith to services without a big-bang rewrite?</summary><div class="ans">Strangler fig: put a routing facade (gateway) in front, pick a well-bounded capability, build it as a new service behind an anti-corruption layer that translates the legacy model, sync data with CDC while both exist, run in shadow mode to compare results, switch traffic gradually, then delete the legacy code. Repeat. Often extract to a module inside the monolith first.</div></details>
+<details class="qa"><summary><span class="qn">Q14</span>How do you scale a write-heavy system beyond one database?</summary><div class="ans">First remove avoidable load: batching, queues to level spikes, caching reads, moving reads to replicas. If writes still exceed one primary, shard by a key that keeps most transactions on one shard (tenant or customer ID), using hash or directory strategies, ideally via a product (Citus, Vitess, Spanner, Cassandra) rather than hand-rolled routing. Accept cross-shard query costs and plan resharding (consistent hashing or many virtual shards).</div></details>
+<details class="qa"><summary><span class="qn">Q15</span>Five replicas each run the same @Scheduled job. How do you fix it?</summary><div class="ans">Use a distributed lock or leader election: ShedLock with a DB or Redis lock (<code>@SchedulerLock</code>), a Kubernetes Lease, or move the job to a Kubernetes CronJob or a queue so exactly one worker picks it up. Make the job idempotent anyway, and use a fencing token if a paused former leader could still write.</div></details>
+
+<h2 id="sources">Sources and further reading</h2>
+<ul class="sources">
+<li><a href="https://microservices.io/patterns/">microservices.io pattern language (Chris Richardson)</a></li>
+<li><a href="https://learn.microsoft.com/en-us/azure/architecture/patterns/">Azure Architecture Center: Cloud design patterns</a></li>
+<li><a href="https://martinfowler.com/articles/201701-event-driven.html">Martin Fowler: What do you mean by "Event-Driven"?</a>, <a href="https://martinfowler.com/bliki/CQRS.html">CQRS</a>, <a href="https://martinfowler.com/eaaDev/EventSourcing.html">Event Sourcing</a>, <a href="https://martinfowler.com/bliki/StranglerFigApplication.html">Strangler Fig Application</a>, <a href="https://martinfowler.com/bliki/MonolithFirst.html">MonolithFirst</a>, <a href="https://martinfowler.com/bliki/PolyglotPersistence.html">Polyglot Persistence</a></li>
+<li><a href="https://www.enterpriseintegrationpatterns.com/patterns/messaging/">Enterprise Integration Patterns (Hohpe and Woolf)</a></li>
+<li><a href="https://alistair.cockburn.us/hexagonal-architecture/">Alistair Cockburn: Hexagonal architecture</a> and <a href="https://blog.cleancoder.com/uncle-bob/2012/08/13/the-clean-architecture.html">Robert C. Martin: The Clean Architecture</a></li>
+<li><a href="https://debezium.io/documentation/reference/stable/transformations/outbox-event-router.html">Debezium: Outbox Event Router</a> and <a href="https://debezium.io/documentation/reference/stable/connectors/postgresql.html">PostgreSQL connector</a></li>
+<li><a href="https://docs.spring.io/spring-modulith/reference/">Spring Modulith reference</a></li>
+<li><a href="https://docs.spring.io/spring-cloud-gateway/reference/">Spring Cloud Gateway reference</a></li>
+<li><a href="https://docs.spring.io/spring-kafka/reference/kafka/annotation-error-handling.html">Spring for Apache Kafka: error handling and DeadLetterPublishingRecoverer</a></li>
+<li><a href="https://docs.spring.io/spring-boot/reference/actuator/endpoints.html#actuator.endpoints.kubernetes-probes">Spring Boot: Kubernetes probes</a></li>
+<li><a href="https://resilience4j.readme.io/docs">Resilience4j documentation</a></li>
+<li><a href="https://www.baeldung.com/hexagonal-architecture-ddd-spring">Baeldung: Hexagonal Architecture, DDD and Spring</a>, <a href="https://www.baeldung.com/cs/saga-pattern-microservices">Baeldung: Saga pattern in microservices</a>, <a href="https://www.baeldung.com/spring-modulith">Baeldung: Introduction to Spring Modulith</a></li>
+<li><a href="https://samnewman.io/patterns/architectural/bff/">Sam Newman: Backends For Frontends</a></li>
+<li><a href="https://kubernetes.io/docs/concepts/workloads/pods/sidecar-containers/">Kubernetes: Sidecar containers</a></li>
+</ul>
+</main>
+</body>
+</html>

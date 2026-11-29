@@ -1,0 +1,400 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Queues and pub/sub</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"></script>
+<script src="assets/site.js"></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs></svg>
+<main>
+<h1>Queues and pub/sub</h1>
+<p class="lead">Broker-neutral messaging: why you send messages instead of calling, queues vs topics, what "at-least-once" really means, and how acknowledgements, retries, dead-letter queues, idempotent consumers and the outbox pattern make it reliable. Then the main brokers side by side and the Spring code for each. After this page you can design a messaging flow that survives crashes and duplicates.</p>
+<div class="tldr"><b>In 30 seconds</b><ul>
+<li>Messaging decouples sender and receiver <b>in time</b> (receiver can be down) and <b>in load</b> (a queue absorbs spikes).</li>
+<li><b>Queue</b> = each message to <b>one</b> consumer (work distribution). <b>Topic / pub-sub</b> = each message to <b>every</b> subscriber group (event broadcast).</li>
+<li>Real systems are <b>at-least-once</b>: expect duplicates and make consumers <b>idempotent</b>. "Exactly-once" end to end = at-least-once + dedupe.</li>
+<li>Ack after processing, retry with backoff, send repeat failures to a <b>dead-letter queue</b>.</li>
+<li>Never "save to DB, then publish" without the <b>outbox</b> pattern, or you will lose or invent events.</li>
+</ul></div>
+<p>Already covered elsewhere: RabbitMQ interview details in <a href="q-rabbitmq.html">RabbitMQ Q&amp;A</a>, Kafka internals in <a href="kafka.html">Kafka</a>, sagas and CQRS in <a href="patterns-system.html">System patterns</a>, in-process queues in <a href="producer-consumer.html">Producer-consumer</a>.</p>
+
+<h2 id="why">Why async messaging <span class="lvl l1">Basics</span></h2>
+<p>A restaurant takes your order, sticks the ticket on the kitchen rail and moves to the next guest. The waiter does not stand in the kitchen until your food is cooked. The ticket rail is a queue: it lets the front of house and the kitchen work at their own speed.</p>
+<div class="grid2">
+<div class="card"><h4>Sync call</h4>
+<pre class="mermaid">
+sequenceDiagram
+  participant A as Order svc
+  participant B as Invoice svc
+  A->>B: POST /invoices
+  Note right of B: B is down or slow
+  B--xA: timeout, order fails
+</pre></div>
+<div class="card"><h4>Async message</h4>
+<pre class="mermaid">
+sequenceDiagram
+  participant A as Order svc
+  participant Q as Broker
+  participant B as Invoice svc
+  A->>Q: OrderPlaced
+  Q-->>A: stored
+  Note right of B: B down, message waits
+  Q->>B: OrderPlaced (later)
+  B-->>Q: ack
+</pre></div>
+</div>
+<table>
+<tr><th>Benefit</th><th>What it means</th></tr>
+<tr><td><b>Decoupling</b></td><td>Sender doesn't know who consumes, how many, or whether they are up. Add a new consumer without touching the sender.</td></tr>
+<tr><td><b>Buffering</b></td><td>Consumer down for maintenance? Messages wait in the broker.</td></tr>
+<tr><td><b>Load leveling</b></td><td>10,000 requests in a second, consumer handles 500/s: the queue smooths the spike instead of crashing the database.</td></tr>
+<tr><td><b>Scaling</b></td><td>Add consumers to drain a queue faster (competing consumers).</td></tr>
+<tr><td><b>Fan-out</b></td><td>One event, many reactions (email, analytics, search index).</td></tr>
+</table>
+<div class="callout warn"><b class="t">Costs</b>Eventual consistency (the invoice appears "a bit later"), duplicates and ordering to handle, harder debugging (follow the trace ID through message headers), a broker to operate, and messages whose schema must evolve compatibly. Don't use a queue when the user needs the answer right now.</div>
+<h3>Commands vs events</h3>
+<ul>
+<li><b>Command</b>: "do this" (<code>SendEmail</code>, <code>ChargeCard</code>). One intended receiver, imperative name. Usually a queue.</li>
+<li><b>Event</b>: "this happened" (<code>OrderPlaced</code>). Sender doesn't care who listens, past-tense name. Usually a topic.</li>
+<li><b>Event notification</b> (just IDs, consumer calls back for details) vs <b>event-carried state transfer</b> (full data inside, consumer needs no callback).</li>
+</ul>
+
+<h2 id="queue-vs-topic">Point-to-point queue vs publish/subscribe <span class="lvl l1">Basics</span></h2>
+<p>A queue is a shared to-do list: each task is taken by exactly one worker. A topic is a newsletter: every subscriber gets their own copy.</p>
+<figure>
+<svg viewBox="0 0 740 300" role="img" aria-label="Queue delivers each message to one of several consumers; topic delivers a copy to each subscription">
+  <text x="185" y="22" text-anchor="middle" font-weight="700">Point-to-point (queue)</text>
+  <rect class="box" x="10" y="110" width="80" height="40" rx="8"/><text x="50" y="135" text-anchor="middle">Producer</text>
+  <path class="line" d="M90,130 L120,130" marker-end="url(#ah)"/>
+  <rect class="box3" x="122" y="112" width="120" height="36" rx="6"/>
+  <rect class="box4" x="128" y="118" width="20" height="24"/><rect class="box4" x="152" y="118" width="20" height="24"/><rect class="box4" x="176" y="118" width="20" height="24"/>
+  <text x="182" y="168" text-anchor="middle" font-size="12" class="muted">queue</text>
+  <path class="line" d="M242,130 L290,70" marker-end="url(#ah)"/>
+  <path class="line" d="M242,130 L290,130" marker-end="url(#ah)"/>
+  <path class="line" d="M242,130 L290,190" marker-end="url(#ah)"/>
+  <rect class="box2" x="292" y="52" width="80" height="36" rx="8"/><text x="332" y="75" text-anchor="middle" font-size="13">Worker 1</text>
+  <rect class="box2" x="292" y="112" width="80" height="36" rx="8"/><text x="332" y="135" text-anchor="middle" font-size="13">Worker 2</text>
+  <rect class="box2" x="292" y="172" width="80" height="36" rx="8"/><text x="332" y="195" text-anchor="middle" font-size="13">Worker 3</text>
+  <text x="185" y="245" text-anchor="middle" font-size="13">each message → ONE worker</text>
+  <text x="185" y="265" text-anchor="middle" font-size="12" class="muted">competing consumers, work sharing</text>
+
+  <text x="560" y="22" text-anchor="middle" font-weight="700">Publish/subscribe (topic)</text>
+  <rect class="box" x="400" y="110" width="80" height="40" rx="8"/><text x="440" y="135" text-anchor="middle">Publisher</text>
+  <path class="line" d="M480,130 L510,130" marker-end="url(#ah)"/>
+  <rect class="box3" x="512" y="105" width="70" height="50" rx="8"/><text x="547" y="135" text-anchor="middle">topic</text>
+  <path class="line" d="M582,130 L630,70" marker-end="url(#ah)"/>
+  <path class="line" d="M582,130 L630,130" marker-end="url(#ah)"/>
+  <path class="line" d="M582,130 L630,190" marker-end="url(#ah)"/>
+  <rect class="box2" x="632" y="52" width="100" height="36" rx="8"/><text x="682" y="75" text-anchor="middle" font-size="13">Email sub</text>
+  <rect class="box2" x="632" y="112" width="100" height="36" rx="8"/><text x="682" y="135" text-anchor="middle" font-size="13">Search sub</text>
+  <rect class="box2" x="632" y="172" width="100" height="36" rx="8"/><text x="682" y="195" text-anchor="middle" font-size="13">Analytics sub</text>
+  <text x="560" y="245" text-anchor="middle" font-size="13">each message → EVERY subscription</text>
+  <text x="560" y="265" text-anchor="middle" font-size="12" class="muted">fan-out, event broadcast</text>
+</svg>
+<figcaption>The two basic shapes. Most real systems combine them: a topic fans out to one subscription per service, and each subscription is a queue shared by that service's instances.</figcaption>
+</figure>
+<pre class="mermaid">
+flowchart LR
+  P[Order svc] --> T(("topic: orders"))
+  T --> S1["subscription: email"]
+  T --> S2["subscription: billing"]
+  S1 --> E1[email pod 1]
+  S1 --> E2[email pod 2]
+  S2 --> B1[billing pod 1]
+  S2 --> B2[billing pod 2]
+</pre>
+<p>This combined shape has different names per broker: RabbitMQ (fanout/topic exchange bound to one queue per service), Kafka (topic + one <b>consumer group</b> per service), Google Pub/Sub (topic + subscription), AWS (SNS topic → SQS queue per service).</p>
+
+<h2 id="semantics">Delivery semantics <span class="lvl l1">Basics</span></h2>
+<p>Networks and processes fail between "sent" and "processed". The delivery guarantee says what happens then: may a message be lost, or may it arrive twice?</p>
+<table>
+<tr><th>Guarantee</th><th>How it is achieved</th><th>Failure result</th><th>Use for</th></tr>
+<tr><td><b>At-most-once</b></td><td>Ack (or commit offset) <i>before</i> processing; no retries</td><td>Message may be <b>lost</b>, never duplicated</td><td>Metrics, telemetry, where loss is cheap</td></tr>
+<tr><td><b>At-least-once</b></td><td>Ack <i>after</i> processing; redeliver if no ack</td><td>Never lost, may be <b>duplicated</b></td><td>The default for business messages</td></tr>
+<tr><td><b>Exactly-once / effectively-once</b></td><td>At-least-once + idempotent processing or dedupe, or broker transactions</td><td>Effect happens once</td><td>Payments, counters, state changes</td></tr>
+</table>
+<pre class="mermaid">
+sequenceDiagram
+  participant B as Broker
+  participant C as Consumer
+  participant DB as Database
+  B->>C: deliver msg 17
+  C->>DB: INSERT invoice
+  DB-->>C: committed
+  C--xB: ack lost (crash or network)
+  B->>C: redeliver msg 17
+  Note over C,DB: without dedupe, a second invoice is created
+</pre>
+<div class="callout"><b class="t">Why "exactly-once delivery" is a myth</b>The consumer can always crash after doing the work but before the ack reaches the broker. So the broker must redeliver (at-least-once) or give up (at-most-once). What you can get is exactly-once <b>processing</b>: Kafka transactions do it for read-process-write within Kafka; Pub/Sub and SQS FIFO deduplicate inside the broker for a window; for side effects in your DB you dedupe yourself.</div>
+
+<h2 id="ack">Acknowledgements and retries <span class="lvl l2">How it works</span></h2>
+<p>An ack is the consumer telling the broker "done, you may forget this message". Until the broker sees it, the message is still the broker's responsibility.</p>
+<table>
+<tr><th>Broker</th><th>Ack mechanism</th><th>If no ack</th></tr>
+<tr><td>RabbitMQ</td><td><code>basic.ack</code> per delivery (or <code>nack</code>/<code>reject</code> with requeue flag)</td><td>Redelivered when channel/connection closes; flagged <code>redelivered</code></td></tr>
+<tr><td>Kafka</td><td>Commit the <b>offset</b> per partition (position, not per message)</td><td>After rebalance/restart, consumer resumes from last committed offset</td></tr>
+<tr><td>Google Pub/Sub</td><td>Ack ID per message within the ack deadline</td><td>Redelivered after the deadline (default 10 s, extended by client libraries)</td></tr>
+<tr><td>AWS SQS</td><td><code>DeleteMessage</code> after processing</td><td>Reappears after the <b>visibility timeout</b> (default 30 s)</td></tr>
+<tr><td>Redis Streams</td><td><code>XACK</code> per entry ID</td><td>Stays in the Pending Entries List; reclaimed with <code>XAUTOCLAIM</code></td></tr>
+</table>
+<h3>Retry strategies</h3>
+<ul>
+<li><b>Immediate redelivery</b> (requeue to head): simplest, but a permanently failing message spins forever (a poison message).</li>
+<li><b>In-memory retry with backoff</b> in the consumer (Spring Retry / <code>DefaultErrorHandler</code>): few attempts, short delays; blocks that consumer meanwhile.</li>
+<li><b>Delayed retry queues/topics</b>: on failure, publish to <code>orders.retry.10s</code>, then <code>orders.retry.1m</code>…, then DLQ. Non-blocking, so other messages keep flowing (Spring Kafka <code>@RetryableTopic</code>, RabbitMQ TTL + DLX, Pub/Sub retry policy, SQS visibility timeout).</li>
+<li>Use <b>exponential backoff with jitter</b> and retry only <b>transient</b> errors (timeouts, 503). Validation errors and bugs go straight to the DLQ.</li>
+</ul>
+
+<h2 id="dlq">Dead-letter queues and poison messages <span class="lvl l2">How it works</span></h2>
+<p>A poison message is one that fails every time: malformed JSON, a bug, a reference to a deleted customer. A DLQ (dead-letter queue) is the "returns" shelf where such messages go after N attempts, so they stop blocking the line and a human or tool can inspect them.</p>
+<pre class="mermaid">
+stateDiagram-v2
+  [*] --> Delivered
+  Delivered --> Processed: success, ack
+  Delivered --> Retrying: transient error
+  Retrying --> Delivered: after backoff
+  Retrying --> DeadLettered: max attempts reached
+  Delivered --> DeadLettered: non-retryable error
+  DeadLettered --> Delivered: fixed, replayed by operator
+  Processed --> [*]
+</pre>
+<ul>
+<li>Configure it per broker: RabbitMQ <code>x-dead-letter-exchange</code> (and quorum queues' <code>x-delivery-limit</code>), Kafka a <code>.DLT</code> topic written by the consumer, Pub/Sub a dead-letter topic with <code>maxDeliveryAttempts</code>, SQS a redrive policy with <code>maxReceiveCount</code>.</li>
+<li>Store the <b>reason</b> with the message (exception class, message, original topic/offset, attempt count). Spring's DLQ helpers add these as headers.</li>
+<li><b>Alert</b> on DLQ depth &gt; 0 and give operators a replay tool. A DLQ nobody watches is just slow data loss.</li>
+<li>In ordered streams (Kafka partition) a poison message blocks the whole partition until it is skipped to a DLT.</li>
+</ul>
+
+<h2 id="idempotency">Idempotent consumers <span class="lvl l2">How it works</span></h2>
+<p>An operation is idempotent if doing it twice has the same effect as doing it once. Pressing the elevator button five times still calls one elevator. With at-least-once delivery, every consumer must behave like that elevator button.</p>
+<table>
+<tr><th>Technique</th><th>How</th></tr>
+<tr><td>Naturally idempotent operations</td><td><code>SET status = 'PAID'</code> instead of <code>balance = balance + 10</code>; upsert by business key</td></tr>
+<tr><td>Processed-message table</td><td>Insert the message ID into <code>processed_messages</code> (primary key) in the <b>same transaction</b> as the business change; a duplicate violates the key and is skipped</td></tr>
+<tr><td>Version / sequence check</td><td>Apply only if <code>event.version &gt; entity.version</code> (also handles reordering)</td></tr>
+<tr><td>Idempotency key downstream</td><td>Pass the message ID as the payment provider's idempotency key</td></tr>
+</table>
+<pre><code class="language-java">@Transactional
+public void handle(PaymentSucceeded evt) {
+    // ON CONFLICT DO NOTHING returns 0 rows for a duplicate: same transaction as the update below
+    int inserted = jdbc.update("""
+        INSERT INTO processed_messages(message_id, processed_at)
+        VALUES (?, now()) ON CONFLICT (message_id) DO NOTHING""", evt.eventId());
+    if (inserted == 0) return;                       // already handled, ack and move on
+
+    orders.markPaid(evt.orderId());                  // business change, committed together
+}</code></pre>
+<div class="callout warn"><b class="t">Message ID must be stable</b>Dedupe on an ID the producer assigns once (event UUID, or Kafka topic-partition-offset), not on an ID the broker regenerates on redelivery. Clean the processed table with a TTL longer than any possible redelivery window.</div>
+
+<h2 id="ordering">Ordering <span class="lvl l2">How it works</span></h2>
+<p>Global ordering and parallelism fight each other: if every message must be in order, only one consumer can work at a time. The practical answer is ordering <b>per key</b> (per order, per account), with parallelism across keys.</p>
+<table>
+<tr><th>Broker</th><th>Ordering guarantee</th></tr>
+<tr><td>Kafka</td><td>Strict order within a partition; same key → same partition</td></tr>
+<tr><td>RabbitMQ</td><td>FIFO per queue with one consumer; lost with competing consumers, requeues, prefetch &gt; 1 across consumers. Single active consumer or consistent-hash exchange help</td></tr>
+<tr><td>Google Pub/Sub</td><td>Per <b>ordering key</b> when ordering is enabled on the subscription</td></tr>
+<tr><td>AWS SQS</td><td>Standard: best effort. FIFO: per <b>message group ID</b></td></tr>
+<tr><td>Redis Streams</td><td>Entries ordered by ID in a stream; parallel consumers in a group break per-key order</td></tr>
+</table>
+<p>Even with broker ordering, retries can reorder (message 2 succeeds while 1 waits in a retry topic). Design consumers to tolerate it: version numbers, state machines that reject illegal transitions, or "last write wins" by timestamp.</p>
+
+<h2 id="backpressure">Backpressure and flow control <span class="lvl l2">How it works</span></h2>
+<p>Backpressure is the consumer saying "slow down, I'm full". Without it, a fast producer fills the consumer's memory or the broker's disk.</p>
+<ul>
+<li><b>Pull-based consumers</b> (Kafka, Pub/Sub pull, SQS, Redis Streams) are naturally backpressured: they fetch only what they can handle (<code>max.poll.records</code>, <code>MaxNumberOfMessages</code>).</li>
+<li><b>Prefetch</b> in push-based RabbitMQ (<code>basic.qos</code>, Spring <code>prefetch</code>, default 250): how many unacked messages a consumer may hold. Lower it for slow, heavy messages so work spreads fairly.</li>
+<li><b>Client flow control</b>: Pub/Sub client <code>FlowControlSettings</code> (max outstanding messages/bytes).</li>
+<li><b>Broker-side limits</b>: RabbitMQ queue length limits with <code>overflow: reject-publish</code>, memory/disk alarms block publishers; Kafka quotas.</li>
+<li><b>Monitor lag</b>: queue depth or consumer lag is the key metric; autoscale consumers on it (KEDA on Kubernetes).</li>
+</ul>
+<p>Reactive streams formalize the same idea in-process: see <a href="webflux.html">WebFlux</a> and <a href="reactive-reactor.html">Reactor</a>.</p>
+
+<h2 id="brokers">Message brokers compared <span class="lvl l3">Deep dive</span></h2>
+<p>Two families: <b>message queues</b> (RabbitMQ, SQS) delete a message once it is acked; <b>logs</b> (Kafka, Redis Streams, Pub/Sub to a degree) keep messages for a retention period and each consumer tracks its own position, so you can replay.</p>
+<pre class="mermaid">
+flowchart LR
+  subgraph RMQ["RabbitMQ: exchange routes to queues"]
+    P1[Producer] --> X{{"exchange (direct, fanout, topic, headers)"}}
+    X -->|"binding key order.*"| Q1[queue A]
+    X -->|"binding #"| Q2[queue B]
+  end
+  subgraph KAF["Kafka: append-only partitioned log"]
+    P2[Producer] --> L["partition 0: 0 1 2 3 4 5"]
+    L --> G1["group billing at offset 5"]
+    L --> G2["group search at offset 2"]
+  end
+</pre>
+<h3>RabbitMQ exchange types</h3>
+<table>
+<tr><th>Exchange</th><th>Routing</th><th>Example</th></tr>
+<tr><td>Direct</td><td>Routing key equals binding key</td><td><code>pdf.generate</code> → pdf queue</td></tr>
+<tr><td>Fanout</td><td>Every bound queue, key ignored</td><td>Broadcast cache invalidation</td></tr>
+<tr><td>Topic</td><td>Pattern match on dot-separated key: <code>*</code> one word, <code>#</code> zero or more</td><td><code>order.*.eu</code> matches <code>order.created.eu</code></td></tr>
+<tr><td>Headers</td><td>Match on message headers instead of key</td><td>Rarely used</td></tr>
+</table>
+<h3>Comparison</h3>
+<table>
+<tr><th></th><th>RabbitMQ</th><th>Kafka</th><th>Google Pub/Sub</th><th>AWS SQS / SNS</th><th>Redis Streams</th></tr>
+<tr><td>Model</td><td>Queues + exchanges (AMQP 0-9-1, also AMQP 1.0, MQTT, streams)</td><td>Partitioned, replicated log</td><td>Managed topics + subscriptions</td><td>SQS queues; SNS topics fan out to SQS/Lambda/HTTP</td><td>Append-only log in Redis with consumer groups</td></tr>
+<tr><td>Hosting</td><td>Self-hosted or managed (CloudAMQP, Amazon MQ)</td><td>Self-hosted or managed (Confluent, MSK, Aiven)</td><td>Fully managed, serverless</td><td>Fully managed, serverless</td><td>Wherever Redis runs</td></tr>
+<tr><td>Retention / replay</td><td>Deleted on ack (streams can replay)</td><td>Time/size retention, full replay, compaction</td><td>Default 7 days for unacked; seek to timestamp/snapshot</td><td>SQS up to 14 days, no replay after delete</td><td><code>MAXLEN</code>/<code>MINID</code> trimming, replay by ID</td></tr>
+<tr><td>Ordering</td><td>Per queue (single consumer)</td><td>Per partition (key)</td><td>Per ordering key</td><td>FIFO per message group</td><td>Per stream</td></tr>
+<tr><td>Delivery</td><td>At-least-once (publisher confirms + manual ack)</td><td>At-least-once; exactly-once within Kafka via idempotent producer + transactions</td><td>At-least-once; optional exactly-once delivery (pull, same region)</td><td>Standard: at-least-once; FIFO: dedupe within 5 min</td><td>At-least-once with <code>XACK</code></td></tr>
+<tr><td>Routing</td><td>Rich (exchanges, bindings, headers)</td><td>By topic/key only</td><td>Subscription filters on attributes</td><td>SNS filter policies</td><td>None</td></tr>
+<tr><td>Throughput</td><td>Tens of thousands msg/s per node</td><td>Millions msg/s per cluster</td><td>Scales automatically</td><td>Nearly unlimited (standard)</td><td>Limited by one Redis primary per stream</td></tr>
+<tr><td>Best for</td><td>Task queues, complex routing, RPC, per-message TTL/priority</td><td>Event streaming, event sourcing, analytics pipelines, high volume</td><td>GCP-native event-driven apps</td><td>AWS-native decoupling, simple ops</td><td>Lightweight streams when you already run Redis</td></tr>
+</table>
+<div class="callout"><b class="t">Rule of thumb</b>Work to be done once by someone → a queue (RabbitMQ, SQS). Facts that many services and future services will want, maybe replayed → a log (Kafka, Pub/Sub). Already on one cloud and don't want to operate brokers → its managed service. Kafka 4.x also adds share groups (KIP-932) for queue-like consumption of a topic. More: <a href="kafka.html">Kafka</a>, <a href="gcp.html">GCP</a>, <a href="redis.html">Redis</a>.</div>
+
+<h2 id="spring">Spring examples <span class="lvl l3">Deep dive</span></h2>
+<p>Each Spring project hides the broker client behind a listener annotation or a function bean. The important part is the error handling configuration, so each example includes retries and a DLQ.</p>
+<h3>Spring AMQP: <code>@RabbitListener</code></h3>
+<pre><code class="language-java">@Configuration
+class RabbitConfig {
+    @Bean TopicExchange orders() { return new TopicExchange("orders"); }
+
+    @Bean Queue invoiceQueue() {
+        return QueueBuilder.durable("invoice.order-placed")
+            .quorum()                                      // replicated queue type
+            .deadLetterExchange("orders.dlx")              // rejected messages go here
+            .build();
+    }
+    @Bean Binding bind(Queue invoiceQueue, TopicExchange orders) {
+        return BindingBuilder.bind(invoiceQueue).to(orders).with("order.placed");
+    }
+    @Bean JacksonJsonMessageConverter json() { return new JacksonJsonMessageConverter(); } // Boot 3: Jackson2JsonMessageConverter
+}
+
+@Component
+class InvoiceListener {
+    @RabbitListener(queues = "invoice.order-placed")
+    void on(OrderPlaced evt) {         // auto-ack after method returns, nack on exception
+        invoices.createFor(evt);       // must be idempotent
+    }
+}</code></pre>
+<pre><code class="language-yaml">spring:
+  rabbitmq:
+    listener:
+      simple:
+        prefetch: 20
+        default-requeue-rejected: false   # after retries, reject without requeue: goes to the DLX
+        retry:
+          enabled: true
+          max-attempts: 4
+          initial-interval: 1s
+          multiplier: 2</code></pre>
+<p>Publishing: <code>rabbitTemplate.convertAndSend("orders", "order.placed", evt)</code>. Enable publisher confirms (<code>spring.rabbitmq.publisher-confirm-type=correlated</code>) so you know the broker stored it.</p>
+
+<h3>Spring Kafka: <code>@KafkaListener</code></h3>
+<pre><code class="language-java">@Component
+class SearchIndexer {
+    @KafkaListener(topics = "orders", groupId = "search")
+    void on(OrderPlaced evt, @Header(KafkaHeaders.RECEIVED_KEY) String key) {
+        index.upsert(evt);               // offset is committed after the listener returns
+    }
+}
+
+@Bean
+DefaultErrorHandler errorHandler(KafkaTemplate&lt;Object, Object&gt; template) {
+    var recoverer = new DeadLetterPublishingRecoverer(template);       // writes to "orders-dlt"
+    var handler = new DefaultErrorHandler(recoverer, new ExponentialBackOff(500, 2.0));
+    handler.addNotRetryableExceptions(IllegalArgumentException.class);  // straight to DLT
+    return handler;                                                     // Boot wires it into the container factory
+}</code></pre>
+<p>Non-blocking alternative: annotate the listener with <code>@RetryableTopic(attempts = "4", backoff = @Backoff(delay = 1000, multiplier = 2))</code> and Spring creates <code>orders-retry-*</code> and <code>orders-dlt</code> topics, so a failing message does not hold up its partition. Sending: <code>kafkaTemplate.send("orders", order.id().toString(), evt)</code> (the key keeps one order's events in order).</p>
+
+<h3>Spring Cloud Stream: functional binders</h3>
+<p>Write a <code>Consumer</code>, <code>Function</code> or <code>Supplier</code> bean. The binder (Kafka, RabbitMQ, Pub/Sub, Kinesis…) is chosen by dependency, and destinations, groups, retries and DLQs are configuration.</p>
+<pre><code class="language-java">@Bean
+Consumer&lt;OrderPlaced&gt; sendConfirmation(Mailer mailer) {
+    return evt -&gt; mailer.sendOrderConfirmation(evt);    // exception = retry, then DLQ
+}
+
+// Publishing from imperative code:
+streamBridge.send("orders-out-0", new OrderPlaced(id, total, Instant.now()));</code></pre>
+<pre><code class="language-yaml">spring:
+  cloud:
+    function:
+      definition: sendConfirmation
+    stream:
+      bindings:
+        sendConfirmation-in-0:
+          destination: orders
+          group: mailer               # durable subscription, competing consumers inside the group
+          consumer:
+            max-attempts: 3
+      kafka:
+        bindings:
+          sendConfirmation-in-0:
+            consumer:
+              enable-dlq: true        # RabbitMQ binder equivalent: rabbit.bindings.*.consumer.auto-bind-dlq: true</code></pre>
+<div class="callout"><b class="t">Which one?</b>Spring Kafka / Spring AMQP: full control of broker features, the usual choice when you know the broker. Spring Cloud Stream: broker-neutral, less code, but broker-specific tuning goes through binder properties and debugging has one more layer.</div>
+
+<h2 id="outbox">Transactional outbox <span class="lvl l3">Deep dive</span></h2>
+<p>The "dual write" problem: you need to update the database <b>and</b> publish a message, but there is no transaction spanning both. Whichever you do first, a crash in between leaves them disagreeing.</p>
+<div class="grid2">
+<div class="card"><h4>Broken: DB then publish</h4>
+<pre><code class="language-java">@Transactional
+void place(Order o) {
+    repo.save(o);
+    kafka.send("orders", evt(o));   // sent before commit!
+}   // commit fails → event for an order that doesn't exist
+    // or: commit ok, app dies before send → event lost</code></pre></div>
+<div class="card"><h4>Outbox: one local transaction</h4>
+<pre><code class="language-java">@Transactional
+void place(Order o) {
+    repo.save(o);
+    outbox.save(new OutboxEvent(UUID.randomUUID(),
+        "Order", o.id(), "OrderPlaced", toJson(o)));
+}   // both rows commit or neither does
+    // a relay publishes outbox rows afterwards</code></pre></div>
+</div>
+<pre class="mermaid">
+flowchart LR
+  S[Order service] -->|"1 one transaction"| DB[("orders + outbox tables")]
+  DB -->|"2 poll or CDC (Debezium)"| R[Relay]
+  R -->|"3 publish"| BR[["Broker"]]
+  R -->|"4 mark sent / delete"| DB
+  BR --> C["Consumers (idempotent)"]
+</pre>
+<ul>
+<li><b>Polling relay</b>: a scheduled job selects unsent rows (<code>FOR UPDATE SKIP LOCKED</code> so several instances can share), publishes, marks sent. Simple; adds a little latency and DB load.</li>
+<li><b>CDC (Change Data Capture)</b>: Debezium reads the database's write-ahead log and publishes outbox inserts to Kafka. Low latency, no polling, but another component to run.</li>
+<li>The relay can publish twice (crash after publish, before marking), so it is at-least-once and consumers must be idempotent.</li>
+<li><b>Spring Modulith</b> offers an event publication registry plus event externalization to Kafka/AMQP/JMS, which gives outbox-like guarantees for application events.</li>
+<li>The mirror pattern on the consumer side is the <b>inbox</b>: store the incoming message ID (the processed table above) before handling.</li>
+</ul>
+<p>The outbox is also what makes sagas reliable: see <a href="patterns-system.html">System patterns</a>.</p>
+
+<h2 id="questions">Interview questions <span class="lvl l3">Deep dive</span></h2>
+<details class="qa"><summary><span class="qn">Q1</span>Queue vs topic?</summary><div class="ans">A queue delivers each message to one of its consumers (work distribution, competing consumers). A topic delivers each message to every subscription (fan-out). Combined: a topic with one subscription per service, each subscription shared by that service's instances.</div></details>
+<details class="qa"><summary><span class="qn">Q2</span>What does at-least-once mean for my code?</summary><div class="ans">The same message may be processed more than once (after a crash before the ack, a rebalance, a timeout). Consumers must be idempotent: dedupe by a stable message ID in the same DB transaction, use upserts, or version checks.</div></details>
+<details class="qa"><summary><span class="qn">Q3</span>How do you handle a message that always fails?</summary><div class="ans">Classify the error. Non-retryable (validation, deserialization): send directly to a DLQ. Transient: retry with exponential backoff and jitter, preferably non-blocking (retry topics/delayed queues), then DLQ after N attempts. Record the error in headers, alert on DLQ depth, provide a replay tool.</div></details>
+<details class="qa"><summary><span class="qn">Q4</span>How do you keep ordering while scaling consumers?</summary><div class="ans">Order per key, not globally: Kafka partitions by key, Pub/Sub ordering keys, SQS FIFO message groups, RabbitMQ consistent-hash exchange or single active consumer per queue. Make consumers tolerate reordering from retries with version numbers.</div></details>
+<details class="qa"><summary><span class="qn">Q5</span>Explain the outbox pattern.</summary><div class="ans">Write the business change and an outbox row in the same local transaction. A relay (poller or CDC like Debezium) publishes outbox rows to the broker afterwards. This removes the dual-write gap; delivery is at-least-once, so consumers dedupe.</div></details>
+<details class="qa"><summary><span class="qn">Q6</span>RabbitMQ, Kafka or a cloud service?</summary><div class="ans">RabbitMQ for task queues with flexible routing, per-message TTL and priorities. Kafka for high-volume event streams, replay, multiple independent consumers and stream processing. Pub/Sub or SQS/SNS when you are on that cloud and want zero broker operations.</div></details>
+<details class="qa"><summary><span class="qn">Q7</span>What is backpressure in messaging?</summary><div class="ans">Limiting how much work a consumer takes on so it is not overwhelmed: pull-based fetching with batch limits, RabbitMQ prefetch, client flow-control settings, broker queue limits. Monitor lag and scale consumers on it.</div></details>
+
+<h2 id="sources">Sources and further reading</h2>
+<ul class="sources">
+<li><a href="https://microservices.io/patterns/data/transactional-outbox.html">microservices.io: Transactional outbox</a> and <a href="https://microservices.io/patterns/communication-style/idempotent-consumer.html">Idempotent consumer</a></li>
+<li><a href="https://www.rabbitmq.com/tutorials/amqp-concepts">RabbitMQ: AMQP 0-9-1 model explained</a>, <a href="https://www.rabbitmq.com/docs/dlx">Dead letter exchanges</a>, <a href="https://www.rabbitmq.com/docs/confirms">Consumer acks and publisher confirms</a></li>
+<li><a href="https://kafka.apache.org/documentation/#semantics">Apache Kafka documentation: message delivery semantics</a></li>
+<li><a href="https://cloud.google.com/pubsub/docs/exactly-once-delivery">Google Cloud Pub/Sub: exactly-once delivery</a>, <a href="https://cloud.google.com/pubsub/docs/ordering">ordering</a>, <a href="https://cloud.google.com/pubsub/docs/handling-failures">dead-letter topics</a></li>
+<li><a href="https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/welcome.html">AWS SQS Developer Guide</a></li>
+<li><a href="https://redis.io/docs/latest/develop/data-types/streams/">Redis Streams documentation</a></li>
+<li><a href="https://docs.spring.io/spring-amqp/reference/">Spring AMQP reference</a></li>
+<li><a href="https://docs.spring.io/spring-kafka/reference/">Spring for Apache Kafka reference (error handlers, retry topics)</a></li>
+<li><a href="https://docs.spring.io/spring-cloud-stream/reference/">Spring Cloud Stream reference</a></li>
+<li><a href="https://docs.spring.io/spring-modulith/reference/events.html">Spring Modulith: events and publication registry</a></li>
+<li><a href="https://www.baeldung.com/spring-kafka">Baeldung: Intro to Apache Kafka with Spring</a></li>
+<li><a href="https://martinfowler.com/articles/201701-event-driven.html">Martin Fowler: What do you mean by "Event-Driven"?</a></li>
+</ul>
+</main>
+</body>
+</html>

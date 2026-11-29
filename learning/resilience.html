@@ -1,0 +1,796 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Resilience: timeouts, retries, circuit breakers and idempotency</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"></script>
+<script src="assets/site.js"></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs></svg>
+<main>
+<h1>Resilience: timeouts, retries, circuit breakers and idempotency</h1>
+<p class="lead">How a Spring service stays up when the things it calls are slow, broken or overloaded. After this page you can set timeouts on every client, retry safely with backoff and jitter, configure Resilience4j (circuit breaker, bulkhead, rate limiter), make POST endpoints idempotent and test all of it with injected faults.</p>
+<div class="tldr"><b>In 30 seconds</b><ul>
+<li><b>Everything fails eventually.</b> The network is not reliable, and a <em>slow</em> dependency hurts more than a <em>dead</em> one because it ties up your threads.</li>
+<li><b>Timeouts everywhere</b> (connect, read, pool acquire, whole-request deadline). No timeout = waiting forever.</li>
+<li><b>Retry only what is safe</b> (idempotent calls, transient errors), with <b>exponential backoff + jitter</b> and a cap, and retry at <em>one</em> layer only.</li>
+<li><b>Circuit breaker</b> stops calling a broken service so it can recover; <b>bulkhead</b> caps concurrency so one dependency cannot eat all threads; <b>rate limiter</b> caps calls per time.</li>
+<li><b>Idempotency keys</b> make "send POST again" safe: the server stores the key and returns the first result instead of charging twice.</li>
+<li>Spring Framework 7 has built-in <code>@Retryable</code> and <code>@ConcurrencyLimit</code>; Resilience4j is the full toolbox.</li>
+</ul></div>
+
+<h2 id="why">Why resilience: the fallacies of distributed computing <span class="lvl l1">Basics</span></h2>
+<p>Inside one JVM a method call either returns or throws, in nanoseconds. Over a network a call can also <em>hang</em>, arrive twice, or succeed on the server while you see an error. Resilience is the set of habits that keep one bad dependency from taking down your whole service.</p>
+<p>In the 1990s engineers at Sun Microsystems listed the <b>eight fallacies of distributed computing</b>: assumptions that every newcomer makes and that are all false.</p>
+<ol>
+<li><b>The network is reliable</b>: packets drop, connections reset. Every remote call needs error handling and a timeout.</li>
+<li><b>Latency is zero</b>: 2 ms on average can be 2 s at p99.9 (the slowest 0.1 %). N calls per request multiply it.</li>
+<li><b>Bandwidth is infinite</b>: paginate and compress big payloads.</li>
+<li><b>The network is secure</b>: use TLS (Transport Layer Security), see <a href="net-http-tls.html">HTTP and TLS</a>.</li>
+<li><b>Topology doesn't change</b>: pods move, IPs change; use discovery and short DNS (Domain Name System) TTLs (Time To Live).</li>
+<li><b>There is one administrator</b>: other teams deploy whenever they like. Their outage is your problem.</li>
+<li><b>Transport cost is zero</b>: serialization, TLS handshakes and cloud egress cost CPU and money.</li>
+<li><b>The network is homogeneous</b>: proxies and load balancers behave differently.</li>
+</ol>
+<div class="callout"><b class="t">The vocabulary</b>
+<b>Fault</b>: something goes wrong in one component (a timeout, a crash). <b>Failure</b>: the system as a whole stops giving the user what they need. Resilience (fault tolerance) is about stopping faults from becoming failures. <b>Availability</b> is often given as "nines": 99.9 % = about 8.8 hours of downtime a year; 99.99 % = about 53 minutes.</div>
+
+<h2 id="failure-modes">Failure modes: slow is worse than down <span class="lvl l1">Basics</span></h2>
+<p>Analogy: if a shop is closed, you walk to the next one immediately. If the cashier is just very slow, the queue grows out of the door and nobody gets served. A dead service fails fast; a slow service makes callers <em>wait</em>, and waiting callers hold resources.</p>
+<table>
+<tr><th>Mode</th><th>Symptom</th><th>Why it hurts</th></tr>
+<tr><td><b>Crash / down</b></td><td>Connection refused, instant 503</td><td>Fails fast. Easy: catch it, fallback.</td></tr>
+<tr><td><b>Slow (latency spike)</b></td><td>Responses take 10-30 s</td><td>Every waiting request holds a thread, a DB (database) connection, memory. Your pools empty, you stop serving <em>all</em> endpoints.</td></tr>
+<tr><td><b>Gray failure</b></td><td>Some requests fail, health check is green</td><td>Hard to detect; load balancer keeps sending traffic.</td></tr>
+<tr><td><b>Overload</b></td><td>Latency grows, then errors</td><td>Retries add even more load (retry storm).</td></tr>
+<tr><td><b>Ambiguous result</b></td><td>Timeout after the server already did the work</td><td>Did the payment go through? Only idempotency answers that safely.</td></tr>
+</table>
+
+<h3>Cascading failure</h3>
+<p>One slow service at the bottom of a call chain drains thread pools level by level until the front door is down.</p>
+<pre class="mermaid">flowchart LR
+  U[Users] --> GW[API gateway]
+  GW --> O["Order service (200 threads)"]
+  O --> P["Payment service (200 threads)"]
+  P --> F["Fraud check: SLOW 30 s"]
+  F -.->|"threads stuck waiting"| P
+  P -.->|"pool exhausted, slow too"| O
+  O -.->|"pool exhausted"| GW
+  GW -.->|"timeouts for everyone"| U
+  classDef bad stroke-width:3px
+  class F bad</pre>
+<p>The order service now fails even for requests that never touch payments (e.g. "list my orders"), because all its threads are stuck. The fixes on this page cut this chain: <b>timeouts</b> free the threads, <b>bulkheads</b> limit how many threads one dependency can take, <b>circuit breakers</b> stop calling the slow service at all.</p>
+
+<h3>Retry storms</h3>
+<p>If every layer retries 3 times, a single failed call at the bottom of a 3-level chain becomes 4 &times; 4 &times; 4 = <b>64</b> calls (1 try + 3 retries per level). The struggling service gets hit by 64 times the load exactly when it can least take it.</p>
+<div class="callout warn"><b class="t">Retry at ONE layer</b>Usually the layer closest to the user (it knows the deadline) or a retry budget. Never "everyone retries 3 times".</div>
+
+<h2 id="timeouts">Timeouts everywhere <span class="lvl l1">Basics</span></h2>
+<p>A timeout is a promise: "I will wait at most this long, then give up and free my resources." Without one, a Java HTTP or JDBC (Java Database Connectivity) call can wait for minutes or forever, and the thread is gone for that time.</p>
+
+<h3>The kinds of timeout</h3>
+<figure>
+<svg viewBox="0 0 760 210" role="img" aria-label="Timeline of an HTTP call showing pool acquire, connect, TLS, write, read phases and total deadline">
+  <text x="10" y="24" font-weight="700">One outgoing HTTP call, left to right in time</text>
+  <rect class="box4" x="10" y="50" width="100" height="40" rx="6"/><text x="60" y="75" text-anchor="middle" font-size="13">pool acquire</text>
+  <rect class="box" x="110" y="50" width="120" height="40" rx="6"/><text x="170" y="75" text-anchor="middle" font-size="13">TCP connect</text>
+  <rect class="box" x="230" y="50" width="100" height="40" rx="6"/><text x="280" y="75" text-anchor="middle" font-size="13">TLS handshake</text>
+  <rect class="box2" x="330" y="50" width="100" height="40" rx="6"/><text x="380" y="75" text-anchor="middle" font-size="13">send request</text>
+  <rect class="box3" x="430" y="50" width="320" height="40" rx="6"/><text x="590" y="75" text-anchor="middle" font-size="13">wait for and read response bytes</text>
+  <path class="line" d="M110,110 L330,110" marker-end="url(#ah)"/><text x="220" y="128" text-anchor="middle" font-size="13">connect timeout (~1-3 s)</text>
+  <path class="line" d="M430,110 L750,110" marker-end="url(#ah)"/><text x="590" y="128" text-anchor="middle" font-size="13">read / response timeout (gap between bytes or until response)</text>
+  <path class="dash" d="M10,160 L750,160" marker-end="url(#ah)"/><text x="380" y="182" text-anchor="middle" font-size="13">total timeout / deadline: the whole thing, including retries</text>
+</svg>
+<figcaption>A read timeout of 5 s with 3 retries can still block the user for 20 s. The total deadline is the number the user actually feels.</figcaption>
+</figure>
+<table>
+<tr><th>Timeout</th><th>Guards against</th><th>Typical value</th></tr>
+<tr><td><b>Connect</b></td><td>Host down or unreachable; TCP (Transmission Control Protocol) handshake never completes</td><td>0.5-3 s (inside a data centre, connects take milliseconds)</td></tr>
+<tr><td><b>Read / socket / response</b></td><td>Server accepted but is slow to answer</td><td>Based on the dependency's p99 latency plus margin, e.g. 2-5 s</td></tr>
+<tr><td><b>Pool acquire</b></td><td>All connections in the pool are in use</td><td>Short: 0.5-2 s. Waiting long for a pool means you are already overloaded.</td></tr>
+<tr><td><b>Total / deadline</b></td><td>Everything together, including retries</td><td>Your own SLA (Service Level Agreement) minus your own processing time</td></tr>
+</table>
+<div class="callout ok"><b class="t">How to pick a value (AWS Builders' Library advice)</b>Measure the dependency's latency distribution and set the timeout around an acceptable false-timeout rate, e.g. its p99.9 latency. Too low and you create failures (and retries) on a healthy system; too high and threads pile up. Revisit after the dependency changes.</div>
+
+<h3>Deadlines and propagation</h3>
+<p>If the user waits 3 s total and you already spent 2.5 s, calling the next service with a fresh 5 s timeout is pointless: the user is gone. A <b>deadline</b> is an absolute point in time passed down the chain so every hop uses <em>the remaining budget</em>. gRPC (Google Remote Procedure Call) does this natively (<code>grpc-timeout</code> header). For HTTP you can pass your own header, or put the deadline in a <code>ScopedValue</code> (see <a href="multithreading.html#threadlocal">ScopedValue</a>).</p>
+<pre class="mermaid">sequenceDiagram
+  participant U as User
+  participant A as Service A
+  participant B as Service B
+  participant C as Service C
+  U->>A: request, deadline in 3000 ms
+  Note over A: spends 400 ms
+  A->>B: call with remaining 2600 ms
+  Note over B: spends 2500 ms
+  B->>C: remaining 100 ms, too little
+  B-->>A: fail fast, no call to C
+  A-->>U: fallback or error within 3 s</pre>
+
+<h3>Configuring timeouts in Spring</h3>
+<p><b>RestClient</b> (Spring Framework 6.1+) with the JDK (Java Development Kit) <code>HttpClient</code>:</p>
+<pre><code class="language-java">@Bean
+RestClient inventoryClient(RestClient.Builder builder) {
+    HttpClient jdk = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(2))        // TCP connect
+            .build();
+    var factory = new JdkClientHttpRequestFactory(jdk);
+    factory.setReadTimeout(Duration.ofSeconds(3));        // waiting for the response
+    return builder.baseUrl("http://inventory")
+            .requestFactory(factory)
+            .build();
+}</code></pre>
+<p>Spring Boot can also set connect and read timeouts for the auto-configured client builders through <code>spring.http.client...</code> properties; their exact names moved between Boot 3.4, 3.5 and 4.0, so check the reference docs of your Boot version. The code above works on all of them.</p>
+<p><b>WebClient</b> on Reactor Netty:</p>
+<pre><code class="language-java">HttpClient netty = HttpClient.create()
+        .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, 2_000)   // connect
+        .responseTimeout(Duration.ofSeconds(3));               // until response headers arrive
+WebClient client = WebClient.builder()
+        .clientConnector(new ReactorClientHttpConnector(netty))
+        .build();
+
+// plus an overall limit on the whole reactive chain (including body + retries):
+client.get().uri("/stock/{id}", id).retrieve()
+      .bodyToMono(Stock.class)
+      .timeout(Duration.ofSeconds(5));</code></pre>
+<p><b>Database: HikariCP pool, JDBC and transactions</b></p>
+<pre><code class="language-yaml">spring:
+  datasource:
+    url: jdbc:postgresql://db:5432/shop?connectTimeout=3&amp;socketTimeout=30   # seconds (PgJDBC driver)
+    hikari:
+      connection-timeout: 2000     # ms to wait for a free connection from the pool (default 30000!)
+      validation-timeout: 1000     # ms for the connection alive-check
+      maximum-pool-size: 20
+  jdbc:
+    template:
+      query-timeout: 5s            # JdbcTemplate statement timeout
+  transaction:
+    default-timeout: 10s           # default @Transactional timeout</code></pre>
+<p>Server-side guard in PostgreSQL: <code>ALTER ROLE shop_app SET statement_timeout = '5s';</code> kills any statement running longer.</p>
+<div class="callout warn"><b class="t">Defaults that bite</b>
+<ul><li>HikariCP <code>connectionTimeout</code> default is <b>30 s</b>: under load every request waits 30 s for a connection before failing.</li>
+<li>Many HTTP clients default to <b>no</b> read timeout (infinite). Always set one explicitly.</li>
+<li>A read timeout is per socket read, not total: a server that drips one byte every 2 s never trips a 3 s read timeout. Add a total limit (<code>.timeout()</code>, TimeLimiter, or <code>@Transactional(timeout=...)</code>).</li>
+<li>A client-side timeout does <b>not</b> stop the work on the server. The server may still finish and commit. That is why retries need idempotency.</li></ul></div>
+
+<h2 id="retries">Retries: when, how often, how long to wait <span class="lvl l1">Basics</span></h2>
+<p>Many failures are <b>transient</b>: a dropped packet, a pod restarting, a brief lock. Trying again a moment later often works. But retrying the wrong thing (a validation error) is useless, and retrying a non-idempotent thing (a payment) can do harm.</p>
+
+<h3>Which errors are retryable?</h3>
+<div class="grid2">
+<div class="card"><h4>Usually retry</h4><ul>
+<li>Connect timeout, connection refused/reset</li>
+<li>HTTP <b>503</b> Service Unavailable, <b>502</b> Bad Gateway, <b>504</b> Gateway Timeout</li>
+<li>HTTP <b>429</b> Too Many Requests (respect the <code>Retry-After</code> header)</li>
+<li>HTTP <b>408</b> Request Timeout</li>
+<li>DB deadlock / serialization failure (e.g. PostgreSQL SQLSTATE 40001, 40P01), Spring's <code>TransientDataAccessException</code></li>
+<li>Read timeout <em>only if the call is idempotent</em></li>
+</ul></div>
+<div class="card"><h4>Never retry</h4><ul>
+<li>HTTP <b>400</b>, <b>401</b>, <b>403</b>, <b>404</b>, <b>409</b>, <b>422</b>: the same request gives the same answer</li>
+<li>Validation and business exceptions (<code>InsufficientFundsException</code>)</li>
+<li>Non-idempotent POST without an idempotency key</li>
+<li>Errors after the deadline has passed</li>
+<li>Circuit breaker open (<code>CallNotPermittedException</code>)</li>
+</ul></div>
+</div>
+
+<h3>Idempotency in one sentence</h3>
+<p>An operation is <b>idempotent</b> if doing it twice has the same effect as doing it once. "Set balance to 100" is idempotent; "add 10 to balance" is not. HTTP defines GET, HEAD, PUT, DELETE, OPTIONS as idempotent and POST, PATCH as not (RFC 9110). Your implementation must actually honour that: a PUT that appends a row is a bug. For POST, see <a href="#idempotency-keys">idempotency keys</a>.</p>
+
+<h3>Backoff and jitter</h3>
+<p>Analogy: if a crowd is pushed out of a door and everyone tries to get back in at exactly the same second, it jams again. <b>Backoff</b> waits longer after each failure; <b>jitter</b> adds randomness so clients spread out instead of retrying in synchronized waves.</p>
+<ul>
+<li><b>Fixed</b>: wait 500 ms every time. Simple, but synchronized clients stay synchronized.</li>
+<li><b>Exponential</b>: <code>delay = base &times; 2^attempt</code>, capped at <code>maxDelay</code>. 100, 200, 400, 800 ms...</li>
+<li><b>Full jitter</b> (AWS recommendation): <code>delay = random(0, min(cap, base &times; 2^attempt))</code>.</li>
+<li><b>Equal jitter</b>: half fixed, half random. <b>Decorrelated jitter</b>: <code>delay = min(cap, random(base, previousDelay &times; 3))</code>.</li>
+</ul>
+<figure>
+<svg viewBox="0 0 760 300" role="img" aria-label="Graph comparing retry times of many clients with and without jitter">
+  <text x="10" y="22" font-weight="700">When do 6 clients retry after a shared failure at t=0?</text>
+  <path class="line" d="M60,260 L740,260" marker-end="url(#ah)"/><text x="700" y="285" font-size="13" class="muted">time (ms)</text>
+  <g font-size="12" class="muted"><text x="60" y="278">0</text><text x="160" y="278">100</text><text x="260" y="278">200</text><text x="460" y="278">400</text><text x="660" y="278">600</text></g>
+  <text x="10" y="70" font-size="13">no jitter</text>
+  <g>
+   <rect class="box3" x="155" y="50" width="12" height="36"/><rect class="box3" x="255" y="50" width="12" height="36"/><rect class="box3" x="455" y="50" width="12" height="36"/>
+   <text x="190" y="44" font-size="12">all 6 at 100</text><text x="290" y="44" font-size="12">all 6 at 200</text><text x="490" y="44" font-size="12">all 6 at 400: spikes</text>
+  </g>
+  <text x="10" y="150" font-size="13">full jitter</text>
+  <g>
+   <rect class="box" x="72" y="135" width="8" height="18"/><rect class="box" x="118" y="135" width="8" height="18"/><rect class="box" x="98" y="135" width="8" height="18"/>
+   <rect class="box" x="140" y="135" width="8" height="18"/><rect class="box" x="210" y="135" width="8" height="18"/><rect class="box" x="85" y="135" width="8" height="18"/>
+   <rect class="box" x="230" y="165" width="8" height="18"/><rect class="box" x="300" y="165" width="8" height="18"/><rect class="box" x="175" y="165" width="8" height="18"/>
+   <rect class="box" x="390" y="165" width="8" height="18"/><rect class="box" x="455" y="165" width="8" height="18"/><rect class="box" x="520" y="165" width="8" height="18"/>
+   <rect class="box2" x="320" y="195" width="8" height="18"/><rect class="box2" x="600" y="195" width="8" height="18"/><rect class="box2" x="680" y="195" width="8" height="18"/>
+  </g>
+  <text x="560" y="150" font-size="12">retries spread over time:</text><text x="560" y="166" font-size="12">smooth load on the server</text>
+  <path class="dash" d="M60,240 Q300,236 460,200 T720,60"/><text x="600" y="100" font-size="12" class="muted">exponential cap grows</text>
+</svg>
+<figcaption>Without jitter, all clients that failed together retry together, causing load spikes. Full jitter spreads them across the whole window.</figcaption>
+</figure>
+
+<h3>Retry budgets</h3>
+<p>Instead of "3 retries per call", allow retries only while they are a small share of traffic, e.g. "retries may be at most 10 % of requests in the last 10 seconds" (a token bucket that fills with each success and drains with each retry). When the dependency is really down, retries stop by themselves instead of tripling the load. gRPC and service meshes such as Envoy/Istio support retry budgets; in Java you can combine Resilience4j Retry with a CircuitBreaker (retries stop when the breaker opens).</p>
+<div class="callout bad"><b class="t">Anti-pattern: retry inside a transaction loop</b>Retrying a remote call while holding a DB transaction open keeps locks and a pool connection for the whole backoff period. Do remote calls outside the transaction, or retry the <em>whole</em> transaction (Spring's <code>@Retryable</code> already wraps outside <code>@Transactional</code>, see below).</div>
+
+<h2 id="spring-retry-builtin">Spring Framework 7: built-in @Retryable, RetryTemplate, @ConcurrencyLimit <span class="lvl l2">How it works</span></h2>
+<p>Since <b>Spring Framework 7.0</b> (Spring Boot 4.0), basic resilience is part of the core framework, in packages <code>org.springframework.resilience.annotation</code> and <code>org.springframework.core.retry</code>. No extra dependency. It works through AOP (Aspect-Oriented Programming) proxies like <code>@Transactional</code> (see <a href="spring-basics.html">Spring basics: proxies</a>), so self-invocation (<code>this.method()</code>) is not intercepted.</p>
+<pre><code class="language-java">@Configuration
+@EnableResilientMethods          // turns on @Retryable and @ConcurrencyLimit processing
+class ResilienceConfig { }
+
+@Service
+class NotificationService {
+
+    // defaults: any exception, maxRetries = 3 (so up to 4 calls), delay 1 s
+    @Retryable
+    public void sendSimple() { ... }
+
+    @Retryable(
+            includes = MessageDeliveryException.class,  // only these (and their nested causes)
+            maxRetries = 4,
+            delay = 100,          // ms, first wait
+            multiplier = 2,       // 100, 200, 400, 800 ...
+            maxDelay = 1000,      // cap
+            jitter = 10)          // +/- random ms
+    public void sendNotification() { ... }
+
+    // Works with reactive return types too: the Mono gets a Reactor retry spec
+    @Retryable(maxRetries = 4, delay = 100)
+    public Mono&lt;Void&gt; sendReactive() { return Mono.from(...); }
+
+    // at most 10 concurrent callers; others block until a slot frees
+    @ConcurrencyLimit(10)
+    public Report buildReport() { ... }
+}</code></pre>
+<ul>
+<li>When retries are exhausted, the <b>last original exception</b> is rethrown. <code>excludes</code> and a <code>predicate</code> (<code>MethodRetryPredicate</code>) refine what gets retried. A <code>MethodRetryEvent</code> is published for each failure (handy for metrics).</li>
+<li><b>Ordering</b>: Retry wraps <em>outside</em> <code>@Transactional</code> and <code>@Cacheable</code>, so each attempt gets a fresh transaction. <code>@Async</code> wraps outside Retry.</li>
+<li><code>@ConcurrencyLimit</code> is a semaphore-style bulkhead. It is aimed at <b>virtual threads</b>: with virtual threads there is no pool size that naturally limits how many requests hit a fragile dependency at once, so you add a limit explicitly. <code>@ConcurrencyLimit(1)</code> acts like a lock on that bean method.</li>
+</ul>
+<p>Programmatic API, <code>RetryTemplate</code> + <code>RetryPolicy</code> (also new in 7.0, replacing the Spring Retry project's class of the same name):</p>
+<pre><code class="language-java">var policy = RetryPolicy.builder()
+        .includes(MessageDeliveryException.class)
+        .maxRetries(4)
+        .delay(Duration.ofMillis(100))
+        .jitter(Duration.ofMillis(10))
+        .multiplier(2)
+        .maxDelay(Duration.ofSeconds(1))
+        .build();
+var retryTemplate = new RetryTemplate(policy);
+
+retryTemplate.invoke(() -&gt; jmsClient.destination("notifications").send(msg));  // rethrows last exception
+
+try {
+    String r = retryTemplate.execute(() -&gt; callThatReturns());   // checked RetryException
+} catch (RetryException ex) {
+    log.warn("all attempts failed: {}", ex.getExceptions());
+}</code></pre>
+
+<h3>Spring Retry (legacy)</h3>
+<p>Before Framework 7, the separate <b>Spring Retry</b> project (<code>org.springframework.retry</code>, <code>@EnableRetry</code>, <code>@Retryable(retryFor=..., maxAttempts=3, backoff=@Backoff(delay=100, multiplier=2))</code>, <code>@Recover</code> for a fallback method) was the standard. It is in maintenance mode; its features moved into Spring Framework 7. On Boot 3.x you will still see it everywhere. Note the different meaning: Spring Retry's <code>maxAttempts</code> counts the first call, Framework 7's <code>maxRetries</code> does not.</p>
+
+<h2 id="r4j">Resilience4j: the toolbox <span class="lvl l2">How it works</span></h2>
+<p><b>Resilience4j</b> is a lightweight library (successor in spirit to Netflix Hystrix, which is dead) built on functional decorators: you wrap a <code>Supplier</code>, <code>Function</code> or <code>CompletionStage</code> in a CircuitBreaker, Retry, etc. Each module is a separate jar. With Spring Boot you mostly use annotations plus YAML.</p>
+<table>
+<tr><th>Module</th><th>Question it answers</th><th>Analogy</th></tr>
+<tr><td>CircuitBreaker</td><td>Is the dependency broken? Then stop calling it for a while.</td><td>A fuse in your house</td></tr>
+<tr><td>Retry</td><td>Did it fail transiently? Try again.</td><td>Redial a busy number</td></tr>
+<tr><td>RateLimiter</td><td>At most N calls per period.</td><td>Turnstile letting 10 people in per minute</td></tr>
+<tr><td>Bulkhead</td><td>At most N calls at the same time.</td><td>Watertight compartments in a ship</td></tr>
+<tr><td>TimeLimiter</td><td>Give up on async calls after T.</td><td>Kitchen timer</td></tr>
+<tr><td>Cache</td><td>Return a cached result instead of calling.</td><td>Notes from last time</td></tr>
+</table>
+<p>Dependencies (Spring Boot 3): <code>io.github.resilience4j:resilience4j-spring-boot3</code>, plus <code>spring-boot-starter-aop</code> (annotations need AOP) and <code>spring-boot-starter-actuator</code> (metrics, health).</p>
+<p>For Spring Boot 4, check the Resilience4j release notes for the matching starter, or use it through <a href="#spring-cloud-cb">Spring Cloud CircuitBreaker</a>. (Boot 4 renamed the AOP starter to <code>spring-boot-starter-aspectj</code>.)</p>
+
+<h2 id="circuit-breaker">CircuitBreaker in depth <span class="lvl l2">How it works</span></h2>
+<p>Analogy: a fuse. When too much current flows, it trips and cuts the circuit, so the wiring does not burn. After a while you try switching it back on. A software circuit breaker counts failures; when they cross a threshold it <b>opens</b> and calls fail immediately (no network call, no waiting), giving the dependency time to recover and keeping your threads free.</p>
+<pre class="mermaid">stateDiagram-v2
+  [*] --> CLOSED
+  CLOSED --> OPEN: failure or slow-call rate over threshold
+  OPEN --> HALF_OPEN: after waitDurationInOpenState
+  HALF_OPEN --> CLOSED: trial calls succeed
+  HALF_OPEN --> OPEN: trial calls fail
+  note right of CLOSED: calls pass, outcomes recorded
+  note right of OPEN: calls rejected fast with CallNotPermittedException
+  note right of HALF_OPEN: only N trial calls allowed</pre>
+<ul>
+<li><b>CLOSED</b> (normal): calls go through; results are recorded in a <b>sliding window</b>.</li>
+<li><b>OPEN</b>: every call immediately throws <code>CallNotPermittedException</code> (or goes to your fallback).</li>
+<li><b>HALF_OPEN</b>: after the wait, a few trial calls are let through. If their failure rate is fine, back to CLOSED; otherwise OPEN again.</li>
+<li>Special states: <b>DISABLED</b> (always allow), <b>FORCED_OPEN</b> (always reject, e.g. for maintenance), <b>METRICS_ONLY</b> (record but never open), set via the registry or actuator.</li>
+</ul>
+<h3>Sliding windows</h3>
+<div class="grid2">
+<div class="card"><h4>COUNT_BASED</h4>The last <i>N</i> calls (a ring buffer). <code>slidingWindowSize: 10</code> = look at the last 10 calls. Good for steady traffic.</div>
+<div class="card"><h4>TIME_BASED</h4>Calls from the last <i>N</i> seconds, in one-second buckets. <code>slidingWindowSize: 10</code> = last 10 s. Good when traffic varies a lot.</div>
+</div>
+<p>The rate is only computed once <code>minimumNumberOfCalls</code> calls are in the window, so 1 failure out of 1 call at 3 a.m. doesn't open the breaker. A call counts as failed if it throws a recorded exception; it also counts as <b>slow</b> if it takes longer than <code>slowCallDurationThreshold</code>. The breaker opens if the failure rate <em>or</em> the slow-call rate goes over its threshold. Opening on slow calls is what protects you from the "slow is worse than down" case.</p>
+<pre><code class="language-yaml">resilience4j:
+  circuitbreaker:
+    configs:
+      default:
+        sliding-window-type: COUNT_BASED
+        sliding-window-size: 20
+        minimum-number-of-calls: 10
+        failure-rate-threshold: 50            # percent
+        slow-call-rate-threshold: 80          # percent
+        slow-call-duration-threshold: 2s
+        wait-duration-in-open-state: 10s
+        permitted-number-of-calls-in-half-open-state: 3
+        automatic-transition-from-open-to-half-open-enabled: true
+        record-exceptions:
+          - java.io.IOException
+          - org.springframework.web.client.HttpServerErrorException
+        ignore-exceptions:
+          - com.shop.BusinessException        # 4xx-type errors are not the dependency's fault
+        register-health-indicator: true
+    instances:
+      inventory:
+        base-config: default
+        wait-duration-in-open-state: 30s</code></pre>
+<pre><code class="language-java">@Service
+class InventoryGateway {
+    private final RestClient client;
+    InventoryGateway(RestClient inventoryClient) { this.client = inventoryClient; }
+
+    @CircuitBreaker(name = "inventory", fallbackMethod = "stockFallback")
+    public Stock stock(String sku) {
+        return client.get().uri("/stock/{sku}", sku).retrieve().body(Stock.class);
+    }
+
+    // same params + one exception param, same return type; most specific exception type wins
+    private Stock stockFallback(String sku, Exception e) {
+        log.warn("inventory failed for {}: {}", sku, e.toString());
+        return Stock.unknown(sku);
+    }
+}</code></pre>
+<p>The state and metrics are exposed at <code>/actuator/circuitbreakers</code>, <code>/actuator/health</code> (if <code>register-health-indicator</code>) and as Micrometer metrics (<code>resilience4j_circuitbreaker_state</code>, <code>..._calls</code>), see <a href="observability.html">Observability</a>.</p>
+<div class="callout warn"><b class="t">Don't put an open breaker into your readiness probe</b>If the inventory breaker is open and that makes your pod "not ready", Kubernetes removes all your pods from the load balancer and a partial outage becomes a full one. Expose breaker health for dashboards, not for probes.</div>
+
+<h2 id="r4j-retry">Resilience4j Retry <span class="lvl l2">How it works</span></h2>
+<pre><code class="language-yaml">resilience4j:
+  retry:
+    instances:
+      inventory:
+        max-attempts: 3                   # INCLUDES the first call (= 2 retries)
+        wait-duration: 200ms
+        enable-exponential-backoff: true
+        exponential-backoff-multiplier: 2
+        exponential-max-wait-duration: 2s
+        enable-randomized-wait: false     # cannot combine with exponential; use the jitter variant below in code
+        retry-exceptions:
+          - java.io.IOException
+          - org.springframework.web.client.ResourceAccessException
+        ignore-exceptions:
+          - io.github.resilience4j.circuitbreaker.CallNotPermittedException</code></pre>
+<pre><code class="language-java">@Retry(name = "inventory")
+@CircuitBreaker(name = "inventory", fallbackMethod = "stockFallback")
+public Stock stock(String sku) { ... }
+
+// Programmatic, with exponential backoff + jitter and a result predicate (retry on 503 body):
+RetryConfig cfg = RetryConfig.&lt;ResponseEntity&lt;String&gt;&gt;custom()
+        .maxAttempts(4)
+        .intervalFunction(IntervalFunction.ofExponentialRandomBackoff(
+                Duration.ofMillis(100), 2.0, 0.5, Duration.ofSeconds(2)))  // initial, multiplier, randomization, max
+        .retryOnResult(r -&gt; r.getStatusCode().value() == 503)
+        .retryExceptions(IOException.class)
+        .build();
+Retry retry = Retry.of("inventory", cfg);
+Supplier&lt;ResponseEntity&lt;String&gt;&gt; call = Retry.decorateSupplier(retry, () -&gt; fetch(sku));</code></pre>
+
+<h2 id="bulkhead">Bulkhead, RateLimiter, TimeLimiter, Cache <span class="lvl l2">How it works</span></h2>
+<p>A ship is divided into watertight compartments (bulkheads) so one hole floods one compartment, not the whole hull. In software, you give each dependency its own limited share of concurrency so a slow one can only block <em>its</em> share.</p>
+<pre class="mermaid">flowchart LR
+  T["Tomcat: 200 threads"] --> B1["fraud bulkhead: max 20 (FULL, slow)"]
+  T --> B2["inventory bulkhead: max 30"]
+  T --> B3["everything else: free threads"]
+  B1 -.->|"21st call"| X["BulkheadFullException, fallback"]</pre>
+<h3>Semaphore vs thread-pool bulkhead</h3>
+<table>
+<tr><th></th><th>SemaphoreBulkhead (<code>Bulkhead</code>)</th><th>ThreadPoolBulkhead</th></tr>
+<tr><td>How</td><td>A permit counter; the call runs on the caller's thread</td><td>Call is handed to a separate bounded thread pool + queue</td></tr>
+<tr><td>Return type</td><td>Anything</td><td>Must be async: <code>CompletableFuture</code> / <code>CompletionStage</code></td></tr>
+<tr><td>Can time out the call?</td><td>No (combine with timeouts on the client)</td><td>Yes, with TimeLimiter on the future</td></tr>
+<tr><td>Cost</td><td>Very cheap</td><td>Extra threads, context switches, ThreadLocal/MDC not carried over by default</td></tr>
+<tr><td>Best with</td><td>Virtual threads, reactive, most cases</td><td>Legacy blocking code you need to isolate and time out</td></tr>
+</table>
+<pre><code class="language-yaml">resilience4j:
+  bulkhead:                       # semaphore
+    instances:
+      fraud:
+        max-concurrent-calls: 20
+        max-wait-duration: 0      # don't queue: reject immediately with BulkheadFullException
+  thread-pool-bulkhead:
+    instances:
+      legacyReport:
+        core-thread-pool-size: 4
+        max-thread-pool-size: 8
+        queue-capacity: 20
+  ratelimiter:
+    instances:
+      partnerApi:
+        limit-for-period: 50      # 50 permits...
+        limit-refresh-period: 1s  # ...per second
+        timeout-duration: 100ms   # wait this long for a permit, then RequestNotPermitted
+  timelimiter:
+    instances:
+      legacyReport:
+        timeout-duration: 3s
+        cancel-running-future: true</code></pre>
+<pre><code class="language-java">@Bulkhead(name = "fraud")                 // semaphore, synchronous
+public FraudScore score(Order o) { ... }
+
+@Bulkhead(name = "legacyReport", type = Bulkhead.Type.THREADPOOL)
+@TimeLimiter(name = "legacyReport")
+public CompletableFuture&lt;Report&gt; report(long id) {
+    return CompletableFuture.completedFuture(legacy.build(id));   // runs on the bulkhead pool
+}
+
+@RateLimiter(name = "partnerApi", fallbackMethod = "busy")
+public Quote quote(String sym) { ... }</code></pre>
+<ul>
+<li><b>RateLimiter</b> (client-side) protects a partner API that has a quota ("max 50 req/s"), so you don't get 429s. It divides time into cycles of <code>limitRefreshPeriod</code> and hands out <code>limitForPeriod</code> permits per cycle.</li>
+<li><b>TimeLimiter</b> only works on futures/reactive types; for a blocking call, use the client's own timeout instead. Cancelling a future does not always interrupt a blocked socket read.</li>
+<li><b>Cache</b> module (<code>resilience4j-cache</code>) wraps a JCache (JSR 107) cache around a call. It has no Spring annotation; in Spring, a <code>@Cacheable</code> or a "last known good value" fallback is usually simpler. See <a href="caching.html">Caching</a>.</li>
+</ul>
+
+<h2 id="order">Order of decorators <span class="lvl l2">How it works</span></h2>
+<p>When you stack annotations, the order decides what each one "sees". Resilience4j's default aspect order in Spring is:</p>
+<pre class="mermaid">flowchart LR
+  C[caller] --> R[Retry]
+  R --> CB[CircuitBreaker]
+  CB --> RL[RateLimiter]
+  RL --> TL[TimeLimiter]
+  TL --> BH[Bulkhead]
+  BH --> F[your method]</pre>
+<p>That is <code>Retry( CircuitBreaker( RateLimiter( TimeLimiter( Bulkhead( method )))))</code>. Consequences:</p>
+<ul>
+<li>Every retry attempt passes through the circuit breaker and is counted separately. When the breaker opens, retries fail fast with <code>CallNotPermittedException</code> (add it to Retry's <code>ignore-exceptions</code> so you don't wait for nothing).</li>
+<li>Timeouts happen inside the breaker, so slow calls count as failures.</li>
+<li>Change it with <code>resilience4j.retry.retry-aspect-order</code>, <code>resilience4j.circuitbreaker.circuit-breaker-aspect-order</code>, etc. Higher value = higher priority = outer. Only change it with a reason.</li>
+</ul>
+<p>Programmatically you choose the order yourself:</p>
+<pre><code class="language-java">Supplier&lt;Stock&gt; decorated = Decorators.ofSupplier(() -&gt; client.stock(sku))
+        .withBulkhead(bulkhead)            // innermost
+        .withCircuitBreaker(circuitBreaker)
+        .withRetry(retry)                  // outermost
+        .withFallback(List.of(CallNotPermittedException.class, IOException.class),
+                      e -&gt; Stock.unknown(sku))
+        .decorate();</code></pre>
+
+<h2 id="fallbacks">Fallbacks and graceful degradation <span class="lvl l2">How it works</span></h2>
+<p>A fallback answers "what do we show the user if this dependency is unavailable?" Graceful degradation means the product keeps its core job working while optional parts switch off: Netflix shows a generic top-10 list when the personalised recommendations service is down.</p>
+<table>
+<tr><th>Fallback strategy</th><th>Example</th><th>Watch out</th></tr>
+<tr><td>Static default</td><td>"Delivery estimate unavailable"</td><td>Must be clearly a default, not a lie</td></tr>
+<tr><td>Cached / last known good</td><td>Yesterday's exchange rate, stale product price</td><td>Is stale data acceptable? Never for balances</td></tr>
+<tr><td>Alternative service</td><td>Secondary payment provider, read replica</td><td>Is the alternative sized for full load?</td></tr>
+<tr><td>Queue for later</td><td>Accept order, send email when service returns</td><td>Needs an outbox / durable queue (<a href="arch-messaging.html">messaging</a>)</td></tr>
+<tr><td>Fail fast with clear error</td><td>503 + <code>Retry-After</code></td><td>Often the honest choice for writes</td></tr>
+</table>
+<div class="callout bad"><b class="t">Fallback that hides the outage</b>Returning an empty list from a fallback with no log or metric means nobody notices the outage for days. Every fallback should increment a metric. And never let a fallback do something risky like "payment check failed, so approve".</div>
+
+<h2 id="rate-limiting">Rate limiting algorithms and API-side limiting <span class="lvl l2">How it works</span></h2>
+<p>Rate limiting on <em>your</em> API protects you from noisy clients, bugs in a caller's retry loop and abuse. You answer HTTP <b>429 Too Many Requests</b> with a <code>Retry-After</code> header.</p>
+<table>
+<tr><th>Algorithm</th><th>How it works</th><th>Pros / cons</th></tr>
+<tr><td><b>Token bucket</b></td><td>A bucket holds up to <i>capacity</i> tokens and is refilled at <i>r</i> tokens/s. Each request takes a token; empty bucket = reject.</td><td>Allows short bursts up to capacity, smooth average. Most common (Bucket4j, Spring Cloud Gateway, AWS API Gateway).</td></tr>
+<tr><td><b>Fixed window</b></td><td>Counter per minute (<code>INCR key:12:05</code>), reset each minute.</td><td>Trivial with Redis; allows 2&times; burst at window edges.</td></tr>
+<tr><td><b>Sliding window counter</b></td><td>Weighted mix of current and previous fixed window counts.</td><td>Near-exact, cheap. Good default for Redis.</td></tr>
+</table>
+<figure>
+<svg viewBox="0 0 760 180" role="img" aria-label="Token bucket: tokens drip in at a fixed rate, requests take tokens">
+  <text x="130" y="24" text-anchor="middle" font-size="13">refill: 10 tokens/s</text>
+  <path class="line" d="M130,30 L130,58" marker-end="url(#ah)"/>
+  <path class="line" d="M60,60 L60,160 L200,160 L200,60"/>
+  <g><circle class="box2" cx="85" cy="145" r="9"/><circle class="box2" cx="110" cy="145" r="9"/><circle class="box2" cx="135" cy="145" r="9"/><circle class="box2" cx="160" cy="145" r="9"/><circle class="box2" cx="100" cy="122" r="9"/><circle class="box2" cx="125" cy="122" r="9"/><circle class="box2" cx="150" cy="122" r="9"/></g>
+  <text x="130" y="85" text-anchor="middle" font-size="12" class="muted">capacity 50</text>
+  <rect class="box" x="300" y="70" width="140" height="50" rx="8"/><text x="370" y="100" text-anchor="middle">request</text>
+  <path class="line" d="M298,110 L205,135" marker-end="url(#ah)"/><text x="250" y="150" font-size="12">take 1</text>
+  <rect class="box3" x="520" y="30" width="220" height="50" rx="8"/><text x="630" y="60" text-anchor="middle" font-size="13">token taken: 200 OK</text>
+  <rect class="box4" x="520" y="110" width="220" height="50" rx="8"/><text x="630" y="140" text-anchor="middle" font-size="13">bucket empty: 429 + Retry-After</text>
+  <path class="line" d="M440,90 L518,60" marker-end="url(#ah)"/><path class="dash" d="M440,100 L518,130" marker-end="url(#ah)"/>
+</svg>
+<figcaption>Token bucket. A full bucket allows a burst of 50; sustained rate is 10/s.</figcaption>
+</figure>
+<p><b>Bucket4j</b> (in-memory, or distributed over Redis / Hazelcast / JDBC) in a servlet filter:</p>
+<pre><code class="language-java">@Component
+class RateLimitFilter extends OncePerRequestFilter {
+    // shortcut: in-memory map per pod, never evicted; use Bucket4j's Redis ProxyManager for a cluster-wide limit
+    private final Map&lt;String, Bucket&gt; buckets = new ConcurrentHashMap&lt;&gt;();
+
+    private Bucket newBucket(String key) {
+        return Bucket.builder()
+                .addLimit(limit -&gt; limit.capacity(50).refillGreedy(10, Duration.ofSeconds(1)))
+                .build();
+    }
+
+    @Override
+    protected void doFilterInternal(HttpServletRequest req, HttpServletResponse res, FilterChain chain)
+            throws ServletException, IOException {
+        String key = req.getRemoteAddr();   // or API key / user id
+        ConsumptionProbe probe = buckets.computeIfAbsent(key, this::newBucket).tryConsumeAndReturnRemaining(1);
+        if (probe.isConsumed()) { chain.doFilter(req, res); return; }
+        res.setHeader("Retry-After", String.valueOf(TimeUnit.NANOSECONDS.toSeconds(probe.getNanosToWaitForRefill()) + 1));
+        res.sendError(429, "Too Many Requests");
+    }
+}</code></pre>
+<p><b>At the gateway</b> it's usually better: one place, before requests even reach your service. Spring Cloud Gateway has a Redis-backed token bucket:</p>
+<pre><code class="language-yaml">spring:
+  cloud:
+    gateway:
+      routes:
+        - id: orders
+          uri: lb://order-service
+          predicates: [ "Path=/api/orders/**" ]
+          filters:
+            - name: RequestRateLimiter
+              args:
+                redis-rate-limiter.replenishRate: 10     # tokens per second
+                redis-rate-limiter.burstCapacity: 20     # bucket size
+                redis-rate-limiter.requestedTokens: 1
+                key-resolver: "#{@userKeyResolver}"      # bean: KeyResolver, e.g. by user id</code></pre>
+<p>(Property prefixes for the gateway were reorganised in recent Spring Cloud releases, e.g. <code>spring.cloud.gateway.server.webflux.*</code>; check the docs of your version.) Cloud load balancers and API gateways (Kong, NGINX <code>limit_req</code>, GCP Cloud Armor, AWS API Gateway) offer the same.</p>
+
+<h2 id="load-shedding">Load shedding and backpressure <span class="lvl l3">Deep dive</span></h2>
+<p>When you are overloaded, serving everyone slowly means serving nobody well, because every request times out at the client anyway. <b>Load shedding</b> rejects some requests early and cheaply (fast 503) so the rest finish in time. <b>Backpressure</b> is the downstream telling the upstream "slow down", instead of buffering without limit.</p>
+<pre class="mermaid">flowchart LR
+  IN[incoming requests] --> Q{"in-flight below limit?"}
+  Q -->|yes| W[process normally]
+  Q -->|no| P{"priority?"}
+  P -->|"critical: checkout"| W
+  P -->|"low: recommendations"| R["503 + Retry-After, in 1 ms"]</pre>
+<ul>
+<li><b>Bounded everything</b>: bounded queues (<code>ThreadPoolExecutor</code> with <code>ArrayBlockingQueue</code>), bounded Tomcat accept queue (<code>server.tomcat.accept-count</code>), max connections. An unbounded queue turns overload into out-of-memory plus huge latency (see <a href="producer-consumer.html">producer-consumer</a>).</li>
+<li><b>Drop work the client has given up on</b>: if a request waited in a queue longer than its deadline, skip it.</li>
+<li><b>Prioritise</b>: shed health checks last (or the load balancer drains you), shed batch/low-priority traffic first.</li>
+<li><b>Adaptive concurrency limits</b> (Netflix <code>concurrency-limits</code> library, Envoy adaptive concurrency): measure latency and shrink the in-flight limit when latency rises, like TCP congestion control. Little's Law: in-flight = throughput &times; latency.</li>
+<li><b>Reactive backpressure</b>: in Reactor, the subscriber's <code>request(n)</code> tells the publisher how many items it can handle; operators like <code>limitRate</code>, <code>onBackpressureBuffer(maxSize)</code>, <code>onBackpressureDrop</code> decide what happens with extra. See <a href="reactive-reactor.html">Reactor</a>.</li>
+<li><b>Messaging</b>: consumers pull at their own pace (Kafka, RabbitMQ prefetch), which is natural backpressure. See <a href="kafka.html">Kafka</a>.</li>
+</ul>
+
+<h2 id="idempotency-keys">Idempotency keys for POST <span class="lvl l3">Deep dive</span></h2>
+<p>Problem: the client sends "POST /payments 50 EUR", the server charges the card, then the response is lost (timeout). The client doesn't know whether it worked. Retrying could charge twice; not retrying could lose the payment. Solution: the client generates a unique <b>idempotency key</b> (a UUID, Universally Unique Identifier) per logical operation and sends it on every attempt. The server remembers keys and, for a repeated key, returns the stored first response instead of doing the work again. Stripe popularised this with the <code>Idempotency-Key</code> HTTP header; an IETF (Internet Engineering Task Force) draft standardises the header.</p>
+<pre><code class="language-http">POST /payments HTTP/1.1
+Content-Type: application/json
+Idempotency-Key: 6f1c2a9e-8d0b-4c8e-9a51-2f7d3b1e0c44
+
+{"orderId": "o-123", "amount": 5000, "currency": "EUR"}</code></pre>
+<pre class="mermaid">sequenceDiagram
+  participant C as Client
+  participant S as Payment API
+  participant K as Key store
+  participant P as Card processor
+  C->>S: POST, Idempotency-Key k1
+  S->>K: insert k1 as IN_PROGRESS with request hash
+  K-->>S: inserted, first time
+  S->>P: charge 50 EUR
+  P-->>S: ok
+  S->>K: k1 COMPLETED, store status 201 and body
+  S--xC: response lost (timeout)
+  C->>S: retry POST, same key k1
+  S->>K: insert k1
+  K-->>S: exists, COMPLETED
+  S-->>C: replay stored 201 and body, no second charge</pre>
+<h3>Design rules</h3>
+<ul>
+<li><b>Atomic claim</b>: "insert if absent" must be atomic. DB: a <code>UNIQUE</code>/primary key on the key column and <code>INSERT ... ON CONFLICT DO NOTHING</code>. Redis: <code>SET key value NX EX 86400</code>.</li>
+<li><b>Same key, different body</b>: store a hash of the request. If a reused key arrives with a different body, return <b>422</b> (Stripe does this) instead of replaying.</li>
+<li><b>Concurrent duplicate</b> (second request while the first is still IN_PROGRESS): return <b>409 Conflict</b> (client retries later), or wait briefly.</li>
+<li><b>Scope</b> keys per client/tenant (<code>tenantId + key</code>) so two customers can't collide.</li>
+<li><b>Expiry</b>: keep keys for a window that covers all retries (Stripe: 24 h).</li>
+<li><b>Do it in the same transaction as the business write</b> when both live in the same DB, so "work done" and "key completed" can't diverge. If the work calls an external system, pass the key on (most payment processors accept one too).</li>
+<li><b>Don't store failures caused by your own crash</b>: if the worker dies mid-way, the IN_PROGRESS row should expire (lease time) so a retry can proceed.</li>
+</ul>
+<pre><code class="language-sql">CREATE TABLE idempotency_key (
+  tenant_id     text        NOT NULL,
+  idem_key      text        NOT NULL,
+  request_hash  text        NOT NULL,
+  status        text        NOT NULL,          -- IN_PROGRESS | COMPLETED
+  response_code int,
+  response_body jsonb,
+  locked_until  timestamptz,                   -- lease for IN_PROGRESS
+  created_at    timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (tenant_id, idem_key)
+);</code></pre>
+<pre><code class="language-java">// controller: idempotency.execute(tenantId, key, sha256(body), () -&gt; ResponseEntity.status(201).body(payments.charge(body)))
+@Service
+class IdempotencyService {
+    @Transactional
+    public &lt;T&gt; ResponseEntity&lt;T&gt; execute(String tenant, String key, String hash,
+                                         Supplier&lt;ResponseEntity&lt;T&gt;&gt; work) {
+        int inserted = jdbc.update("""
+            INSERT INTO idempotency_key(tenant_id, idem_key, request_hash, status, locked_until)
+            VALUES (?, ?, ?, 'IN_PROGRESS', now() + interval '30 seconds')
+            ON CONFLICT DO NOTHING""", tenant, key, hash);
+        if (inserted == 0) {
+            StoredKey k = repo.find(tenant, key);
+            if (!k.requestHash().equals(hash)) throw new ResponseStatusException(UNPROCESSABLE_ENTITY);
+            if (k.inProgress())                throw new ResponseStatusException(CONFLICT);
+            return k.replay();                                           // stored status + body
+        }
+        ResponseEntity&lt;T&gt; result = work.get();
+        repo.complete(tenant, key, result.getStatusCode().value(), result.getBody());
+        return result;
+    }
+}</code></pre>
+<div class="callout"><b class="t">Redis variant</b><code>SET idem:{tenant}:{key} IN_PROGRESS NX EX 30</code> to claim, then <code>SET ... {json response} EX 86400</code> to complete. Fast, but the business write lives in another store, so a crash between "charged" and "stored" can still leave a gap. Close it with a business-level unique constraint too (e.g. <code>UNIQUE(order_id)</code> on payments). See <a href="redis.html">Redis</a>.</div>
+
+<h2 id="exactly-once">The exactly-once illusion and deduplication <span class="lvl l3">Deep dive</span></h2>
+<p>Over an unreliable network you can choose <b>at-most-once</b> (send once, never retry, may lose) or <b>at-least-once</b> (retry until acknowledged, may duplicate). True "exactly-once delivery" is impossible in general (the Two Generals problem). What systems sell as "exactly-once" is really <b>at-least-once delivery + idempotent/deduplicated processing = exactly-once <em>effect</em></b>.</p>
+<ul>
+<li><b>Dedup table / inbox pattern</b>: consumer stores processed message IDs with a unique constraint, in the same DB transaction as its side effect.</li>
+<li><b>Natural idempotency</b>: design operations as "set state" (<code>UPDATE order SET status='PAID' WHERE id=? AND status='PENDING'</code>) rather than "change by delta".</li>
+<li><b>Version / sequence checks</b>: optimistic locking (<code>@Version</code> in JPA) rejects a stale or duplicate update.</li>
+<li><b>Kafka</b> idempotent producer and transactions give exactly-once <em>within Kafka</em> (read-process-write between topics). As soon as you write to a DB or call an HTTP API, you need your own dedup. See <a href="kafka.html">Kafka</a> and <a href="arch-messaging.html">messaging</a> (outbox pattern).</li>
+</ul>
+
+<h2 id="health">Health checks and self-healing <span class="lvl l3">Deep dive</span></h2>
+<p>A health check lets the platform ask "are you OK?" and act on the answer: stop sending traffic, or restart you. Asking the wrong question causes outages, so Kubernetes splits it into separate probes.</p>
+<table>
+<tr><th>Probe</th><th>Question</th><th>On failure</th><th>Include</th></tr>
+<tr><td><b>Liveness</b></td><td>Is the process stuck beyond repair?</td><td>Container is restarted</td><td>Only internal state. <b>Never</b> the DB or other services (DB blip = all pods restart = full outage).</td></tr>
+<tr><td><b>Readiness</b></td><td>Can I take traffic right now?</td><td>Removed from Service endpoints, not restarted</td><td>Warm-up done, critical local resources. Be careful with shared dependencies.</td></tr>
+<tr><td><b>Startup</b></td><td>Have I finished starting?</td><td>Liveness waits until it passes</td><td>Slow starts (migrations, cache warm-up)</td></tr>
+</table>
+<pre><code class="language-yaml">management:
+  endpoint:
+    health:
+      probes:
+        enabled: true              # /actuator/health/liveness and /readiness (auto-on in Kubernetes)
+      group:
+        readiness:
+          include: readinessState, db   # deliberate choice; liveness stays livenessState only
+  endpoints:
+    web:
+      exposure:
+        include: health, circuitbreakers, metrics, prometheus</code></pre>
+<p>Self-healing pieces: Kubernetes restarts failed containers and reschedules pods from dead nodes (<a href="arch-kubernetes.html">Kubernetes</a>); HikariCP replaces broken connections; circuit breakers close again on their own; graceful shutdown (<code>server.shutdown=graceful</code>, default since Boot 3.4) finishes in-flight requests before the pod stops; autoscaling adds capacity. Remove a bad instance from rotation quickly (outlier detection in a load balancer or mesh).</p>
+
+<h2 id="chaos">Chaos engineering basics <span class="lvl l3">Deep dive</span></h2>
+<p>You don't know a fuse works until it trips. Chaos engineering means deliberately injecting faults in a controlled way to check that your resilience actually works, before a real outage tests it for you. Netflix's Chaos Monkey (randomly kills instances) made it famous.</p>
+<ol>
+<li><b>Define steady state</b> with a metric users care about (checkout success rate, p99 latency).</li>
+<li><b>Hypothesis</b>: "If inventory responds in 5 s, checkout still succeeds within 2 s using the cached stock."</li>
+<li><b>Inject</b> a realistic fault: latency, errors, killed pod, dropped DB connection, full disk, DNS failure.</li>
+<li><b>Limit blast radius</b>: one instance, a small percentage of traffic, staging first, with a stop button.</li>
+<li><b>Observe and fix</b>; then automate the experiment in CI (Continuous Integration) or game days.</li>
+</ol>
+<p>Tools: Chaos Monkey for Spring Boot (<code>chaos-monkey-spring-boot</code>, adds latency/exceptions to beans), Toxiproxy, Chaos Mesh / LitmusChaos (Kubernetes), AWS FIS (Fault Injection Service), Gremlin, service mesh fault injection (Istio <code>fault.delay</code>, <code>fault.abort</code>).</p>
+
+<h2 id="reactive">Resilience in reactive code <span class="lvl l3">Deep dive</span></h2>
+<p>In WebFlux (see <a href="webflux.html">WebFlux</a>) you must not block, so timeouts and retries are operators on the <code>Mono</code>/<code>Flux</code>. Reactor's <code>Retry</code> spec has backoff and jitter built in.</p>
+<pre><code class="language-java">Mono&lt;Stock&gt; stock = webClient.get().uri("/stock/{sku}", sku)
+        .retrieve()
+        .bodyToMono(Stock.class)
+        .timeout(Duration.ofSeconds(2))                       // per attempt
+        .retryWhen(Retry.backoff(3, Duration.ofMillis(100))   // 3 retries, exponential from 100 ms
+                .maxBackoff(Duration.ofSeconds(1))
+                .jitter(0.5)                                  // +/- 50 % (default 0.5)
+                .filter(ex -&gt; ex instanceof TimeoutException
+                           || ex instanceof WebClientResponseException.ServiceUnavailable
+                           || ex instanceof WebClientRequestException)   // connect/IO errors
+                .onRetryExhaustedThrow((spec, signal) -&gt; signal.failure()))
+        .timeout(Duration.ofSeconds(5))                       // overall, includes retries
+        .onErrorResume(ex -&gt; Mono.just(Stock.unknown(sku)));  // fallback</code></pre>
+<ul>
+<li><b>Order matters</b>: <code>timeout</code> before <code>retryWhen</code> = per-attempt timeout; after = total deadline. Use both.</li>
+<li>Remember: <code>Mono</code> is lazy. <code>retryWhen</code> re-subscribes, which re-sends the HTTP request. A <code>Mono</code> made with <code>Mono.just(callNow())</code> would not re-run the call; use <code>Mono.fromCallable</code> or <code>Mono.defer</code>.</li>
+<li>Resilience4j has Reactor operators: <code>.transformDeferred(CircuitBreakerOperator.of(cb))</code>, <code>RetryOperator</code>, <code>BulkheadOperator</code>, <code>RateLimiterOperator</code> (module <code>resilience4j-reactor</code>). Its annotations also work on methods returning <code>Mono</code>/<code>Flux</code>.</li>
+</ul>
+
+<h2 id="spring-cloud-cb">Spring Cloud CircuitBreaker abstraction <span class="lvl l3">Deep dive</span></h2>
+<p>Spring Cloud CircuitBreaker is a thin API over an implementation (Resilience4j or Spring Retry), so your code depends on Spring's interface, not the library. Useful mainly if you want to switch implementations or configure breakers in Java; for most apps, Resilience4j annotations are simpler.</p>
+<pre><code class="language-java">// dependency: spring-cloud-starter-circuitbreaker-resilience4j (or -reactor-resilience4j)
+@Service
+class PriceService {
+    private final CircuitBreakerFactory&lt;?, ?&gt; cbFactory;
+    private final RestClient client;
+
+    Price price(String sku) {
+        return cbFactory.create("pricing").run(
+                () -&gt; client.get().uri("/price/{sku}", sku).retrieve().body(Price.class),
+                throwable -&gt; Price.lastKnown(sku));                // fallback
+    }
+}</code></pre>
+<p>The reactive variant is <code>ReactiveCircuitBreakerFactory</code>: <code>factory.create("pricing").run(mono, t -&gt; Mono.just(fallback))</code>. Spring Cloud OpenFeign can wrap every client in a breaker with <code>spring.cloud.openfeign.circuitbreaker.enabled=true</code>.</p>
+
+<h2 id="testing">Testing resilience <span class="lvl l3">Deep dive</span></h2>
+<p>Resilience config that was never tested is a guess. Test that timeouts actually fire, that retries happen the expected number of times, and that the breaker opens. See also <a href="spring-testing.html">Spring testing</a>.</p>
+<h3>WireMock: fake a misbehaving HTTP dependency</h3>
+<pre><code class="language-java">@SpringBootTest
+@EnableWireMock(@ConfigureWireMock(baseUrlProperties = "inventory.url"))   // wiremock-spring-boot
+class InventoryResilienceTest {
+
+    @Autowired InventoryGateway gateway;
+    @Autowired CircuitBreakerRegistry registry;
+
+    @Test
+    void slowResponseTimesOutAndFallsBack() {
+        stubFor(get(urlPathMatching("/stock/.*"))
+                .willReturn(ok().withFixedDelay(5_000)));            // longer than the 3 s read timeout
+        assertThat(gateway.stock("A1").known()).isFalse();
+    }
+
+    @Test
+    void connectionResetIsRetried() {
+        stubFor(get("/stock/A1").inScenario("flaky").whenScenarioStateIs(STARTED)
+                .willReturn(aResponse().withFault(Fault.CONNECTION_RESET_BY_PEER))
+                .willSetStateTo("ok"));
+        stubFor(get("/stock/A1").inScenario("flaky").whenScenarioStateIs("ok")
+                .willReturn(okJson("{\"sku\":\"A1\",\"qty\":3}")));
+        assertThat(gateway.stock("A1").qty()).isEqualTo(3);
+        verify(2, getRequestedFor(urlEqualTo("/stock/A1")));       // 1 failure + 1 retry
+    }
+}</code></pre>
+<p>Other WireMock faults: <code>Fault.EMPTY_RESPONSE</code>, <code>MALFORMED_RESPONSE_CHUNK</code>, <code>RANDOM_DATA_THEN_CLOSE</code>; <code>withChunkedDribbleDelay(n, ms)</code> drips the body slowly (tests total vs read timeout); <code>withStatus(429).withHeader("Retry-After","2")</code>.</p>
+<h3>Toxiproxy: faults at the TCP level (DB, Redis, Kafka)</h3>
+<p>Toxiproxy is a TCP proxy you put between your app and a real dependency (in Testcontainers), then add "toxics": latency, bandwidth limit, connection cut, timeout.</p>
+<pre class="mermaid">flowchart LR
+  APP[app under test] --> TP["Toxiproxy (latency, cut, timeout)"]
+  TP --> PG[("PostgreSQL container")]</pre>
+<pre><code class="language-java">@Testcontainers
+class DbTimeoutTest {
+    static Network net = Network.newNetwork();
+    @Container static PostgreSQLContainer&lt;?&gt; pg = new PostgreSQLContainer&lt;&gt;("postgres:17")
+            .withNetwork(net).withNetworkAliases("pg");
+    @Container static ToxiproxyContainer toxi = new ToxiproxyContainer("ghcr.io/shopify/toxiproxy:2.9.0")
+            .withNetwork(net);
+
+    @Test
+    void queryTimesOutWhenDbIsSlow() throws Exception {
+        var client = new ToxiproxyClient(toxi.getHost(), toxi.getControlPort());
+        Proxy proxy = client.createProxy("pg", "0.0.0.0:8666", "pg:5432");
+        // DataSource points at toxi.getHost() : toxi.getMappedPort(8666)
+        proxy.toxics().latency("slow", ToxicDirection.DOWNSTREAM, 6_000);
+        assertThatThrownBy(() -&gt; repo.findAll()).isInstanceOf(DataAccessException.class);
+    }
+}</code></pre>
+<p>Also useful: unit-test Resilience4j configs directly (build a <code>CircuitBreaker</code>, call <code>onError</code>/<code>onSuccess</code>, assert state), and run load tests (Gatling, k6) with a fault injected to see real behaviour under concurrency.</p>
+
+<h2 id="cheatsheet">Cheat sheet and interview questions <span class="lvl l3">Deep dive</span></h2>
+<table>
+<tr><th>Problem</th><th>Tool</th></tr>
+<tr><td>Calls hang</td><td>Connect + read timeouts, total deadline</td></tr>
+<tr><td>Transient blips</td><td>Retry with exponential backoff + jitter, only for idempotent ops</td></tr>
+<tr><td>Dependency down for minutes</td><td>Circuit breaker + fallback</td></tr>
+<tr><td>One slow dependency eats all threads</td><td>Bulkhead / <code>@ConcurrencyLimit</code></td></tr>
+<tr><td>Partner quota</td><td>Client-side RateLimiter</td></tr>
+<tr><td>Abusive / buggy clients</td><td>Server-side rate limiting (Bucket4j, gateway), 429</td></tr>
+<tr><td>Overload</td><td>Load shedding, bounded queues, backpressure</td></tr>
+<tr><td>Duplicate POSTs / messages</td><td>Idempotency keys, dedup table, unique constraints</td></tr>
+</table>
+<details class="qa"><summary><span class="qn">Q1</span>Why is a slow dependency more dangerous than a dead one?</summary><div class="ans">A dead one fails fast (connection refused), freeing the caller immediately. A slow one keeps the caller's thread, connection and memory busy for the whole wait. With 200 threads and 10 s waits, 20 requests/s already exhaust the pool, and the service stops answering even unrelated endpoints: a cascading failure. Timeouts, bulkheads and circuit breakers that count slow calls fix it.</div></details>
+<details class="qa"><summary><span class="qn">Q2</span>Explain the circuit breaker states.</summary><div class="ans">CLOSED: calls pass and are recorded in a sliding window (count- or time-based). When the failure rate or slow-call rate exceeds the threshold (after a minimum number of calls) it goes OPEN: calls are rejected immediately with <code>CallNotPermittedException</code>/fallback. After <code>waitDurationInOpenState</code> it goes HALF_OPEN and lets a few trial calls through; if they succeed it closes, otherwise it opens again.</div></details>
+<details class="qa"><summary><span class="qn">Q3</span>Why add jitter to exponential backoff?</summary><div class="ans">Clients that failed at the same moment would otherwise retry at the same moments (100, 200, 400 ms), producing synchronized load spikes that can knock the recovering service over again. Randomizing the delay (full jitter: random between 0 and the exponential cap) spreads retries evenly. AWS measured that it reduces both total calls and completion time.</div></details>
+<details class="qa"><summary><span class="qn">Q4</span>How do you make a POST endpoint safe to retry?</summary><div class="ans">Require an <code>Idempotency-Key</code> header. Atomically claim the key (unique constraint / <code>INSERT ... ON CONFLICT DO NOTHING</code> or Redis <code>SET NX</code>) together with a hash of the request. First request does the work and stores the response; repeats with the same key and body get the stored response; same key with a different body gets 422; a concurrent in-progress duplicate gets 409. Keys are scoped per client and expire after ~24 h. Back it with business unique constraints.</div></details>
+<details class="qa"><summary><span class="qn">Q5</span>Semaphore bulkhead vs thread-pool bulkhead?</summary><div class="ans">Semaphore: a counter of concurrent calls, runs on the caller's thread, cheap, works with any return type, cannot interrupt the call. Thread pool: runs calls on a separate bounded pool with a queue, requires <code>CompletableFuture</code>, allows a TimeLimiter to give up on the call, but costs threads and loses ThreadLocal context. With virtual threads, prefer semaphores (or Spring 7's <code>@ConcurrencyLimit</code>).</div></details>
+
+<h2 id="sources">Sources and further reading</h2>
+<ul class="sources">
+<li><a href="https://docs.spring.io/spring-framework/reference/core/resilience.html">Spring Framework reference: Resilience Features (@Retryable, @ConcurrencyLimit, RetryTemplate)</a></li>
+<li><a href="https://resilience4j.readme.io/docs/getting-started-3">Resilience4j: Getting started with Spring Boot (aspect order, config)</a></li>
+<li><a href="https://resilience4j.readme.io/docs/circuitbreaker">Resilience4j: CircuitBreaker</a>, <a href="https://resilience4j.readme.io/docs/retry">Retry</a>, <a href="https://resilience4j.readme.io/docs/bulkhead">Bulkhead</a>, <a href="https://resilience4j.readme.io/docs/ratelimiter">RateLimiter</a></li>
+<li><a href="https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/">AWS Builders' Library: Timeouts, retries, and backoff with jitter</a></li>
+<li><a href="https://aws.amazon.com/builders-library/using-load-shedding-to-avoid-overload/">AWS Builders' Library: Using load shedding to avoid overload</a></li>
+<li><a href="https://aws.amazon.com/builders-library/making-retries-safe-with-idempotent-APIs/">AWS Builders' Library: Making retries safe with idempotent APIs</a></li>
+<li><a href="https://martinfowler.com/bliki/CircuitBreaker.html">Martin Fowler: CircuitBreaker</a></li>
+<li><a href="https://docs.stripe.com/api/idempotent_requests">Stripe API: Idempotent requests</a></li>
+<li><a href="https://www.rfc-editor.org/rfc/rfc9110#name-idempotent-methods">RFC 9110: HTTP Semantics, idempotent methods</a></li>
+<li><a href="https://docs.spring.io/spring-cloud-circuitbreaker/reference/">Spring Cloud CircuitBreaker reference</a></li>
+<li><a href="https://projectreactor.io/docs/core/release/reference/">Project Reactor reference (retryWhen, timeout)</a></li>
+<li><a href="https://www.baeldung.com/spring-boot-resilience4j">Baeldung: Guide to Resilience4j with Spring Boot</a></li>
+<li><a href="https://www.baeldung.com/spring-bucket4j">Baeldung: Rate limiting a Spring API using Bucket4j</a></li>
+<li><a href="https://java.testcontainers.org/modules/toxiproxy/">Testcontainers: Toxiproxy module</a>, <a href="https://wiremock.org/docs/simulating-faults/">WireMock: Simulating faults</a></li>
+<li><a href="https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/">Kubernetes: liveness, readiness and startup probes</a></li>
+</ul>
+</main>
+</body>
+</html>

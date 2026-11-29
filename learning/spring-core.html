@@ -1,0 +1,695 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spring Core in Depth</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"></script>
+<script src="assets/site.js"></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs></svg>
+<main>
+<h1>Spring container, beans and configuration in depth</h1>
+<p class="lead">What really happens inside the <code>ApplicationContext</code>: how beans are found, created, wrapped in proxies and destroyed, how auto-configuration decides what to create, how configuration is resolved, and how <code>@Transactional</code>, <code>@Async</code> and events work under the hood. Builds on <a href="spring-basics.html">Spring Boot basics</a>; covers Spring Boot 3.5 and 4.x (Spring Framework 6.2 and 7).</p>
+<div class="tldr"><b>In 30 seconds</b><ul>
+<li>At startup Spring first collects <b>recipes</b> (BeanDefinitions), lets post-processors edit the recipes, then <b>cooks</b> the beans and lets other post-processors wrap them (proxies).</li>
+<li>A bean goes through: constructor, injection, Aware callbacks, <code>@PostConstruct</code>, proxy wrapping, use, <code>@PreDestroy</code>.</li>
+<li>Auto-configuration is just a list of <code>@Configuration</code> classes guarded by <code>@Conditional</code> rules ("only if this class is on the classpath and you didn't define your own bean"). Run with <code>--debug</code> to see why each one did or did not apply.</li>
+<li>Configuration values come from a fixed priority order: command line beats environment variables beats <code>application.yml</code>. Bind them to records with <code>@ConfigurationProperties</code>.</li>
+<li><code>@Transactional</code>, <code>@Async</code>, <code>@Cacheable</code>, <code>@Retryable</code> all work through proxies, so they do nothing on <code>this.method()</code> calls.</li>
+<li>Boot 4 (Nov 2025): modular starters, JSpecify null-safety, built-in API versioning, <code>@Retryable</code>/<code>@ConcurrencyLimit</code> in the core framework, Jackson 3.</li>
+</ul></div>
+
+<h2 id="vocab"><span class="lvl l1">Basics</span> Vocabulary: container, BeanDefinition, bean</h2>
+<p>Think of Spring as a restaurant kitchen. A <b>BeanDefinition</b> is a recipe ("class <code>OrderService</code>, singleton, needs an <code>OrderRepository</code>"). The <b>container</b> is the kitchen that reads all recipes and cooks them. A <b>bean</b> is the finished dish: an object created and managed by the container.</p>
+<table>
+<tr><th>Term</th><th>Meaning</th></tr>
+<tr><td><b>IoC</b> (Inversion of Control)</td><td>The container creates and wires objects instead of your code calling <code>new</code>. See <a href="spring-basics.html">basics</a>.</td></tr>
+<tr><td><b>DI</b> (Dependency Injection)</td><td>The way IoC hands dependencies in: constructor (preferred), setter, or field.</td></tr>
+<tr><td><code>BeanFactory</code></td><td>The low-level container interface: <code>getBean()</code>, creates beans lazily.</td></tr>
+<tr><td><code>ApplicationContext</code></td><td>A <code>BeanFactory</code> plus events, i18n (internationalization) messages, resource loading, environment/profiles, and eager creation of singletons at startup. In Boot you always have one.</td></tr>
+<tr><td><code>BeanDefinition</code></td><td>Metadata about a bean: class, scope, constructor arguments, lazy or not, init/destroy methods, primary or not.</td></tr>
+<tr><td><code>Environment</code></td><td>Holds active profiles and all property sources (files, env vars, command line).</td></tr>
+<tr><td><b>AOP</b> (Aspect-Oriented Programming)</td><td>Adding behaviour (transactions, security, caching) around methods without touching them, done with proxies.</td></tr>
+</table>
+
+<h2 id="startup"><span class="lvl l1">Basics</span> What the ApplicationContext does at startup</h2>
+<p>Startup has two big phases: first <b>read and edit all recipes</b>, only then <b>create the objects</b>. This is why a <code>BeanFactoryPostProcessor</code> can change a bean's class or properties before any bean exists. <a href="spring-basics.html">Basics</a> has the short version; this is the detailed one.</p>
+<pre class="mermaid">
+flowchart TB
+  A["SpringApplication.run()"] --> B["Prepare Environment: profiles, property sources"]
+  B --> C["Create ApplicationContext (servlet or reactive)"]
+  C --> D["Register main class as a BeanDefinition"]
+  subgraph P1["Phase 1: recipes only"]
+    D --> E["ConfigurationClassPostProcessor: parse @Configuration, @ComponentScan, @Import, @Bean"]
+    E --> F["Auto-configuration imports evaluated with @Conditional"]
+    F --> G["Other BeanFactoryPostProcessors: resolve placeholders etc."]
+  end
+  subgraph P2["Phase 2: objects"]
+    G --> H["Register BeanPostProcessors (they are beans too, created first)"]
+    H --> I["Instantiate all non-lazy singletons in dependency order"]
+    I --> J["Each bean passes through BeanPostProcessors: injection, @PostConstruct, proxies"]
+  end
+  J --> K["Start embedded web server (SmartLifecycle)"]
+  K --> L["ApplicationReadyEvent"]
+</pre>
+<h3>The two kinds of post-processor</h3>
+<div class="grid2">
+<div class="card"><h4>BeanFactoryPostProcessor (BFPP)</h4>
+<p>Runs <b>once</b>, after all BeanDefinitions are loaded and <b>before any normal bean is created</b>. Works on recipes.</p>
+<ul>
+<li><code>ConfigurationClassPostProcessor</code>: the most important one. Parses <code>@Configuration</code>, runs component scanning, processes <code>@Import</code> and auto-configuration. It is a <code>BeanDefinitionRegistryPostProcessor</code> (a BFPP that may add new definitions).</li>
+<li><code>PropertySourcesPlaceholderConfigurer</code>: resolves <code>${...}</code> in definitions.</li>
+</ul></div>
+<div class="card"><h4>BeanPostProcessor (BPP)</h4>
+<p>Runs for <b>every bean instance</b>, before and after its init callbacks. Works on objects and may return a different object (a proxy).</p>
+<ul>
+<li><code>AutowiredAnnotationBeanPostProcessor</code>: field/setter <code>@Autowired</code>, <code>@Value</code>.</li>
+<li><code>CommonAnnotationBeanPostProcessor</code>: <code>@PostConstruct</code>, <code>@PreDestroy</code>, <code>@Resource</code>.</li>
+<li><code>AnnotationAwareAspectJAutoProxyCreator</code>: wraps beans that need <code>@Transactional</code>, <code>@Cacheable</code>, aspects, in proxies.</li>
+<li><code>AsyncAnnotationBeanPostProcessor</code>: proxies for <code>@Async</code>.</li>
+</ul></div>
+</div>
+<pre><code class="language-java">// A BeanPostProcessor that logs slow-to-init beans: runs for every bean in the context.
+@Component
+class TimingBpp implements BeanPostProcessor {
+    private final Map&lt;String, Long&gt; start = new ConcurrentHashMap&lt;&gt;();
+
+    @Override
+    public Object postProcessBeforeInitialization(Object bean, String name) {
+        start.put(name, System.nanoTime());
+        return bean;                          // must return the bean (or a replacement)
+    }
+
+    @Override
+    public Object postProcessAfterInitialization(Object bean, String name) {
+        long ms = (System.nanoTime() - start.getOrDefault(name, System.nanoTime())) / 1_000_000;
+        if (ms &gt; 100) System.out.println(name + " init took " + ms + " ms");
+        return bean;                          // returning a proxy here is how AOP works
+    }
+}</code></pre>
+<div class="callout warn"><b class="t">BPPs and BFPPs are created early</b>
+Declare a <code>BeanFactoryPostProcessor</code> <code>@Bean</code> method as <code>static</code>, otherwise its whole <code>@Configuration</code> class is created too early and Spring warns. Beans that a BPP depends on are created before the BPP itself is ready, so they may <b>miss</b> proxying ("Bean X is not eligible for getting processed by all BeanPostProcessors" in the log).</div>
+
+<h3>Component scanning in detail</h3>
+<p><code>@SpringBootApplication</code> includes <code>@ComponentScan</code> on its own package. Scanning reads class files (with ASM, a bytecode reader, without loading the classes), finds classes annotated with <code>@Component</code> or any annotation that is meta-annotated with it (<code>@Service</code>, <code>@Repository</code>, <code>@Controller</code>, <code>@Configuration</code>), and registers a BeanDefinition for each. Classes outside the main package are not found: either move them, add <code>@Import</code>, or set <code>scanBasePackages</code>.</p>
+
+<h2 id="lifecycle"><span class="lvl l1">Basics</span> Bean lifecycle</h2>
+<p>A bean is born (constructor), gets its tools (injection), learns where it lives (Aware), gets ready (<code>@PostConstruct</code>), may be wrapped (proxy), works, then cleans up (<code>@PreDestroy</code>).</p>
+<pre class="mermaid">
+flowchart TB
+  A["1. Instantiate: constructor (constructor injection happens here)"] --> B["2. Populate: field and setter injection"]
+  B --> C["3. Aware callbacks: BeanNameAware, BeanFactoryAware, ApplicationContextAware"]
+  C --> D["4. BPP postProcessBeforeInitialization (runs @PostConstruct)"]
+  D --> E["5. InitializingBean.afterPropertiesSet()"]
+  E --> F["6. Custom init method (@Bean initMethod)"]
+  F --> G["7. BPP postProcessAfterInitialization (proxy created here)"]
+  G --> H["8. Bean in use"]
+  H --> I["9. After all singletons: SmartInitializingSingleton, SmartLifecycle.start()"]
+  I --> J["10. Shutdown: @PreDestroy, DisposableBean.destroy(), destroyMethod"]
+</pre>
+<pre><code class="language-java">@Component
+class PriceCache implements InitializingBean, DisposableBean, BeanNameAware {
+    private final PriceRepository repo;
+    private Map&lt;String, BigDecimal&gt; cache;
+
+    PriceCache(PriceRepository repo) { this.repo = repo; }            // 1
+    @Override public void setBeanName(String name) { /* "priceCache" */ } // 3
+    @PostConstruct void warmUp() { cache = repo.loadAll(); }          // 4  (preferred style)
+    @Override public void afterPropertiesSet() { }                    // 5  (couples you to Spring)
+    @PreDestroy void flush() { cache.clear(); }                       // 10 (preferred style)
+    @Override public void destroy() { }                               // 10
+}</code></pre>
+<div class="callout"><b class="t">Which callback to use?</b>
+Prefer <code>@PostConstruct</code>/<code>@PreDestroy</code> (from <code>jakarta.annotation</code>) or <code>@Bean(initMethod=..., destroyMethod=...)</code> for third-party classes. For work that needs the <b>whole</b> app ready (warming caches with other beans, starting consumers) listen for <code>ApplicationReadyEvent</code> instead; <code>@PostConstruct</code> runs while the context is still starting. Prototype beans never get destroy callbacks: Spring forgets them after handing them out.</div>
+<div class="callout warn"><b class="t">The proxy exists only after step 7</b>
+Inside <code>@PostConstruct</code> you are the raw object. Calling your own <code>@Transactional</code> method from there runs <b>without a transaction</b>.</div>
+
+<h2 id="scopes"><span class="lvl l1">Basics</span> Scopes</h2>
+<p>A scope answers "how many instances and for how long?". Singleton = one per container, shared by all threads (see <a href="spring-basics.html#singletons">why that matters</a>).</p>
+<table>
+<tr><th>Scope</th><th>Instances</th><th>Typical use</th><th>Annotation</th></tr>
+<tr><td><code>singleton</code> (default)</td><td>One per <code>ApplicationContext</code></td><td>Services, repositories, controllers (stateless)</td><td>none</td></tr>
+<tr><td><code>prototype</code></td><td>New one each time it is requested from the container</td><td>Stateful helpers, builders</td><td><code>@Scope("prototype")</code></td></tr>
+<tr><td><code>request</code></td><td>One per HTTP request</td><td>Per-request context (user info, correlation id)</td><td><code>@RequestScope</code></td></tr>
+<tr><td><code>session</code></td><td>One per HTTP session</td><td>Shopping cart in server-rendered apps</td><td><code>@SessionScope</code></td></tr>
+<tr><td><code>application</code></td><td>One per <code>ServletContext</code></td><td>Rare; like singleton but shared across contexts in one web app</td><td><code>@ApplicationScope</code></td></tr>
+<tr><td><code>websocket</code></td><td>One per WebSocket session</td><td>STOMP (Simple Text Oriented Messaging Protocol) sessions</td><td><code>@Scope("websocket")</code></td></tr>
+</table>
+<h3>The prototype-in-singleton problem</h3>
+<p>A singleton is created once, so its constructor runs once, so a prototype injected into it is resolved <b>once</b>. You end up with a single "prototype" forever.</p>
+<pre class="mermaid">
+sequenceDiagram
+  participant C as Container
+  participant S as ReportService (singleton)
+  participant P as ReportBuilder (prototype)
+  C->>P: create ReportBuilder 1
+  C->>S: new ReportService(builder 1)
+  Note over S: request A uses builder 1
+  Note over S: request B uses builder 1 again (shared state!)
+</pre>
+<div class="grid2">
+<div class="callout bad"><b class="t">Wrong</b>
+<pre><code class="language-java">@Service
+class ReportService {
+    private final ReportBuilder builder;     // resolved once
+    ReportService(ReportBuilder b) { builder = b; }
+    Report build() { return builder.reset().add(...).build(); } // shared!
+}</code></pre></div>
+<div class="callout ok"><b class="t">Right: ask the container each time</b>
+<pre><code class="language-java">@Service
+class ReportService {
+    private final ObjectProvider&lt;ReportBuilder&gt; builders;
+    ReportService(ObjectProvider&lt;ReportBuilder&gt; b) { builders = b; }
+    Report build() {
+        return builders.getObject().add(...).build(); // fresh one
+    }
+}</code></pre></div>
+</div>
+<p>Alternatives: an abstract <code>@Lookup</code> method (Spring overrides it with CGLIB), <code>jakarta.inject.Provider&lt;T&gt;</code>, or a <b>scoped proxy</b>. Request and session beans injected into singletons use scoped proxies automatically (<code>@RequestScope</code> sets <code>proxyMode = TARGET_CLASS</code>): the singleton holds a proxy that looks up the real bean for the current request on every call. <code>ObjectProvider</code> is also handy for optional beans: <code>getIfAvailable()</code>, <code>ifAvailable(...)</code>, <code>orderedStream()</code>.</p>
+
+<h2 id="config-classes"><span class="lvl l1">Basics</span> @Configuration vs @Component, and @Bean</h2>
+<p>Both can hold <code>@Bean</code> methods. The difference: a <code>@Configuration</code> class is subclassed with CGLIB (a bytecode generation library) so that calling one <code>@Bean</code> method from another returns the <b>same singleton</b> instead of a new object.</p>
+<pre><code class="language-java">@Configuration                       // "full" mode: class is CGLIB-proxied
+class DbConfig {
+    @Bean DataSource dataSource() { return new HikariDataSource(); }
+
+    @Bean JdbcTemplate jdbcTemplate() {
+        return new JdbcTemplate(dataSource());   // intercepted: returns the existing singleton
+    }
+}
+
+@Configuration(proxyBeanMethods = false)   // "lite" mode: no CGLIB, faster startup, AOT-friendly
+class DbConfigLite {
+    @Bean DataSource dataSource() { return new HikariDataSource(); }
+
+    @Bean JdbcTemplate jdbcTemplate(DataSource ds) {  // take it as a parameter instead
+        return new JdbcTemplate(ds);
+    }
+}</code></pre>
+<table>
+<tr><th></th><th>Full mode <code>@Configuration</code></th><th>Lite mode (<code>proxyBeanMethods=false</code>, or <code>@Bean</code> in a <code>@Component</code>)</th></tr>
+<tr><td>CGLIB subclass</td><td>Yes</td><td>No</td></tr>
+<tr><td>Calling <code>dataSource()</code> inside the class</td><td>Returns the singleton</td><td>Plain Java call: creates a <b>second</b> object</td></tr>
+<tr><td>Class or <code>@Bean</code> methods may be <code>final</code></td><td>No</td><td>Yes</td></tr>
+<tr><td>Used by</td><td>Your app config (habit)</td><td>All Spring Boot auto-configurations</td></tr>
+</table>
+<div class="callout ok"><b class="t">Rule of thumb</b>
+Inject dependencies as <code>@Bean</code> method parameters. Then the mode doesn't matter and you can use <code>proxyBeanMethods = false</code> everywhere.</div>
+<h3>Useful @Bean attributes</h3>
+<ul>
+<li><code>@Bean(name = "ordersDs")</code>, <code>initMethod</code>, <code>destroyMethod</code> (Spring infers <code>close()</code>/<code>shutdown()</code> automatically).</li>
+<li><code>@Bean(defaultCandidate = false)</code> (Framework 6.2): the bean exists but is not injected by type unless asked for by <code>@Qualifier</code>.</li>
+<li><code>@Bean(autowireCandidate = false)</code>: never injected by type.</li>
+<li><code>@Lazy</code>: create on first use instead of at startup. Boot can make all beans lazy with <code>spring.main.lazy-initialization=true</code> (faster start, but errors show up later).</li>
+<li><code>@Order</code> / <code>Ordered</code>: order of beans in an injected <code>List&lt;T&gt;</code>.</li>
+</ul>
+
+<h2 id="choose"><span class="lvl l2">How it works</span> Choosing between beans: @Primary, @Qualifier, collections</h2>
+<p>When two beans fit a constructor parameter, Spring needs a tie-breaker, or it fails with <code>NoUniqueBeanDefinitionException</code>.</p>
+<pre class="mermaid">
+flowchart TB
+  A["Parameter of type PaymentClient"] --> B{"Exactly one candidate?"}
+  B -- yes --> OK["Inject it"]
+  B -- no --> C{"@Qualifier on the parameter?"}
+  C -- yes --> Q["Bean with that qualifier or name"]
+  C -- no --> D{"One candidate marked @Primary?"}
+  D -- yes --> P["Inject the primary one"]
+  D -- no --> E{"Parameter name equals a bean name?"}
+  E -- yes --> N["Inject by name"]
+  E -- no --> X["NoUniqueBeanDefinitionException"]
+</pre>
+<pre><code class="language-java">@Bean @Primary PaymentClient stripe() { ... }
+@Bean @Qualifier("fallback") PaymentClient adyen() { ... }
+
+@Service
+class Checkout {
+    Checkout(PaymentClient main,                                  // stripe (@Primary)
+             @Qualifier("fallback") PaymentClient backup,         // adyen
+             List&lt;PaymentClient&gt; all,                             // both, ordered by @Order
+             Map&lt;String, PaymentClient&gt; byName) { ... }           // {"stripe": ..., "adyen": ...}
+}</code></pre>
+<p>Framework 6.2 added <code>@Fallback</code>: the opposite of <code>@Primary</code>, used only if no other candidate exists. Since Boot 2.1, two beans with the same name are an error (<code>spring.main.allow-bean-definition-overriding=false</code>), and since Boot 2.6 circular references are an error too (<code>spring.main.allow-circular-references=false</code>). Fix cycles by redesigning, not by re-enabling them.</p>
+
+<h2 id="conditional"><span class="lvl l2">How it works</span> @Conditional and @Profile</h2>
+<p>A condition is a yes/no question asked during phase 1: "should this BeanDefinition be registered at all?". If no, the bean never exists.</p>
+<table>
+<tr><th>Annotation</th><th>Registers the bean when…</th></tr>
+<tr><td><code>@Profile("prod")</code>, <code>@Profile("!test")</code></td><td>the profile is (not) active. Framework core.</td></tr>
+<tr><td><code>@Conditional(MyCondition.class)</code></td><td>your <code>Condition.matches()</code> returns true. Framework core; all others build on it.</td></tr>
+<tr><td><code>@ConditionalOnClass</code> / <code>OnMissingClass</code></td><td>a class is (not) on the classpath.</td></tr>
+<tr><td><code>@ConditionalOnBean</code> / <code>OnMissingBean</code></td><td>a bean of that type does (not) already exist.</td></tr>
+<tr><td><code>@ConditionalOnProperty(name="feature.x.enabled", havingValue="true")</code></td><td>a property has a value.</td></tr>
+<tr><td><code>@ConditionalOnBooleanProperty("feature.x.enabled")</code></td><td>shorter form for boolean flags (Boot 3.5).</td></tr>
+<tr><td><code>@ConditionalOnWebApplication(type = SERVLET)</code></td><td>it is a servlet (or reactive) web app.</td></tr>
+<tr><td><code>@ConditionalOnResource</code>, <code>OnExpression</code>, <code>OnJava</code>, <code>OnThreading(VIRTUAL)</code>, <code>OnCloudPlatform</code></td><td>a resource exists, a SpEL (Spring Expression Language) expression is true, a Java version, virtual threads on (Boot 3.2), running on Kubernetes etc.</td></tr>
+</table>
+<div class="callout warn"><b class="t">OnBean / OnMissingBean depend on order</b>
+They only see beans registered <b>so far</b>. They are reliable in auto-configuration classes (which run after your own config) but not in your regular <code>@Configuration</code> classes.</div>
+
+<h2 id="autoconfig"><span class="lvl l2">How it works</span> How auto-configuration works</h2>
+<p>Auto-configuration is "a cookbook of default recipes, each with a note: only cook this if the ingredients exist and the customer didn't bring their own". The recipes are ordinary <code>@Configuration</code> classes shipped in Boot's jars.</p>
+<pre class="mermaid">
+flowchart LR
+  A["@SpringBootApplication includes @EnableAutoConfiguration"] --> B["AutoConfigurationImportSelector"]
+  B --> C["Read every META-INF/spring/...AutoConfiguration.imports on the classpath"]
+  C --> D["Sort by @AutoConfiguration(before, after)"]
+  D --> E{"@ConditionalOnClass etc. match?"}
+  E -- no --> F["Skipped, listed in report as negative match"]
+  E -- yes --> G["Its @Bean methods are registered, each with its own conditions"]
+</pre>
+<p>The list lives in <code>META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports</code> (one class name per line; since Boot 2.7, the old <code>spring.factories</code> key was removed in 3.0). A simplified real-world example:</p>
+<pre><code class="language-java">@AutoConfiguration(after = DataSourceAutoConfiguration.class)
+@ConditionalOnClass(JdbcTemplate.class)                 // spring-jdbc on classpath?
+@ConditionalOnSingleCandidate(DataSource.class)         // exactly one DataSource?
+@EnableConfigurationProperties(JdbcProperties.class)    // binds spring.jdbc.template.*
+public class JdbcTemplateAutoConfiguration {
+
+    @Bean
+    @ConditionalOnMissingBean(JdbcOperations.class)     // you defined your own? then back off
+    JdbcTemplate jdbcTemplate(DataSource ds, JdbcProperties props) {
+        JdbcTemplate t = new JdbcTemplate(ds);
+        t.setFetchSize(props.getTemplate().getFetchSize());
+        return t;
+    }
+}</code></pre>
+<h3>Debugging: why is (or isn't) this bean here?</h3>
+<pre><code class="language-bash">java -jar app.jar --debug          # or debug=true in application.properties
+# prints the CONDITIONS EVALUATION REPORT:
+#   Positive matches:  JdbcTemplateAutoConfiguration matched: @ConditionalOnClass found 'JdbcTemplate'
+#   Negative matches:  MongoAutoConfiguration: did not match: required class 'MongoClient' not found
+# At runtime: GET /actuator/conditions  (Actuator), GET /actuator/beans</code></pre>
+<p>To switch one off: <code>@SpringBootApplication(exclude = DataSourceAutoConfiguration.class)</code> or <code>spring.autoconfigure.exclude=...</code>. To write your own starter: an <code>@AutoConfiguration</code> class, your <code>.imports</code> file, conditions on every bean, and an <code>ApplicationContextRunner</code> test (see <a href="spring-testing.html">testing</a>).</p>
+
+<h2 id="annotations"><span class="lvl l2">How it works</span> Annotations reference</h2>
+<p>A grouped map of the annotations you will meet. The <a href="spring-basics.html">basics page</a> has the short list; links lead to the page that explains each group.</p>
+<table>
+<tr><th>Group</th><th>Annotation</th><th>What it does</th></tr>
+<tr><td rowspan="5"><b>Stereotypes</b></td><td><code>@Component</code></td><td>Generic bean found by scanning.</td></tr>
+<tr><td><code>@Service</code></td><td>Business logic bean (marker only).</td></tr>
+<tr><td><code>@Repository</code></td><td>Data access bean; translates exceptions to <code>DataAccessException</code>.</td></tr>
+<tr><td><code>@Controller</code> / <code>@RestController</code></td><td>Web handler; Rest adds <code>@ResponseBody</code> (<a href="spring-web.html">web</a>).</td></tr>
+<tr><td><code>@Configuration</code></td><td>Holder of <code>@Bean</code> methods, CGLIB-proxied.</td></tr>
+<tr><td rowspan="7"><b>DI</b> (dependency injection)</td><td><code>@Autowired</code></td><td>Inject by type; optional on a single constructor.</td></tr>
+<tr><td><code>@Qualifier</code>, <code>@Primary</code>, <code>@Fallback</code></td><td>Choose among several candidates.</td></tr>
+<tr><td><code>@Value("${app.x:default}")</code></td><td>Inject one property or SpEL expression.</td></tr>
+<tr><td><code>@Lazy</code></td><td>Create on first use; on an injection point, inject a lazy proxy.</td></tr>
+<tr><td><code>@Scope</code>, <code>@RequestScope</code>, <code>@SessionScope</code></td><td>Bean scope.</td></tr>
+<tr><td><code>@Lookup</code></td><td>Method injection for prototypes.</td></tr>
+<tr><td><code>@PostConstruct</code> / <code>@PreDestroy</code></td><td>Lifecycle callbacks (<code>jakarta.annotation</code>).</td></tr>
+<tr><td rowspan="8"><b>Config</b></td><td><code>@SpringBootApplication</code></td><td><code>@SpringBootConfiguration</code> + <code>@EnableAutoConfiguration</code> + <code>@ComponentScan</code>.</td></tr>
+<tr><td><code>@Bean</code></td><td>Method's return value becomes a bean.</td></tr>
+<tr><td><code>@Import</code></td><td>Pull in other config classes or <code>ImportSelector</code>s.</td></tr>
+<tr><td><code>@ComponentScan</code></td><td>Where to look for components.</td></tr>
+<tr><td><code>@Profile</code>, <code>@Conditional*</code></td><td>Register only under conditions.</td></tr>
+<tr><td><code>@ConfigurationProperties</code>, <code>@ConfigurationPropertiesScan</code>, <code>@EnableConfigurationProperties</code></td><td>Type-safe config binding.</td></tr>
+<tr><td><code>@PropertySource</code></td><td>Add a <code>.properties</code> file to the Environment (not YAML).</td></tr>
+<tr><td><code>@AutoConfiguration</code></td><td>Marks an auto-configuration class.</td></tr>
+<tr><td rowspan="6"><b>Web</b></td><td><code>@RequestMapping</code>, <code>@GetMapping</code>, <code>@PostMapping</code>, <code>@PutMapping</code>, <code>@PatchMapping</code>, <code>@DeleteMapping</code></td><td>Map URL + HTTP method (+ <code>version</code> in Boot 4) to a method.</td></tr>
+<tr><td><code>@PathVariable</code>, <code>@RequestParam</code>, <code>@RequestHeader</code>, <code>@CookieValue</code>, <code>@RequestBody</code>, <code>@ModelAttribute</code></td><td>Bind request parts to parameters.</td></tr>
+<tr><td><code>@ResponseStatus</code>, <code>@ResponseBody</code></td><td>Status code; write return value as body.</td></tr>
+<tr><td><code>@ControllerAdvice</code> / <code>@RestControllerAdvice</code>, <code>@ExceptionHandler</code></td><td>Global error handling.</td></tr>
+<tr><td><code>@CrossOrigin</code></td><td>CORS (Cross-Origin Resource Sharing) rules.</td></tr>
+<tr><td><code>@HttpExchange</code>, <code>@GetExchange</code>, <code>@ImportHttpServices</code></td><td>Declarative HTTP clients (<code>@ImportHttpServices</code> since Framework 7).</td></tr>
+<tr><td rowspan="5"><b>Data</b></td><td><code>@Entity</code>, <code>@Id</code>, <code>@GeneratedValue</code>, <code>@Column</code>, <code>@OneToMany</code>…</td><td>JPA (Jakarta Persistence API) mapping (<a href="jpa-hibernate.html">JPA page</a>).</td></tr>
+<tr><td><code>@Query</code>, <code>@Modifying</code></td><td>Custom query on a Spring Data repository method.</td></tr>
+<tr><td><code>@EnableJpaRepositories</code>, <code>@EntityScan</code></td><td>Where repositories/entities are (only needed outside the main package).</td></tr>
+<tr><td><code>@Version</code></td><td>Optimistic locking column.</td></tr>
+<tr><td><code>@Cacheable</code>, <code>@CachePut</code>, <code>@CacheEvict</code>, <code>@EnableCaching</code></td><td>Cache abstraction (<a href="caching.html">caching</a>).</td></tr>
+<tr><td rowspan="3"><b>Transactions</b></td><td><code>@Transactional</code></td><td>Run in a transaction (<a href="#tx">below</a>).</td></tr>
+<tr><td><code>@EnableTransactionManagement</code></td><td>Turn on the proxy; Boot does it for you.</td></tr>
+<tr><td><code>@TransactionalEventListener</code></td><td>Event handler tied to commit/rollback.</td></tr>
+<tr><td rowspan="5"><b>Async and scheduling</b></td><td><code>@Async</code> + <code>@EnableAsync</code></td><td>Run on an executor thread.</td></tr>
+<tr><td><code>@Scheduled</code> + <code>@EnableScheduling</code></td><td>Cron, fixed rate, fixed delay jobs.</td></tr>
+<tr><td><code>@Retryable</code>, <code>@ConcurrencyLimit</code> + <code>@EnableResilientMethods</code></td><td>Retry and throttle (Framework 7 core).</td></tr>
+<tr><td><code>@EventListener</code></td><td>Handle application events, optionally <code>@Async</code>.</td></tr>
+<tr><td><code>@Order</code></td><td>Order of listeners, aspects, beans in lists.</td></tr>
+<tr><td rowspan="7"><b>Testing</b></td><td><code>@SpringBootTest</code></td><td>Full context (<a href="spring-testing.html">testing</a>).</td></tr>
+<tr><td><code>@WebMvcTest</code>, <code>@DataJpaTest</code>, <code>@JsonTest</code>, <code>@RestClientTest</code></td><td>Slice tests: only part of the context.</td></tr>
+<tr><td><code>@MockitoBean</code>, <code>@MockitoSpyBean</code></td><td>Replace a bean with a Mockito mock/spy (Framework 6.2+).</td></tr>
+<tr><td><code>@AutoConfigureMockMvc</code>, <code>@AutoConfigureRestTestClient</code></td><td>Add test clients to <code>@SpringBootTest</code>.</td></tr>
+<tr><td><code>@ServiceConnection</code></td><td>Wire a Testcontainers container to Boot properties.</td></tr>
+<tr><td><code>@DynamicPropertySource</code>, <code>@TestPropertySource</code></td><td>Override properties in tests.</td></tr>
+<tr><td><code>@DirtiesContext</code></td><td>Throw away the cached context (slow; avoid).</td></tr>
+<tr><td rowspan="4"><b>Validation</b></td><td><code>@Valid</code></td><td>Cascade validation into an object (<code>jakarta.validation</code>).</td></tr>
+<tr><td><code>@Validated</code></td><td>Spring variant: supports groups; on a class, enables method validation.</td></tr>
+<tr><td><code>@NotNull</code>, <code>@NotBlank</code>, <code>@Size</code>, <code>@Min</code>, <code>@Max</code>, <code>@Email</code>, <code>@Pattern</code>, <code>@Positive</code>, <code>@Past</code>, <code>@Future</code></td><td>Built-in constraints.</td></tr>
+<tr><td><code>@Constraint</code></td><td>Define your own constraint annotation.</td></tr>
+</table>
+
+<h2 id="external-config"><span class="lvl l2">How it works</span> Externalized configuration</h2>
+<p>Same jar, different settings per environment. Spring merges many <b>property sources</b> into one <code>Environment</code>; when a key appears twice, the source higher in the list wins.</p>
+<pre class="mermaid">
+flowchart TB
+  A["1. Test properties: @TestPropertySource, @DynamicPropertySource, @SpringBootTest(properties)"] --> B["2. Command line: --server.port=9000"]
+  B --> C["3. SPRING_APPLICATION_JSON"]
+  C --> D["4. Java system properties: -Dserver.port=9000"]
+  D --> E["5. OS environment variables: SERVER_PORT=9000"]
+  E --> F["6. application-PROFILE.yml outside the jar, then inside"]
+  F --> G["7. application.yml outside the jar (./config/, ./), then inside (classpath)"]
+  G --> H["8. @PropertySource on @Configuration classes"]
+  H --> I["9. Default properties (SpringApplication.setDefaultProperties)"]
+</pre>
+<p>Higher wins. Simplified from the official list of 15+ sources. Practical consequence: put defaults in <code>application.yml</code>, override per environment with environment variables (Kubernetes ConfigMaps/Secrets) and never rebuild.</p>
+<h3>Profiles</h3>
+<ul>
+<li>Activate: <code>SPRING_PROFILES_ACTIVE=prod,eu</code> or <code>--spring.profiles.active=prod</code>.</li>
+<li>Profile files: <code>application-prod.yml</code>, or a <code>---</code> document with <code>spring.config.activate.on-profile: prod</code> (see <a href="spring-basics.html#config">basics</a>).</li>
+<li>Profile groups: <code>spring.profiles.group.prod: proddb,prodmq</code> activates several at once.</li>
+<li><code>spring.profiles.default</code> applies when none is set. Avoid business logic per profile; prefer properties.</li>
+</ul>
+<h3>@ConfigurationProperties with records and validation</h3>
+<pre><code class="language-java">@ConfigurationProperties(prefix = "shop.payment")
+@Validated                                             // run Bean Validation at startup
+public record PaymentProperties(
+        @NotNull URI baseUrl,
+        @DefaultValue("2s") Duration timeout,          // "2s", "500ms", "PT2S" all work
+        @DefaultValue("3") @Min(1) @Max(10) int maxRetries,
+        @Valid Retry retry,                            // nested group shop.payment.retry.*
+        List&lt;String&gt; allowedCurrencies) {
+
+    public record Retry(@DefaultValue("100ms") Duration backoff) {}
+}</code></pre>
+<pre><code class="language-yaml">shop:
+  payment:
+    base-url: https://pay.example.com      # kebab-case in files (recommended)
+    max-retries: 5
+    allowed-currencies: [EUR, USD]
+# env var equivalent: SHOP_PAYMENT_MAXRETRIES=5, SHOP_PAYMENT_ALLOWEDCURRENCIES_0_=EUR</code></pre>
+<p>Register with <code>@ConfigurationPropertiesScan</code> on the main class or <code>@EnableConfigurationProperties(PaymentProperties.class)</code>. A broken value (missing <code>base-url</code>) stops the app at startup with a clear message: <b>fail fast</b> is the point. Add <code>spring-boot-configuration-processor</code> as an annotation processor to get IDE (Integrated Development Environment) autocompletion for your own keys.</p>
+<div class="grid2">
+<div class="card"><h4><code>@Value</code></h4><p>One key, supports SpEL, no relaxed binding for complex types, no validation, scattered across classes. Fine for one-offs.</p></div>
+<div class="card"><h4><code>@ConfigurationProperties</code></h4><p>A group of keys as one immutable object, relaxed binding, validation, IDE metadata, easy to unit test (<code>new PaymentProperties(...)</code>). Use for everything else.</p></div>
+</div>
+<h3>Importing more config</h3>
+<pre><code class="language-yaml">spring:
+  config:
+    import:
+      - optional:file:./secrets.yml          # optional: don't fail if missing
+      - configtree:/etc/config/              # Kubernetes mounted volume: each file = one property
+      - optional:configserver:http://config:8888   # Spring Cloud Config, if on the classpath</code></pre>
+
+<h2 id="events"><span class="lvl l2">How it works</span> Application events</h2>
+<p>Events are an in-process notice board: one bean pins a note ("order placed"), any number of others react, and the publisher doesn't know who they are. Good for decoupling modules inside one service (for cross-service messaging see <a href="arch-messaging.html">messaging</a>).</p>
+<pre><code class="language-java">public record OrderPlaced(long orderId, BigDecimal total) {}   // any object can be an event
+
+@Service
+class OrderService {
+    private final ApplicationEventPublisher events;
+    OrderService(ApplicationEventPublisher events) { this.events = events; }
+
+    @Transactional
+    public void place(Order o) {
+        repo.save(o);
+        events.publishEvent(new OrderPlaced(o.id(), o.total()));   // synchronous by default
+    }
+}
+
+@Component
+class OrderListeners {
+    @EventListener                                      // runs immediately, same thread, same transaction
+    void audit(OrderPlaced e) { ... }
+
+    @TransactionalEventListener                         // default phase AFTER_COMMIT
+    void sendEmail(OrderPlaced e) { ... }               // only if the order really got saved
+
+    @Async @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
+    void updateSearchIndex(OrderPlaced e) { ... }       // after commit, on another thread
+
+    @EventListener(condition = "#e.total &gt; 1000")       // SpEL filter
+    void bigOrder(OrderPlaced e) { ... }
+}</code></pre>
+<pre class="mermaid">
+sequenceDiagram
+  participant S as OrderService
+  participant TX as Transaction
+  participant L1 as "@EventListener audit"
+  participant L2 as "@TransactionalEventListener sendEmail"
+  S->>TX: begin
+  S->>S: repo.save(order)
+  S->>L1: publishEvent (runs now, inside tx)
+  S->>L2: publishEvent (registered, not run yet)
+  S->>TX: commit
+  TX->>L2: AFTER_COMMIT: sendEmail runs
+</pre>
+<ul>
+<li>Phases: <code>BEFORE_COMMIT</code>, <code>AFTER_COMMIT</code> (default), <code>AFTER_ROLLBACK</code>, <code>AFTER_COMPLETION</code>. Without an active transaction the listener is skipped unless <code>fallbackExecution = true</code>.</li>
+<li>In <code>AFTER_COMMIT</code> the transaction is finished: if the listener writes to the database it needs its own <code>@Transactional(propagation = REQUIRES_NEW)</code>. Since Framework 6.1 Spring rejects other propagations on such listeners at startup.</li>
+<li>If the app crashes between commit and listener, the event is lost. For guaranteed delivery use the <b>transactional outbox</b> pattern or Spring Modulith's event publication registry (<a href="arch-messaging.html">messaging</a>).</li>
+<li>Built-in lifecycle events: <code>ApplicationStartingEvent</code>, <code>ApplicationEnvironmentPreparedEvent</code>, <code>ContextRefreshedEvent</code>, <code>ApplicationStartedEvent</code>, <code>ApplicationReadyEvent</code>, <code>ContextClosedEvent</code>, <code>ApplicationFailedEvent</code>.</li>
+</ul>
+
+<h2 id="aop"><span class="lvl l3">Deep dive</span> AOP and proxies internals</h2>
+<p>A proxy is a stand-in object with the same type as your bean. Every call goes through a chain of <b>interceptors</b> (transaction, cache, security, retry…) before reaching your method. <a href="spring-basics.html#proxies">Basics</a> shows the picture and the self-invocation trap; here is how the chain is built.</p>
+<table>
+<tr><th>Term</th><th>Meaning</th></tr>
+<tr><td><b>Aspect</b></td><td>A class holding cross-cutting logic (<code>@Aspect</code>).</td></tr>
+<tr><td><b>Advice</b></td><td>The code that runs: <code>@Before</code>, <code>@AfterReturning</code>, <code>@AfterThrowing</code>, <code>@After</code>, <code>@Around</code>.</td></tr>
+<tr><td><b>Pointcut</b></td><td>An expression choosing which methods: <code>execution(* com.shop..*Service.*(..))</code>, <code>@annotation(Audited)</code>.</td></tr>
+<tr><td><b>Join point</b></td><td>One method execution being intercepted (Spring AOP supports only method calls on beans).</td></tr>
+<tr><td><b>Advisor</b></td><td>Pointcut + advice. <code>@Transactional</code> is implemented as an advisor with <code>TransactionInterceptor</code>.</td></tr>
+</table>
+<div class="grid2">
+<div class="card"><h4>JDK dynamic proxy</h4><p>Implements the bean's interfaces. Injecting the concrete class fails. Used when <code>spring.aop.proxy-target-class=false</code> and the bean has interfaces.</p></div>
+<div class="card"><h4>CGLIB proxy (Boot default)</h4><p>A generated subclass (<code>OrderService$$SpringCGLIB$$0</code>). Cannot intercept <code>final</code> or <code>private</code> methods; <code>final</code> classes cannot be proxied at all.</p></div>
+</div>
+<pre><code class="language-java">@Target(ElementType.METHOD) @Retention(RetentionPolicy.RUNTIME)
+public @interface Timed {}
+
+@Aspect @Component
+class TimingAspect {
+    @Around("@annotation(Timed)")
+    Object time(ProceedingJoinPoint pjp) throws Throwable {
+        long t = System.nanoTime();
+        try {
+            return pjp.proceed();                   // call the next interceptor / the real method
+        } finally {
+            log.info("{} took {} µs", pjp.getSignature().toShortString(), (System.nanoTime() - t) / 1000);
+        }
+    }
+}</code></pre>
+<p>Needs <code>spring-boot-starter-aspectj</code> (renamed from <code>spring-boot-starter-aop</code> in Boot 4). The order of several interceptors on one bean is controlled by <code>@Order</code> on aspects and by the <code>order</code> attribute of <code>@EnableTransactionManagement</code> etc. For logging and metrics, prefer Micrometer's <code>@Observed</code>/<code>@Timed</code> over hand-made aspects (<a href="observability.html">observability</a>).</p>
+
+<h2 id="tx"><span class="lvl l3">Deep dive</span> @Transactional internals</h2>
+<p><code>@Transactional</code> means "the proxy opens a transaction before my method, commits after it, rolls back if it throws". The connection is bound to the <b>current thread</b> (in a <code>ThreadLocal</code> via <code>TransactionSynchronizationManager</code>), so all repository calls on that thread share it.</p>
+<pre class="mermaid">
+sequenceDiagram
+  participant C as Caller
+  participant P as Proxy (TransactionInterceptor)
+  participant TM as PlatformTransactionManager
+  participant S as Real service
+  C->>P: placeOrder()
+  P->>TM: getTransaction(attributes)
+  TM->>TM: take DB connection, autocommit off, bind to thread
+  P->>S: placeOrder()
+  S-->>P: returns or throws
+  alt success
+    P->>TM: commit
+  else RuntimeException or Error
+    P->>TM: rollback
+  end
+  TM->>TM: unbind, return connection to pool
+  P-->>C: result or exception
+</pre>
+<h3>Propagation: what if a transaction already exists?</h3>
+<table>
+<tr><th>Propagation</th><th>Existing transaction</th><th>No transaction</th><th>Use it for</th></tr>
+<tr><td><code>REQUIRED</code> (default)</td><td>Join it</td><td>Start new</td><td>Almost everything</td></tr>
+<tr><td><code>REQUIRES_NEW</code></td><td>Suspend it, start new (second connection!)</td><td>Start new</td><td>Audit log that must survive a rollback</td></tr>
+<tr><td><code>NESTED</code></td><td>Savepoint inside it (JDBC only)</td><td>Start new</td><td>Partial rollback of one step</td></tr>
+<tr><td><code>SUPPORTS</code></td><td>Join</td><td>Run without</td><td>Read helpers</td></tr>
+<tr><td><code>NOT_SUPPORTED</code></td><td>Suspend, run without</td><td>Run without</td><td>Long non-DB work</td></tr>
+<tr><td><code>MANDATORY</code></td><td>Join</td><td>Throw</td><td>Enforce "caller must have a tx"</td></tr>
+<tr><td><code>NEVER</code></td><td>Throw</td><td>Run without</td><td>Rare</td></tr>
+</table>
+<h3>Isolation</h3>
+<p><code>DEFAULT</code> (use the database's: READ COMMITTED on PostgreSQL, REPEATABLE READ on MySQL InnoDB), <code>READ_UNCOMMITTED</code>, <code>READ_COMMITTED</code>, <code>REPEATABLE_READ</code>, <code>SERIALIZABLE</code>. What each prevents (dirty reads, non-repeatable reads, phantoms) is on the <a href="sql-basics.html">SQL page</a>. Other attributes: <code>readOnly = true</code> (hint: Hibernate skips dirty checking, some drivers route to replicas), <code>timeout</code> (seconds), <code>label</code>.</p>
+<h3>Rollback rules</h3>
+<ul>
+<li>Default: roll back on <b>unchecked</b> exceptions (<code>RuntimeException</code>) and <code>Error</code>. <b>Checked</b> exceptions (e.g. <code>IOException</code>) <b>commit</b>!</li>
+<li><code>@Transactional(rollbackFor = Exception.class)</code> to roll back on checked too; <code>noRollbackFor = ...</code> for the opposite.</li>
+<li>Catching an exception inside a <code>REQUIRED</code> inner method that already marked the transaction rollback-only gives <code>UnexpectedRollbackException</code> at commit time in the outer method.</li>
+</ul>
+<h3>Pitfalls</h3>
+<div class="callout warn"><b class="t">When @Transactional silently does nothing</b>
+<ul>
+<li><b>Self-invocation</b>: <code>this.save()</code> skips the proxy (see <a href="spring-basics.html#proxies">basics</a>). Fix: separate bean, or <code>TransactionTemplate</code>.</li>
+<li><b>private / final methods</b>: CGLIB can't override them. Since Framework 6.0 protected and package-private methods work with class-based proxies.</li>
+<li><b>Object not a bean</b>: <code>new OrderService()</code> has no proxy.</li>
+<li><b>Other thread</b>: work submitted to an executor or <code>@Async</code> method runs outside the caller's transaction (it is thread-bound).</li>
+<li><b>Wrong exception type</b>: checked exception commits.</li>
+<li><b>Long transactions</b> holding a DB connection while calling a remote HTTP service: the Hikari pool (default 10 connections) empties fast. Do remote calls outside the transaction.</li>
+</ul></div>
+<pre><code class="language-java">// Programmatic alternative: explicit, no proxy, no self-invocation problem
+@Service
+class TransferService {
+    private final TransactionTemplate tx;
+    TransferService(PlatformTransactionManager tm) { this.tx = new TransactionTemplate(tm); }
+
+    void transfer(long from, long to, BigDecimal amount) {
+        tx.executeWithoutResult(status -&gt; {
+            accounts.debit(from, amount);
+            accounts.credit(to, amount);
+        });
+    }
+}</code></pre>
+
+<h2 id="async"><span class="lvl l3">Deep dive</span> @Async and @Scheduled</h2>
+<p><code>@Async</code> = "the proxy hands this call to a thread pool and returns immediately". <code>@Scheduled</code> = "call this method by the clock".</p>
+<pre><code class="language-java">@Configuration
+@EnableAsync @EnableScheduling
+class AsyncConfig {}
+
+@Service
+class Mailer {
+    @Async                                           // uses the "applicationTaskExecutor" bean
+    public CompletableFuture&lt;Void&gt; send(Mail m) {    // return void, Future or CompletableFuture
+        smtp.send(m);
+        return CompletableFuture.completedFuture(null);
+    }
+
+    @Async("reportExecutor")                         // a specific executor bean
+    public void heavyReport() { ... }                // exceptions here go to AsyncUncaughtExceptionHandler
+}
+
+@Component
+class Jobs {
+    @Scheduled(fixedRate = 5, timeUnit = TimeUnit.SECONDS)   // every 5 s, start to start
+    void poll() { ... }
+
+    @Scheduled(fixedDelay = 10_000, initialDelay = 5_000)    // 10 s after the previous run ENDED
+    void cleanup() { ... }
+
+    @Scheduled(cron = "0 0 3 * * MON-FRI", zone = "Europe/Berlin")  // sec min hour day month weekday
+    void nightly() { ... }
+}</code></pre>
+<table>
+<tr><th></th><th>Boot's default (platform threads)</th><th>Properties</th></tr>
+<tr><td><code>@Async</code>, async MVC</td><td><code>ThreadPoolTaskExecutor</code> "applicationTaskExecutor": core 8 threads, <b>unbounded</b> queue (so it never grows past 8), prefix <code>task-</code></td><td><code>spring.task.execution.pool.core-size</code>, <code>max-size</code>, <code>queue-capacity</code>, <code>thread-name-prefix</code></td></tr>
+<tr><td><code>@Scheduled</code></td><td><code>ThreadPoolTaskScheduler</code> with <b>1 thread</b>, prefix <code>scheduling-</code>: a slow job delays all others</td><td><code>spring.task.scheduling.pool.size</code></td></tr>
+</table>
+<div class="callout warn"><b class="t">Scheduled jobs and multiple instances</b>
+With 3 pods, <code>@Scheduled</code> runs 3 times. Use a distributed lock (ShedLock) or a single "scheduler" deployment. Also: <code>@Async</code> loses the caller's <code>ThreadLocal</code>s (security context, MDC logging context, transaction) unless you add a <code>TaskDecorator</code> (Boot 4 combines several <code>TaskDecorator</code> beans automatically).</div>
+
+<h2 id="threads"><span class="lvl l3">Deep dive</span> Multithreading in Spring and virtual threads</h2>
+<p>Spring hides threads behind the <code>TaskExecutor</code> abstraction (a Spring <code>Executor</code>), so you can switch from a pool of platform threads to virtual threads with one property. Thread basics, pools, the JMM (Java Memory Model) and virtual threads themselves are on <a href="multithreading.html">multithreading</a> and <a href="sync-tools.html#virtual">sync tools</a>.</p>
+<pre><code class="language-yaml">spring:
+  threads:
+    virtual:
+      enabled: true      # needs Java 21+, Boot 3.2+
+  main:
+    keep-alive: true     # virtual threads are daemon threads: keep the JVM alive if nothing else does</code></pre>
+<p>What <code>spring.threads.virtual.enabled=true</code> switches:</p>
+<pre class="mermaid">
+flowchart LR
+  V["spring.threads.virtual.enabled=true"] --> T["Tomcat / Jetty: one virtual thread per request"]
+  V --> A["applicationTaskExecutor becomes SimpleAsyncTaskExecutor (new virtual thread per task) for @Async, async MVC"]
+  V --> S["TaskScheduler becomes SimpleAsyncTaskScheduler for @Scheduled"]
+  V --> M["RabbitMQ, Kafka, JMS, Pulsar, Redis listener containers"]
+  V --> H["Boot 4: JDK HttpClient-based HTTP clients"]
+</pre>
+<ul>
+<li>The <code>spring.task.execution.pool.*</code> settings no longer apply: there is <b>no pool</b>. Limit concurrency with <code>spring.task.execution.simple.concurrency-limit</code>, a <code>Semaphore</code>, or <code>@ConcurrencyLimit</code> (Framework 7).</li>
+<li>The real limit becomes your downstream resources: Hikari connections, remote rate limits. 10 000 virtual threads waiting for 10 DB connections still wait.</li>
+<li>Pinning: before Java 24, blocking inside <code>synchronized</code> pinned the carrier thread. JEP 491 (Java 24) fixed that; on Java 21 prefer <code>ReentrantLock</code> around blocking I/O.</li>
+<li>Do not pool virtual threads, and don't use them for CPU-bound work (no gain).</li>
+</ul>
+<pre><code class="language-java">// Your own executor bean (works with or without virtual threads)
+@Bean
+TaskExecutor reportExecutor(SimpleAsyncTaskExecutorBuilder builder) {   // Boot-provided builder
+    return builder.virtualThreads(true).concurrencyLimit(20).threadNamePrefix("report-").build();
+}</code></pre>
+
+<h2 id="boot4"><span class="lvl l3">Deep dive</span> Spring Boot 4 changes</h2>
+<p>Boot 4.0 (November 2025, on Spring Framework 7, Jakarta EE 11, Servlet 6.1, Java 17+ with 25 recommended) is mostly "clean-up and split up". The headline items:</p>
+<h3>Modular auto-configuration and starters</h3>
+<p>The single huge <code>spring-boot-autoconfigure</code> jar is split into per-technology modules (<code>spring-boot-webmvc</code>, <code>spring-boot-data-jpa</code>, <code>spring-boot-restclient</code>…), each with a starter and a test starter.</p>
+<table>
+<tr><th>Boot 3.5</th><th>Boot 4</th></tr>
+<tr><td><code>spring-boot-starter-web</code></td><td><code>spring-boot-starter-webmvc</code> (old name deprecated) + <code>spring-boot-starter-webmvc-test</code></td></tr>
+<tr><td><code>spring-boot-starter-aop</code></td><td><code>spring-boot-starter-aspectj</code></td></tr>
+<tr><td>Flyway via <code>flyway-core</code> alone</td><td><code>spring-boot-starter-flyway</code> (same for Liquibase)</td></tr>
+<tr><td><code>spring-boot-starter-test</code> gives everything</td><td>Per-technology <code>-test</code> starters; <code>@WebMvcTest</code> moved to <code>org.springframework.boot.webmvc.test.autoconfigure</code></td></tr>
+<tr><td>—</td><td><code>spring-boot-starter-classic</code> / <code>-test-classic</code>: all modules, for an easy first migration step</td></tr>
+<tr><td>Undertow supported</td><td>Undertow removed (Tomcat 11, Jetty 12.1)</td></tr>
+</table>
+<h3>JSpecify null-safety</h3>
+<p>Spring Framework 7 and Boot 4 annotate their APIs with JSpecify (<code>org.jspecify.annotations</code>): packages are <code>@NullMarked</code> (everything non-null by default) and nullable things say <code>@Nullable</code>. Spring's own <code>org.springframework.lang.Nullable</code> is deprecated. Tools like NullAway, IntelliJ and Kotlin read them, so null bugs show up at compile time.</p>
+<pre><code class="language-java">@NullMarked                                 // in package-info.java: non-null by default
+package com.shop.orders;
+
+public interface CustomerLookup {
+    @Nullable Customer findByEmail(String email);   // may return null; email must not be null
+}</code></pre>
+<h3>API versioning (built in)</h3>
+<pre><code class="language-yaml">spring.mvc.apiversion.use.header: API-Version   # or use.query-parameter, use.path-segment, use.media-type-parameter
+spring.mvc.apiversion.default-version: 1.0</code></pre>
+<pre><code class="language-java">@GetMapping(path = "/accounts/{id}", version = "1.1+")   // 1.1 and later, until a newer mapping exists
+AccountV2 get(@PathVariable long id) { ... }</code></pre>
+<p>Details, clients and deprecation headers: <a href="spring-web.html#versioning">web page</a>.</p>
+<h3>Resilience in the core: @Retryable and @ConcurrencyLimit</h3>
+<pre><code class="language-java">@Configuration @EnableResilientMethods
+class ResilienceConfig {}
+
+@Service
+class Notifier {
+    @Retryable(includes = MessageDeliveryException.class,     // org.springframework.resilience.annotation
+               maxRetries = 4, delay = 100, multiplier = 2, jitter = 10, maxDelay = 1000)
+    public void send(Notification n) { ... }   // 1 attempt + up to 4 retries, then the last exception
+
+    @ConcurrencyLimit(10)                        // at most 10 threads inside at once (great with virtual threads)
+    public Report render(long id) { ... }
+}
+// Programmatic: new RetryTemplate(RetryPolicy.withMaxRetries(4)).invoke(() -&gt; client.call());</code></pre>
+<p>This replaces the separate Spring Retry project for simple cases (Boot 4 no longer manages Spring Retry's version). Circuit breakers still come from Resilience4j (<a href="resilience.html">resilience</a>).</p>
+<h3>Jackson 3</h3>
+<ul>
+<li>New group id and packages <code>tools.jackson</code> (annotations stay <code>com.fasterxml.jackson.annotation</code>, so <code>@JsonProperty</code> code is unchanged).</li>
+<li>Define a <code>JsonMapper</code> bean to replace the auto-configured one (a plain <code>ObjectMapper</code> bean is no longer enough); customize with <code>JsonMapperBuilderCustomizer</code> (was <code>Jackson2ObjectMapperBuilderCustomizer</code>).</li>
+<li><code>@JsonComponent</code> becomes <code>@JacksonComponent</code>, <code>@JsonMixin</code> becomes <code>@JacksonMixin</code>; <code>spring.jackson.read.*</code>/<code>write.*</code> move under <code>spring.jackson.json.*</code>.</li>
+<li>Jackson 3 exceptions are unchecked; some defaults changed. <code>spring.jackson.use-jackson2-defaults=true</code> eases migration; the deprecated <code>spring-boot-jackson2</code> module keeps Jackson 2 for a while.</li>
+</ul>
+<h3>Other things to know</h3>
+<ul>
+<li><code>@MockBean</code>/<code>@SpyBean</code> removed: use <code>@MockitoBean</code>/<code>@MockitoSpyBean</code> (<a href="spring-testing.html">testing</a>).</li>
+<li>HTTP service clients auto-configured with <code>@ImportHttpServices</code> (<a href="spring-web.html#clients">web</a>).</li>
+<li>Liveness/readiness probes on by default; new <code>spring-boot-starter-opentelemetry</code>.</li>
+<li>Migration help: add <code>spring-boot-properties-migrator</code> (runtime scope) temporarily: it reports renamed properties at startup.</li>
+</ul>
+
+<h2 id="interview"><span class="lvl l3">Deep dive</span> Interview questions</h2>
+<details class="qa"><summary><span class="qn">Q1</span>What is the difference between a BeanFactoryPostProcessor and a BeanPostProcessor?</summary><div class="ans">A BFPP runs once on bean <b>definitions</b> before any regular bean is instantiated (e.g. <code>ConfigurationClassPostProcessor</code>, placeholder resolution). A BPP runs on every bean <b>instance</b> around its initialization and may replace it (e.g. AOP proxy creation in <code>postProcessAfterInitialization</code>).</div></details>
+<details class="qa"><summary><span class="qn">Q2</span>Describe the bean lifecycle.</summary><div class="ans">Instantiate (constructor injection) → populate (field/setter injection) → Aware callbacks → BPP before-init (<code>@PostConstruct</code>) → <code>afterPropertiesSet</code> → custom init → BPP after-init (proxy) → in use → <code>@PreDestroy</code> → <code>destroy()</code> → destroy method. Prototypes get no destroy callbacks.</div></details>
+<details class="qa"><summary><span class="qn">Q3</span>How do you inject a prototype bean into a singleton correctly?</summary><div class="ans">Inject <code>ObjectProvider&lt;T&gt;</code> and call <code>getObject()</code> each time, or use <code>@Lookup</code>, <code>jakarta.inject.Provider</code>, or a scoped proxy. Plain constructor injection resolves it only once.</div></details>
+<details class="qa"><summary><span class="qn">Q4</span>What does proxyBeanMethods = false change?</summary><div class="ans">The <code>@Configuration</code> class is not CGLIB-subclassed, so a call to another <code>@Bean</code> method is a plain Java call that creates a new object. Startup is faster and it suits AOT/native images. Safe if beans are passed as method parameters. All Boot auto-configurations use it.</div></details>
+<details class="qa"><summary><span class="qn">Q5</span>How does Spring Boot auto-configuration decide to create a DataSource?</summary><div class="ans"><code>@EnableAutoConfiguration</code> loads class names from <code>AutoConfiguration.imports</code>. <code>DataSourceAutoConfiguration</code> has <code>@ConditionalOnClass(DataSource, EmbeddedDatabaseType)</code>, and its bean methods use <code>@ConditionalOnMissingBean(DataSource.class)</code>: if a JDBC driver/pool is present and you did not declare your own, it creates a Hikari pool from <code>spring.datasource.*</code>. <code>--debug</code> shows the evaluation.</div></details>
+<details class="qa"><summary><span class="qn">Q6</span>An environment variable and application.yml define the same key. Which wins?</summary><div class="ans">The environment variable. Order (highest first): test properties, command line, <code>SPRING_APPLICATION_JSON</code>, system properties, OS env, profile-specific files, <code>application.yml</code>, <code>@PropertySource</code>, defaults.</div></details>
+<details class="qa"><summary><span class="qn">Q7</span>Why doesn't my @Transactional method roll back?</summary><div class="ans">Common reasons: it throws a checked exception (commits by default; use <code>rollbackFor</code>), it was called via <code>this</code> (no proxy), it is private/final, the object isn't a Spring bean, the exception was caught inside, or the work ran on another thread.</div></details>
+<details class="qa"><summary><span class="qn">Q8</span>REQUIRED vs REQUIRES_NEW vs NESTED?</summary><div class="ans">REQUIRED joins an existing transaction (one rollback undoes everything). REQUIRES_NEW suspends it and opens an independent one on a second connection (commits independently; risk of pool exhaustion and deadlock with the outer one). NESTED uses a JDBC savepoint in the same transaction: inner can roll back alone, but the outer rollback undoes the inner too.</div></details>
+<details class="qa"><summary><span class="qn">Q9</span>@EventListener vs @TransactionalEventListener?</summary><div class="ans"><code>@EventListener</code> runs synchronously at publish time inside the publisher's transaction; its exception propagates to the publisher. <code>@TransactionalEventListener</code> is deferred to a transaction phase (default after commit), so side effects like emails happen only for committed data. Neither is durable: use an outbox for guarantees.</div></details>
+<details class="qa"><summary><span class="qn">Q10</span>What does spring.threads.virtual.enabled=true change?</summary><div class="ans">Tomcat/Jetty process each request on a virtual thread; <code>applicationTaskExecutor</code> becomes a <code>SimpleAsyncTaskExecutor</code> on virtual threads (for <code>@Async</code>); the scheduler becomes <code>SimpleAsyncTaskScheduler</code>; messaging listener containers use virtual threads. Pool sizing properties stop applying, so limit concurrency explicitly and watch the DB pool. Set <code>spring.main.keep-alive=true</code> if nothing else keeps the JVM alive.</div></details>
+<details class="qa"><summary><span class="qn">Q11</span>Name the main Spring Boot 4 changes.</summary><div class="ans">Spring Framework 7 / Jakarta EE 11 baseline; modular auto-configuration with renamed starters (<code>starter-webmvc</code>) and per-technology test starters; JSpecify null-safety; built-in API versioning; <code>@Retryable</code>, <code>@ConcurrencyLimit</code>, <code>RetryTemplate</code> in core; Jackson 3 (<code>tools.jackson</code>, <code>JsonMapper</code>); HTTP service client auto-config; <code>RestTestClient</code>; <code>@MockBean</code> removed; Undertow dropped.</div></details>
+<details class="qa"><summary><span class="qn">Q12</span>Why is @ConditionalOnMissingBean unreliable in your own @Configuration?</summary><div class="ans">Conditions are evaluated while definitions are being registered; <code>OnMissingBean</code> sees only beans registered so far, and the order of user configuration classes is not guaranteed. Auto-configurations run after user configuration, which is why the "back off if user defined one" pattern works there.</div></details>
+
+<h2 id="sources">Sources and further reading</h2>
+<ul class="sources">
+<li><a href="https://docs.spring.io/spring-framework/reference/core/beans.html">Spring Framework reference: The IoC container</a></li>
+<li><a href="https://docs.spring.io/spring-framework/reference/data-access/transaction.html">Spring Framework reference: Transaction management</a></li>
+<li><a href="https://docs.spring.io/spring-framework/reference/core/resilience.html">Spring Framework reference: Resilience features (@Retryable, @ConcurrencyLimit)</a></li>
+<li><a href="https://docs.spring.io/spring-framework/reference/web/webmvc-versioning.html">Spring Framework reference: API versioning</a></li>
+<li><a href="https://docs.spring.io/spring-boot/reference/features/external-config.html">Spring Boot reference: Externalized configuration</a></li>
+<li><a href="https://docs.spring.io/spring-boot/reference/features/developing-auto-configuration.html">Spring Boot reference: Creating your own auto-configuration</a></li>
+<li><a href="https://docs.spring.io/spring-boot/reference/features/task-execution-and-scheduling.html">Spring Boot reference: Task execution and scheduling</a></li>
+<li><a href="https://github.com/spring-projects/spring-boot/wiki/Spring-Boot-4.0-Release-Notes">Spring Boot 4.0 release notes</a></li>
+<li><a href="https://github.com/spring-projects/spring-boot/wiki/Spring-Boot-4.0-Migration-Guide">Spring Boot 4.0 migration guide</a></li>
+<li><a href="https://spring.io/blog/2025/09/16/api-versioning-in-spring/">spring.io blog: API versioning in Spring</a></li>
+<li><a href="https://www.baeldung.com/spring-bean-scopes">Baeldung: Spring bean scopes</a></li>
+<li><a href="https://www.baeldung.com/transaction-configuration-with-jpa-and-spring">Baeldung: Transactions with Spring and JPA</a></li>
+<li><a href="https://jspecify.dev/docs/user-guide/">JSpecify user guide</a></li>
+</ul>
+</main>
+</body>
+</html>
