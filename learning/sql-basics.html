@@ -267,7 +267,7 @@ WHERE NOT EXISTS (
   WHERE o.customer_id = c.id);
 -- Cleo  (NULL-safe, unlike NOT IN)</code></pre></div>
 </div>
-<p>The other anti-join spelling is <code>LEFT JOIN orders o ON ... WHERE o.id IS NULL</code>. PostgreSQL plans both <code>NOT EXISTS</code> and this form as a "Hash Anti Join"; <code>NOT IN (subquery)</code> usually cannot be, and has the NULL trap. <code>IN (subquery)</code> and <code>EXISTS</code> are both planned as semi-joins.</p>
+<p>The other anti-join spelling is <code>LEFT JOIN orders o ON ... WHERE o.id IS NULL</code>. PostgreSQL plans both <code>NOT EXISTS</code> and this form as an anti-join (e.g. "Hash Anti Join"); <code>NOT IN (subquery)</code> usually cannot be, and has the NULL trap. <code>IN (subquery)</code> and <code>EXISTS</code> are both planned as semi-joins.</p>
 <div class="callout warn"><b class="t">LEFT JOIN + WHERE on the right table = INNER JOIN</b><code>FROM customers c LEFT JOIN orders o ON o.customer_id = c.id WHERE o.status = 'PAID'</code> drops Cleo, because her <code>o.status</code> is NULL and the WHERE removes it. Put the condition in the ON clause if you want to keep unmatched customers: <code>ON o.customer_id = c.id AND o.status = 'PAID'</code>.</div>
 <p>LATERAL: <code>FROM customers c CROSS JOIN LATERAL (SELECT ... FROM orders o WHERE o.customer_id = c.id ORDER BY created_at DESC LIMIT 3) last3</code> runs the subquery per customer and can refer to <code>c</code>. It is the clean "top N per group" join.</p>
 
@@ -310,7 +310,7 @@ SELECT * FROM tree ORDER BY path;</code></pre>
   B --> C["iteration 2<br/>Espresso cups"]
   C --> D["iteration 3<br/>no rows: stop"]
 </pre>
-<div class="callout warn"><b class="t">Cycles</b>If data can loop (A's parent is B, B's parent is A) the query never ends. Use <code>UNION</code> instead of <code>UNION ALL</code> (drops duplicates), track a path array and stop when an id repeats, or use the <code>CYCLE id SET is_cycle USING path</code> clause (PostgreSQL 14+).</div>
+<div class="callout warn"><b class="t">Cycles</b>If data can loop (A's parent is B, B's parent is A) the query never ends. Use <code>UNION</code> instead of <code>UNION ALL</code> (drops duplicate rows, so it only helps when the recursive rows carry no ever-changing columns such as <code>depth</code> or <code>path</code> above), track a path array and stop when an id repeats, or use the <code>CYCLE id SET is_cycle USING path</code> clause (PostgreSQL 14+).</div>
 
 <h2 id="window">Window functions <span class="lvl l2">How it works</span></h2>
 <p>GROUP BY collapses rows; a window function keeps every row and adds a value computed over a "window" of related rows. Like writing each student's rank next to their grade without losing the list of students.</p>
@@ -443,7 +443,7 @@ RETURNING merge_action(), p.sku;                   -- RETURNING on MERGE: Postgr
 <tr><td><code>PRIMARY KEY</code></td><td><code>PRIMARY KEY (order_id, product_id)</code></td><td>= UNIQUE + NOT NULL, one per table.</td></tr>
 <tr><td><code>CHECK</code></td><td><code>CHECK (quantity &gt; 0)</code>, <code>CHECK (end_at &gt; start_at)</code></td><td>Row-level rule. Passes when the expression is NULL.</td></tr>
 <tr><td><code>FOREIGN KEY</code></td><td><code>REFERENCES orders(id) ON DELETE CASCADE</code></td><td>Referenced column must be PK/UNIQUE. Index the referencing column yourself.</td></tr>
-<tr><td><code>EXCLUDE</code></td><td>no two overlapping bookings for one room</td><td>PostgreSQL only, generalizes UNIQUE to any operator (needs GiST).</td></tr>
+<tr><td><code>EXCLUDE</code></td><td>no two overlapping bookings for one room</td><td>PostgreSQL only, generalizes UNIQUE to any operator (usually backed by a GiST index).</td></tr>
 </table>
 <h3>ON DELETE actions</h3>
 <table>
@@ -464,7 +464,7 @@ CREATE TABLE reservations (
 -- add a constraint to a big table without a long lock: validate later
 ALTER TABLE orders ADD CONSTRAINT total_nonneg CHECK (total &gt;= 0) NOT VALID;
 ALTER TABLE orders VALIDATE CONSTRAINT total_nonneg;</code></pre>
-<p>Constraints can be <code>DEFERRABLE INITIALLY DEFERRED</code> (checked at COMMIT instead of per statement), useful when you swap two unique values or insert rows that reference each other.</p>
+<p>UNIQUE, PRIMARY KEY, FOREIGN KEY and EXCLUDE constraints (not CHECK or NOT NULL) can be <code>DEFERRABLE INITIALLY DEFERRED</code> (checked at COMMIT instead of per statement), useful when you swap two unique values or insert rows that reference each other.</p>
 
 <h2 id="normalization">Normalization 1NF to BCNF, and when to denormalize <span class="lvl l3">Deep dive</span></h2>
 <p>Normalization means "store each fact once". If a customer's country is written on every order, changing it means updating many rows, and missing one makes the data contradict itself. The normal forms are a checklist for spotting such duplication.</p>

@@ -114,7 +114,7 @@ Build the artifact exactly once, give it an immutable version (and for images, a
 <tr><td><b>Workflow</b></td><td>A YAML file in <code>.github/workflows/</code>. A repo can have many.</td></tr>
 <tr><td><b>Event</b> (<code>on:</code>)</td><td><code>push</code>, <code>pull_request</code>, <code>workflow_dispatch</code> (manual button, with inputs), <code>schedule</code> (cron, UTC), <code>release</code>, <code>workflow_call</code> (called by another workflow), <code>merge_group</code> (merge queue)…; filter with <code>branches</code>, <code>tags</code>, <code>paths</code>.</td></tr>
 <tr><td><b>Job</b></td><td>Runs on its own fresh runner. Jobs run in <b>parallel</b> unless linked with <code>needs:</code>. Jobs share nothing except artifacts, caches and outputs.</td></tr>
-<tr><td><b>Step</b></td><td>Either <code>run:</code> (a shell command) or <code>uses:</code> (an <b>action</b>: reusable code from a repo, e.g. <code>actions/checkout@v5</code>). Steps in one job share the filesystem.</td></tr>
+<tr><td><b>Step</b></td><td>Either <code>run:</code> (a shell command) or <code>uses:</code> (an <b>action</b>: reusable code from a repo, e.g. <code>actions/checkout@v7</code>). Steps in one job share the filesystem.</td></tr>
 <tr><td><b>Runner</b></td><td>GitHub-hosted (<code>ubuntu-latest</code>, <code>windows-latest</code>, <code>macos-latest</code>, ARM <code>ubuntu-24.04-arm</code>, larger runners) or <b>self-hosted</b> (your own VM, e.g. to reach a private network).</td></tr>
 <tr><td><b>Expressions and contexts</b></td><td><code>${{ github.sha }}</code>, <code>${{ secrets.X }}</code>, <code>${{ vars.X }}</code>, <code>${{ needs.build.outputs.v }}</code>, <code>${{ matrix.java }}</code>; conditions with <code>if:</code>.</td></tr>
 </table>
@@ -129,8 +129,8 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-java@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '25'
@@ -152,8 +152,8 @@ jobs:
           - { java: '21', os: windows-latest }
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-java@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
         with: { distribution: temurin, java-version: '${{ matrix.java }}', cache: maven }
       - run: ./mvnw -B verify</code></pre>
 
@@ -163,7 +163,7 @@ jobs:
 <li><b>Gradle</b>: <code>gradle/actions/setup-gradle</code> caches more cleverly (wrapper, dependencies, build cache) and adds build scans.</li>
 <li><b>Explicit</b> with <code>actions/cache</code>:</li>
 </ul>
-<pre><code class="language-yaml">- uses: actions/cache@v4
+<pre><code class="language-yaml">- uses: actions/cache@v5
   with:
     path: ~/.m2/repository
     key: maven-${{ runner.os }}-${{ hashFiles('**/pom.xml') }}
@@ -210,8 +210,8 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-java@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
         with: { distribution: temurin, java-version: '${{ inputs.java-version }}', cache: maven }
       - run: ./mvnw -B verify</code></pre>
 <pre><code class="language-yaml"># in each service repo
@@ -229,7 +229,7 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: actions/setup-java@v5
+    - uses: actions/setup-java@v6
       with:
         distribution: temurin
         java-version: ${{ inputs.java-version }}
@@ -237,7 +237,7 @@ runs:
     - shell: bash
       run: cp "$GITHUB_ACTION_PATH/settings.xml" ~/.m2/settings.xml</code></pre>
 <pre><code class="language-yaml">steps:
-  - uses: actions/checkout@v5
+  - uses: actions/checkout@v7
   - uses: acme/actions/setup-acme-java@v1
   - run: ./mvnw -B verify</code></pre></div>
 </div>
@@ -333,8 +333,8 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-java@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '25'
@@ -343,7 +343,7 @@ jobs:
         run: ./mvnw -B verify
       - name: Keep test reports
         if: always()                      # also when tests failed
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: test-reports
           path: |
@@ -360,21 +360,21 @@ jobs:
     outputs:
       digest: ${{ steps.push.outputs.digest }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - id: auth
-        uses: google-github-actions/auth@v2
+        uses: google-github-actions/auth@v3
         with:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}   # projects/123/locations/global/workloadIdentityPools/github/providers/orders-repo
           service_account: ${{ vars.GCP_DEPLOY_SA }}
           token_format: access_token
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@v4
         with:
           registry: ${{ env.REGISTRY }}
           username: oauth2accesstoken
           password: ${{ steps.auth.outputs.access_token }}
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
       - id: push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           push: true
@@ -389,7 +389,7 @@ jobs:
           provenance: mode=max
           sbom: true
       - name: Scan image
-        uses: aquasecurity/trivy-action@0.28.0       # pin to a SHA in real use
+        uses: aquasecurity/trivy-action@0.28.0       # example tag: use the latest release, pinned to a SHA
         with:
           image-ref: ${{ env.IMAGE }}@${{ steps.push.outputs.digest }}
           severity: CRITICAL,HIGH
@@ -404,12 +404,12 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: google-github-actions/auth@v2
+      - uses: google-github-actions/auth@v3
         with:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
           service_account: ${{ vars.GCP_DEPLOY_SA }}
       - id: deploy
-        uses: google-github-actions/deploy-cloudrun@v2
+        uses: google-github-actions/deploy-cloudrun@v3
         with:
           service: ${{ env.SERVICE }}-staging
           region: ${{ env.REGION }}
@@ -436,12 +436,12 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: google-github-actions/auth@v2
+      - uses: google-github-actions/auth@v3
         with:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
           service_account: ${{ vars.GCP_PROD_DEPLOY_SA }}
       - id: deploy
-        uses: google-github-actions/deploy-cloudrun@v2
+        uses: google-github-actions/deploy-cloudrun@v3
         with:
           service: ${{ env.SERVICE }}
           region: ${{ env.REGION }}
@@ -453,6 +453,7 @@ jobs:
 <li>The Dockerfile is the multi-stage one from <a href="devops-docker.html#multistage">the Docker page</a>; it skips tests because the <code>build</code> job already ran them. Alternatively upload the jar as an artifact and use a single-stage Dockerfile, or use Jib.</li>
 <li>A tag push builds a new image from the same commit as the earlier main push. To promote strictly the same artifact, look up the digest already pushed for that commit (<code>gcloud artifacts docker images describe $IMAGE:$SHA</code>) instead of rebuilding.</li>
 <li>The smoke test assumes a publicly reachable staging service. For a private Cloud Run service, add <code>-H "Authorization: Bearer $(gcloud auth print-identity-token)"</code> with a service account allowed to invoke it.</li>
+<li>Need plain <code>gcloud</code> commands in a job (the digest lookup above, the identity token)? Add <code>google-github-actions/setup-gcloud@v3</code> after the auth step; it picks up the credentials auth wrote. <code>deploy-cloudrun</code> installs gcloud by itself. If a job also checks out code, put <code>actions/checkout</code> <em>before</em> auth, or the checkout wipes the credentials file.</li>
 <li>Secrets for the app (DB password) come from Secret Manager at runtime (<code>secrets:</code> input of deploy-cloudrun), never from the workflow.</li>
 <li>Action versions shown are major tags current in late 2026; check each action's releases and pin SHAs in real repos.</li>
 </ul>
@@ -545,7 +546,7 @@ Deploying puts code on servers; releasing exposes behaviour to users. Feature fl
     &lt;url&gt;https://acme.jfrog.io/artifactory/libs-snapshot-local&lt;/url&gt;
   &lt;/snapshotRepository&gt;
 &lt;/distributionManagement&gt;</code></pre>
-<p>Maven picks <code>snapshotRepository</code> when the version ends in <code>-SNAPSHOT</code>, otherwise <code>repository</code>. The <code>&lt;id&gt;</code> links to the credentials in <code>settings.xml</code>. In GitHub Actions, <code>actions/setup-java</code> can generate this file with <code>server-id</code>, <code>server-username</code>, <code>server-password</code> inputs (env var names, filled from secrets). JFrog also offers the <code>jf</code> CLI and the <code>jfrog/setup-jfrog-cli</code> action, which supports OIDC so you need no stored token.</p>
+<p>Maven picks <code>snapshotRepository</code> when the version ends in <code>-SNAPSHOT</code>, otherwise <code>repository</code>. The <code>&lt;id&gt;</code> links to the credentials in <code>settings.xml</code>. In GitHub Actions, <code>actions/setup-java</code> can generate this file with the <code>server-id</code>, <code>server-username-env-var</code> and <code>server-password-env-var</code> inputs (setup-java v6 names; older <code>server-username</code>/<code>server-password</code> still work as aliases). They hold env var <em>names</em>, which you fill from secrets. JFrog also offers the <code>jf</code> CLI and the <code>jfrog/setup-jfrog-cli</code> action, which supports OIDC so you need no stored token.</p>
 
 <h3>Docker images in Artifactory</h3>
 <pre><code class="language-bash">docker login acme.jfrog.io                                   # user + access token
@@ -631,7 +632,7 @@ updates:
 <pre><code class="language-bash"># main.tf (HCL: HashiCorp Configuration Language)
 terraform {
   required_providers {
-    google = { source = "hashicorp/google", version = "~&gt; 6.0" }
+    google = { source = "hashicorp/google", version = "~&gt; 7.0" }
   }
   backend "gcs" {                       # remote state in a bucket, with locking
     bucket = "acme-tf-state"

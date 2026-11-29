@@ -380,7 +380,7 @@ The preflight <code>OPTIONS</code> request carries no credentials. If only Sprin
 <ul>
 <li><b>Session fixation</b>: an attacker plants a known session id before you log in. Changing the id at login (default) defeats it.</li>
 <li><b>Several instances</b> behind a load balancer: use Spring Session with Redis or JDBC so any instance can read the session (see <a href="redis.html">Redis</a>). <code>maximumSessions</code> across instances also needs a shared <code>SessionRegistry</code> (Spring Session provides one).</li>
-<li>Configure the cookie: <code>server.servlet.session.cookie.secure=true</code>, <code>http-only=true</code> (default), <code>same-site=lax</code>, and a short <code>server.servlet.session.timeout</code>.</li>
+<li>Configure the cookie: <code>server.servlet.session.cookie.secure=true</code>, <code>http-only=true</code> (default), <code>same-site=lax</code> (see <a href="#csrf">CSRF</a>), and a short <code>server.servlet.session.timeout</code>.</li>
 </ul>
 
 <h2 id="errors">Exception handling: AuthenticationEntryPoint and AccessDeniedHandler <span class="lvl l2">How it works</span></h2>
@@ -549,20 +549,23 @@ class ApiSecurityConfig {
         return decoder;
     }
 
-    // Keep scopes as SCOPE_*, and add Keycloak-style realm_access.roles as ROLE_*
     JwtAuthenticationConverter jwtAuthenticationConverter() {
-        JwtGrantedAuthoritiesConverter scopes = new JwtGrantedAuthoritiesConverter(); // scope/scp -&gt; SCOPE_
         JwtAuthenticationConverter converter = new JwtAuthenticationConverter();
         converter.setPrincipalClaimName("preferred_username");
-        converter.setJwtGrantedAuthoritiesConverter(jwt -&gt; {
-            Collection&lt;GrantedAuthority&gt; authorities = new ArrayList&lt;&gt;(scopes.convert(jwt));
-            Map&lt;String, Object&gt; realm = jwt.getClaimAsMap("realm_access");
-            if (realm != null &amp;&amp; realm.get("roles") instanceof Collection&lt;?&gt; roles) {
-                roles.forEach(r -&gt; authorities.add(new SimpleGrantedAuthority("ROLE_" + r)));
-            }
-            return authorities;
-        });
+        converter.setJwtGrantedAuthoritiesConverter(ApiSecurityConfig::authorities);
         return converter;
+    }
+
+    private static final JwtGrantedAuthoritiesConverter SCOPES = new JwtGrantedAuthoritiesConverter(); // scope/scp -&gt; SCOPE_
+
+    // Keep scopes as SCOPE_*, and add Keycloak-style realm_access.roles as ROLE_*
+    static Collection&lt;GrantedAuthority&gt; authorities(Jwt jwt) {
+        Collection&lt;GrantedAuthority&gt; authorities = new ArrayList&lt;&gt;(SCOPES.convert(jwt));
+        Map&lt;String, Object&gt; realm = jwt.getClaimAsMap("realm_access");
+        if (realm != null &amp;&amp; realm.get("roles") instanceof Collection&lt;?&gt; roles) {
+            roles.forEach(r -&gt; authorities.add(new SimpleGrantedAuthority("ROLE_" + r)));
+        }
+        return authorities;
     }
 }</code></pre>
 <div class="callout"><b class="t">Declaring your own JwtDecoder</b>
@@ -600,7 +603,7 @@ class OrderControllerSecurityTest {
         mvc.perform(get("/api/admin/stats")
                 .with(jwt()
                     .jwt(j -&gt; j.claim("realm_access", Map.of("roles", List.of("ADMIN"))))
-                    .authorities(new ApiSecurityConfig().jwtAuthenticationConverter())))  // run the real mapping
+                    .authorities(ApiSecurityConfig::authorities)))  // run the real claim-to-authority mapping
            .andExpect(status().isOk());
     }
 }</code></pre>
@@ -724,7 +727,7 @@ Plain relay only works if the downstream service accepts the same audience. A cl
 <tr><td><code>/oauth2/introspect</code>, <code>/oauth2/revoke</code></td><td>Token introspection and revocation</td></tr>
 <tr><td><code>/userinfo</code>, <code>/connect/logout</code></td><td>OIDC user info and logout</td></tr>
 </table>
-<p>With Boot (<code>spring-boot-starter-oauth2-authorization-server</code>) a working server can be pure configuration:</p>
+<p>With Boot (<code>spring-boot-starter-security-oauth2-authorization-server</code> in Boot 4; <code>spring-boot-starter-oauth2-authorization-server</code> in Boot 3) a working server can be pure configuration:</p>
 <pre><code class="language-yaml">spring:
   security:
     oauth2:
@@ -940,6 +943,7 @@ class MfaConfig {
         return http.build();
     }
 }</code></pre>
+<p>For MFA on some URLs only, skip the global attribute (<code>authorities = {}</code>) and build a factory locally: <code>var mfa = AuthorizationManagerFactories.multiFactor().requireFactors(PASSWORD_AUTHORITY, OTT_AUTHORITY).build();</code> then <code>.requestMatchers("/admin/**").access(mfa.hasRole("ADMIN"))</code>.</p>
 <pre class="mermaid">
 stateDiagram-v2
   [*] --> Anonymous
@@ -948,7 +952,7 @@ stateDiagram-v2
   PasswordOnly --> FullyAuthenticated: one-time token adds FACTOR_OTT
   FullyAuthenticated --> [*]: logout
 </pre>
-<p>Boot 4 side: modular auto-configuration and renamed starters (for example <code>spring-boot-starter-security-oauth2-resource-server</code>, <code>spring-boot-starter-security-oauth2-client</code>), Jackson 3 as the default JSON library. Use the official migration guide and OpenRewrite recipes for large codebases.</p>
+<p>Boot 4 side: modular auto-configuration and renamed starters (<code>spring-boot-starter-security-oauth2-resource-server</code>, <code>-oauth2-client</code>, <code>-oauth2-authorization-server</code>; the old names are deprecated), Jackson 3 as the default JSON library. Use the official migration guide and OpenRewrite recipes for large codebases.</p>
 
 <h2 id="mistakes">Common mistakes <span class="lvl l3">Deep dive</span></h2>
 <table>
@@ -959,18 +963,14 @@ stateDiagram-v2
 <tr><td>CSRF disabled on a cookie-session app</td><td>Works fine... until a CSRF attack</td><td>Only disable on stateless bearer chains</td></tr>
 <tr><td>No audience validation</td><td>Tokens for other apps accepted</td><td><code>audiences</code> property or a <code>JwtClaimValidator</code></td></tr>
 <tr><td>JWT in <code>localStorage</code></td><td>Any XSS (Cross-Site Scripting) steals it</td><td>BFF with session cookie, or in-memory tokens</td></tr>
-<tr><td><code>@PreAuthorize</code> without <code>@EnableMethodSecurity</code>, or on self-calls / private methods</td><td>Annotation silently ignored</td><td>Enable it; call through the proxy; test the 403</td></tr>
-<tr><td>Catch-all <code>@ExceptionHandler(Exception.class)</code></td><td>Access denied returns 500</td><td>Handle <code>AccessDeniedException</code> as 403 or rethrow</td></tr>
 <tr><td><code>web.ignoring()</code> for public paths</td><td>No security headers on those responses</td><td><code>permitAll()</code></td></tr>
 <tr><td>CORS only via <code>@CrossOrigin</code></td><td>Preflight returns 401</td><td><code>http.cors(...)</code> with a <code>CorsConfigurationSource</code></td></tr>
-<tr><td><code>MODE_INHERITABLETHREADLOCAL</code> with pools</td><td>Wrong user in async tasks</td><td><code>DelegatingSecurityContext*</code> executors or a <code>TaskDecorator</code></td></tr>
 <tr><td>Logging tokens or <code>Authorization</code> headers</td><td>Credentials in log storage</td><td>Mask headers; log <code>sub</code> only</td></tr>
 <tr><td>Different messages for "unknown user" and "wrong password"</td><td>Username enumeration</td><td>One generic message (default <code>hideUserNotFoundExceptions</code>)</td></tr>
-<tr><td>Hand-rolled JWT parsing in a <code>OncePerRequestFilter</code></td><td>Missing <code>exp</code>/<code>alg</code> checks, no key rotation</td><td><code>oauth2ResourceServer().jwt()</code></td></tr>
 </table>
 
 <h2 id="qa">Interview questions <span class="lvl l3">Deep dive</span></h2>
-<details class="qa"><summary><span class="qn">Q1</span>What happens between the servlet container and your controller in Spring Security?</summary><div class="ans">Tomcat calls <code>DelegatingFilterProxy</code>, a plain servlet filter, which delegates to the Spring bean <code>FilterChainProxy</code>. That applies the HTTP firewall, picks the first <code>SecurityFilterChain</code> whose matcher matches, and runs its filters in a fixed order: context loading, headers, CORS, CSRF, logout, authentication filters, anonymous, <code>ExceptionTranslationFilter</code>, then <code>AuthorizationFilter</code>. Only then does the request reach the <code>DispatcherServlet</code>.</div></details>
+<details class="qa"><summary><span class="qn">Q1</span>What happens between the servlet container and your controller in Spring Security?</summary><div class="ans">Tomcat calls <code>DelegatingFilterProxy</code>, a plain servlet filter, which delegates to the Spring bean <code>FilterChainProxy</code>. That applies the HTTP firewall, picks the first matching <code>SecurityFilterChain</code>, and runs its filters in a fixed order (see <a href="#filters">the table</a>), ending with <code>ExceptionTranslationFilter</code> and <code>AuthorizationFilter</code>. Only then does the request reach the <code>DispatcherServlet</code>.</div></details>
 <details class="qa"><summary><span class="qn">Q2</span>Difference between AuthenticationManager, ProviderManager and AuthenticationProvider?</summary><div class="ans"><code>AuthenticationManager</code> is the interface (<code>authenticate</code>). <code>ProviderManager</code> is the standard implementation that delegates to a list of <code>AuthenticationProvider</code>s, choosing the first one that <code>supports</code> the token type, with an optional parent. Each provider implements one mechanism, e.g. <code>DaoAuthenticationProvider</code> uses a <code>UserDetailsService</code> and <code>PasswordEncoder</code>; <code>JwtAuthenticationProvider</code> uses a <code>JwtDecoder</code>.</div></details>
 <details class="qa"><summary><span class="qn">Q3</span>When should you disable CSRF?</summary><div class="ans">Only when the browser does not send credentials automatically, i.e. stateless APIs authenticated with a bearer token in the <code>Authorization</code> header. If anything relies on cookies (session, remember-me) keep CSRF on; for SPAs use the cookie token repository (<code>csrf.spa()</code> in 7.0).</div></details>
 <details class="qa"><summary><span class="qn">Q4</span>hasRole vs hasAuthority?</summary><div class="ans">Both check the <code>GrantedAuthority</code> strings. <code>hasRole("ADMIN")</code> prepends <code>ROLE_</code> and checks <code>ROLE_ADMIN</code>; <code>hasAuthority</code> checks the exact string. A resource server maps scopes to <code>SCOPE_xxx</code>, so you use <code>hasAuthority("SCOPE_orders.read")</code> unless you map roles with a custom <code>JwtAuthenticationConverter</code>.</div></details>
@@ -980,7 +980,7 @@ stateDiagram-v2
 <details class="qa"><summary><span class="qn">Q8</span>Why is the user missing inside an @Async method, and how do you fix it?</summary><div class="ans"><code>SecurityContextHolder</code> uses a ThreadLocal; the async task runs on another thread. Wrap the executor in <code>DelegatingSecurityContextAsyncTaskExecutor</code> (or <code>DelegatingSecurityContextExecutorService</code> for virtual threads), or register a <code>TaskDecorator</code> that copies the context. Don't use inheritable ThreadLocal mode with thread pools.</div></details>
 <details class="qa"><summary><span class="qn">Q9</span>How do you get the current user in WebFlux?</summary><div class="ans"><code>ReactiveSecurityContextHolder.getContext().map(SecurityContext::getAuthentication)</code>, or an <code>@AuthenticationPrincipal</code> parameter. The context lives in the Reactor <code>Context</code> because a request can hop between event-loop threads.</div></details>
 <details class="qa"><summary><span class="qn">Q10</span>How do you test a JWT-protected endpoint without an identity provider?</summary><div class="ans">MockMvc: <code>.with(jwt().authorities(new SimpleGrantedAuthority("SCOPE_x")))</code> or <code>jwt().jwt(j -&gt; j.claim(...))</code>; WebTestClient: <code>mutateWith(mockJwt())</code>. These place a <code>JwtAuthenticationToken</code> directly in the context. Provide a mocked <code>JwtDecoder</code> bean so the context starts. Decoder validation itself is tested with self-signed tokens or a containerized IdP.</div></details>
-<details class="qa"><summary><span class="qn">Q11</span>What's new in Spring Security 7?</summary><div class="ans">Built-in MFA (<code>FactorGrantedAuthority</code>, <code>@EnableMultiFactorAuthentication</code>), Spring Authorization Server merged in, <code>csrf.spa()</code>, Password4j encoders, OAuth2 for HTTP service clients; removal of <code>and()</code>, <code>authorizeRequests</code>, <code>AntPathRequestMatcher</code>/<code>MvcRequestMatcher</code>, <code>AuthorizationManager#check</code> and the OAuth2 password grant.</div></details>
+<details class="qa"><summary><span class="qn">Q11</span>What's new in Spring Security 7?</summary><div class="ans">Built-in MFA, Spring Authorization Server merged in, <code>csrf.spa()</code>, Password4j encoders; and removal of the APIs deprecated in 6.x (<code>and()</code>, <code>authorizeRequests</code>, Ant/MVC matchers, the password grant). Details in <a href="#v7">the 7.0 table</a>.</div></details>
 <details class="qa"><summary><span class="qn">Q12</span>Why use DelegatingPasswordEncoder?</summary><div class="ans">It stores the algorithm id with the hash (<code>{bcrypt}…</code>), so new passwords use the current algorithm while old hashes still verify, and you can upgrade hashes on login. It avoids a forced password reset when changing algorithms.</div></details>
 
 <h2 id="sources">Sources and further reading</h2>
@@ -994,7 +994,7 @@ stateDiagram-v2
 <li><a href="https://docs.spring.io/spring-security/reference/servlet/exploits/csrf.html">CSRF protection</a></li>
 <li><a href="https://docs.spring.io/spring-security/reference/servlet/oauth2/resource-server/jwt.html">OAuth2 Resource Server JWT</a></li>
 <li><a href="https://docs.spring.io/spring-security/reference/7.0/servlet/oauth2/client/authorized-clients.html">OAuth2 Client: authorized clients and RestClient</a></li>
-<li><a href="https://www.springframework.org/spring-security/reference/6.5/servlet/oauth2/client/authorization-grants.html">OAuth2 Client: authorization grants and PKCE (6.5)</a></li>
+<li><a href="https://docs.spring.io/spring-security/reference/6.5/servlet/oauth2/client/authorization-grants.html">OAuth2 Client: authorization grants and PKCE (6.5)</a></li>
 <li><a href="https://docs.spring.io/spring-security/reference/servlet/test/index.html">Testing (MockMvc and method security)</a></li>
 <li><a href="https://docs.spring.io/spring-security/reference/reactive/index.html">Reactive (WebFlux) applications</a></li>
 <li><a href="https://spring.io/blog/2025/11/17/spring-security-releases/">spring.io blog: Spring Security releases (Nov 2025)</a></li>

@@ -32,7 +32,7 @@ flowchart LR
   P --&gt; B["Behavioral: how objects talk and share work"]
   C --&gt; C1[Singleton, Factory Method, Abstract Factory, Builder, Prototype]
   S --&gt; S1[Adapter, Decorator, Proxy, Facade, Composite, Bridge, Flyweight]
-  B --&gt; B1[Strategy, Template Method, Observer, Chain, Command, State, ...]
+  B --&gt; B1[Strategy, Template Method, Observer, Chain, Command, State, Iterator, Mediator, Memento, Visitor, Interpreter]
 </pre>
 <div class="callout"><b class="t">How to read the diagrams on this page</b>
 They are UML (Unified Modeling Language) class diagrams. <code>A &lt;|-- B</code>: B extends A. <code>A &lt;|.. B</code>: B implements interface A. <code>A *-- B</code>: A owns B (composition). <code>A o-- B</code>: A holds B but does not own its lifecycle (aggregation). <code>A --&gt; B</code>: A uses/references B. <code>A ..&gt; B</code>: A depends on (creates or calls) B.</div>
@@ -141,7 +141,7 @@ classDiagram
 <h3>Why composition beats inheritance</h3>
 <p>Effective Java (Item 18) shows the classic trap: extending <code>HashSet</code> to count added elements. <code>addAll</code> internally calls <code>add</code>, so every element is counted twice. Your subclass depends on the parent's private implementation details (the <b>fragile base class</b> problem).</p>
 <pre><code class="language-java">// Good: hold a Set and forward to it (composition)
-&lt;pre&gt;&lt;code class="language-java"&gt;class CountingSet&lt;E&gt; {
+class CountingSet&lt;E&gt; {
     private final Set&lt;E&gt; inner;       // any Set, injected
     private int added = 0;
     CountingSet(Set&lt;E&gt; inner) { this.inner = inner; }
@@ -280,8 +280,8 @@ classDiagram
     +header(String, String) Builder
     +build() HttpRequestSpec
   }
-  HttpRequestSpec *-- Builder : nested
-  Builder ..&gt; HttpRequestSpec : builds
+  HttpRequestSpec ..&gt; Builder : builder() creates
+  Builder ..&gt; HttpRequestSpec : build() creates
 </pre>
 <pre><code class="language-java">public record HttpRequestSpec(String url, Duration timeout, Map&lt;String, String&gt; headers) {
     public HttpRequestSpec {                       // compact constructor: validate and copy
@@ -450,7 +450,8 @@ sequenceDiagram
   T-&gt;&gt;S: placeOrder(order)
   S--&gt;&gt;T: return
   T-&gt;&gt;T: commit (or rollback on RuntimeException)
-  T--&gt;&gt;C: result
+  T--&gt;&gt;P: return
+  P--&gt;&gt;C: result
 </pre>
 <div class="callout bad"><b class="t">The self-invocation trap</b>
 A call from one method of a bean to another method of the <i>same</i> bean (<code>this.doWork()</code>) does not go through the proxy, so <code>@Transactional</code> on <code>doWork()</code> is silently ignored. Also, CGLIB cannot proxy <code>final</code> classes or <code>final</code>/<code>private</code> methods. Details in <a href="spring-basics.html">Spring Boot basics</a> and <a href="spring-core.html">Spring core</a>.</div>
@@ -489,7 +490,7 @@ class CheckoutFacade {
         return new OrderConfirmation(paid.id(), s.trackingNo(), total);
     }
 }</code></pre>
-<p><b>In the JDK / Spring:</b> <code>javax.faces.context.FacesContext</code>, <code>java.net.http.HttpClient</code> over sockets and TLS (Transport Layer Security), SLF4J (Simple Logging Facade for Java) is a facade over Logback/Log4j. Spring's <code>JdbcTemplate</code> and <code>RestClient</code> are facades too; an application <b>service layer</b> is usually a facade over repositories and clients.</p>
+<p><b>In the JDK / Spring:</b> <code>java.net.http.HttpClient</code> over sockets and TLS (Transport Layer Security), SLF4J (Simple Logging Facade for Java) is a facade over Logback/Log4j. Spring's <code>JdbcTemplate</code> and <code>RestClient</code> are facades too; an application <b>service layer</b> is usually a facade over repositories and clients.</p>
 <div class="callout warn"><b class="t">When NOT to use it</b>
 When it becomes a "god class" that every feature edits. A facade should orchestrate, not contain the business rules of its subsystems.</div>
 
@@ -572,17 +573,17 @@ When only one dimension varies. Bridge is a design-up-front decision; if you onl
 <p><b>Intent:</b> share many small, immutable objects instead of creating duplicates, to save memory. The shared part is <i>intrinsic</i> state; the varying part (<i>extrinsic</i> state) is passed in by the caller.</p>
 <pre class="mermaid">
 classDiagram
-  class GlyphFactory {
+  class Glyphs {
     -Map cache
-    +get(char c, Font f) Glyph
+    +of(char c, String font)$ Glyph
   }
   class Glyph {
     +char symbol
-    +Font font
+    +String font
     +draw(int x, int y)
   }
-  GlyphFactory o-- Glyph : caches
-  Editor ..&gt; GlyphFactory
+  Glyphs o-- Glyph : caches
+  Editor ..&gt; Glyphs
 </pre>
 <pre><code class="language-java">record Glyph(char symbol, String font) { void draw(int x, int y) { ... } }   // immutable = safe to share
 
@@ -613,7 +614,6 @@ classDiagram
   class ShippingStrategy {
     &lt;&lt;interface&gt;&gt;
     +cost(Parcel) Money
-    +carrier() String
   }
   ShippingCalculator o-- ShippingStrategy
   ShippingStrategy &lt;|.. DhlStrategy
@@ -793,20 +793,20 @@ classDiagram
     +execute()
     +undo()
   }
-  class AddItemCommand {
+  class AddItem {
     -Cart cart
     -Item item
   }
-  class RemoveItemCommand
+  class RemoveItem
   class CommandHistory {
     -Deque~Command~ done
     +run(Command)
     +undoLast()
   }
-  Command &lt;|.. AddItemCommand
-  Command &lt;|.. RemoveItemCommand
+  Command &lt;|.. AddItem
+  Command &lt;|.. RemoveItem
   CommandHistory o-- Command
-  AddItemCommand --&gt; Cart : receiver
+  AddItem --&gt; Cart : receiver
 </pre>
 <pre><code class="language-java">interface Command { void execute(); void undo(); }
 
@@ -840,7 +840,7 @@ stateDiagram-v2
 </pre>
 <pre class="mermaid">
 classDiagram
-  class OrderState {
+  class DocState {
     &lt;&lt;sealed interface&gt;&gt;
   }
   class Draft {
@@ -858,10 +858,10 @@ classDiagram
     &lt;&lt;record&gt;&gt;
     +String reason
   }
-  OrderState &lt;|.. Draft
-  OrderState &lt;|.. Submitted
-  OrderState &lt;|.. Approved
-  OrderState &lt;|.. Rejected
+  DocState &lt;|.. Draft
+  DocState &lt;|.. Submitted
+  DocState &lt;|.. Approved
+  DocState &lt;|.. Rejected
 </pre>
 <pre><code class="language-java">sealed interface DocState permits Draft, Submitted, Approved, Rejected {}
 record Draft() implements DocState {}
@@ -1042,6 +1042,29 @@ static int eval(Expr e) {
 <p><b>Still classic Visitor in the JDK:</b> <code>javax.lang.model.element.ElementVisitor</code> (annotation processors), <code>java.nio.file.FileVisitor</code> with <code>Files.walkFileTree</code>, ASM bytecode visitors, Spring's <code>BeanDefinitionVisitor</code>.</p>
 <div class="callout warn"><b class="t">When NOT to use it (either form)</b>
 When the hierarchy keeps growing and operations are few: then put the method on the classes (plain polymorphism). Visitor/switch is best for a <b>stable set of types</b> with a <b>growing set of operations</b> (compilers, ASTs (Abstract Syntax Trees), document models, domain events). Classic Visitor still wins when the hierarchy is open (not sealed) or lives in a library you can't seal.</div>
+
+<h3 id="interpreter">Interpreter</h3>
+<p><b>Intent:</b> represent a small language's grammar as a class tree (one class per rule) and evaluate a sentence by walking that tree. The <code>Expr</code> example above <i>is</i> an Interpreter: <code>Num</code> is a terminal expression, <code>Add</code>/<code>Mul</code> are non-terminal ones, and <code>eval</code> interprets the tree.</p>
+<pre class="mermaid">
+classDiagram
+  class Expr {
+    &lt;&lt;sealed interface&gt;&gt;
+  }
+  class Num {
+    +int v
+  }
+  class Add {
+    +Expr l
+    +Expr r
+  }
+  Expr &lt;|.. Num : terminal
+  Expr &lt;|.. Add : non-terminal
+  Add *-- Expr : l, r
+  Client ..&gt; Expr : eval(tree)
+</pre>
+<p><b>In the JDK / Spring:</b> <code>java.util.regex.Pattern</code> (compiles a regex into a tree of match nodes), <code>java.text.Format</code> subclasses, Spring's SpEL (Spring Expression Language, <code>#{...}</code> and <code>@PreAuthorize("hasRole('ADMIN')")</code>) parsed into an AST.</p>
+<div class="callout warn"><b class="t">When NOT to use it</b>
+For anything beyond a tiny grammar: use a parser generator (ANTLR) or an existing expression language (SpEL) instead of hand-writing a class per rule.</div>
 
 <h2 id="modern">Modern and functional idioms <span class="lvl l3">Deep dive</span></h2>
 <p>Many GoF patterns exist because 1994 C++ and Java had no functions as values and no algebraic data types. Modern Java has both, so several patterns collapse to a single line or a type declaration.</p>
@@ -1239,6 +1262,7 @@ For fixed queries a derived query method (<code>findByStatusAndTotalGreaterThan<
 <tr><td>Many objects all talking to each other</td><td>Mediator</td><td>Events, a coordinating service</td></tr>
 <tr><td>Undo / restore a previous state</td><td>Memento</td><td>Immutable record snapshots</td></tr>
 <tr><td>New operations over a fixed set of types</td><td>Visitor</td><td>Pattern-matching <code>switch</code> on sealed types</td></tr>
+<tr><td>Evaluate rules or expressions in a tiny language</td><td>Interpreter</td><td>SpEL, sealed <code>Expr</code> tree + <code>switch</code></td></tr>
 <tr><td>Hide persistence from business code</td><td>Repository</td><td>Spring Data interfaces</td></tr>
 <tr><td>Endless <code>if (x != null)</code></td><td>Null Object / Optional</td><td><code>Optional</code>, empty collections</td></tr>
 <tr><td>Users combine many search filters</td><td>Specification</td><td><code>JpaSpecificationExecutor</code></td></tr>

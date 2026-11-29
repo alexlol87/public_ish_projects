@@ -38,7 +38,7 @@
 </pre>
 <ul>
 <li><b>JDK</b> (Java Development Kit): compiler, tools (<code>javac</code>, <code>jar</code>, <code>jcmd</code>, <code>jfr</code>…) and a runtime.</li>
-<li><b>JRE</b> (Java Runtime Environment): only the runtime. Since Java 11 there is no separate JRE download; you build a trimmed runtime with <code>jlink</code> instead.</li>
+<li><b>JRE</b> (Java Runtime Environment): only the runtime. Since Java 11 Oracle no longer ships a separate JRE (some vendors, e.g. Temurin, still publish JRE builds); the standard way is to build a trimmed runtime with <code>jlink</code>.</li>
 <li><b>HotSpot</b>: the JVM implementation inside OpenJDK builds (Temurin, Corretto, Oracle JDK, Zulu…). Everything on this page is about HotSpot.</li>
 </ul>
 
@@ -262,7 +262,7 @@ java -XX:+PrintCompilation -jar app.jar | head
 <tr><td>Epsilon</td><td><code>-XX:+UseEpsilonGC</code> (experimental)</td><td>Never collects</td><td>Benchmarks and short-lived tests only</td></tr>
 </table>
 <h3>How G1 works</h3>
-<p>G1 splits the heap into ~2000 equal <b>regions</b> (1–32 MB each). Each region is Eden, Survivor, Old or Humongous (an object larger than half a region). It collects the regions with the most garbage first, hence "Garbage-First", and picks how many to collect so the pause stays under the target.</p>
+<p>G1 splits the heap into ~2048 equal <b>regions</b> (ergonomically 1–32 MB each; settable up to 512 MB since Java 18 with <code>-XX:G1HeapRegionSize</code>). Each region is Eden, Survivor, Old or Humongous (an object larger than half a region). It collects the regions with the most garbage first, hence "Garbage-First", and picks how many to collect so the pause stays under the target.</p>
 <figure>
 <svg viewBox="0 0 760 120" role="img" aria-label="G1 heap divided into regions of different roles">
   <g font-size="11">
@@ -353,7 +353,7 @@ java -XX:ArchiveClassesAtExit=app/app.jsa -Dspring.context.exit=onRefresh -jar a
 <table>
 <tr><th>JEP</th><th>Java</th><th>What goes into the cache</th></tr>
 <tr><td>483 Ahead-of-Time Class Loading &amp; Linking</td><td>24</td><td>Classes already loaded <i>and linked</i>, as if the app had just started. Reported ~40 % faster startup for a Spring PetClinic.</td></tr>
-<tr><td>514 AOT Command-Line Ergonomics</td><td>25</td><td>One-step creation: <code>-XX:AOTCacheOutput</code></td></tr>
+<tr><td>514 AOT Command-Line Ergonomics</td><td>25</td><td>One-step creation: <code>-XX:AOTCacheOutput</code> (the launcher runs training and then cache creation as two sub-invocations; <code>JDK_AOT_VM_OPTIONS</code> passes flags only to the creation step)</td></tr>
 <tr><td>515 AOT Method Profiling</td><td>25</td><td>Method execution profiles from training, so the JIT compiles hot methods right away: faster <i>warmup</i></td></tr>
 </table>
 <pre><code class="language-bash"># Java 24: three steps
@@ -422,7 +422,7 @@ java -XX:AOTCache=app.aot -jar app.jar</code></pre>
 </table>
 
 <h2 id="interview">Interview questions <span class="lvl l3">Deep dive</span></h2>
-<details class="qa"><summary><span class="qn">Q1</span>What is the difference between JDK, JRE and JVM?</summary><div class="ans"><p>JVM = the engine that runs bytecode. JRE = JVM + standard libraries. JDK = JRE + development tools (<code>javac</code>, <code>jlink</code>, <code>jcmd</code>…). Since Java 11 vendors ship only JDKs; a minimal runtime is built with <code>jlink</code>.</p></div></details>
+<details class="qa"><summary><span class="qn">Q1</span>What is the difference between JDK, JRE and JVM?</summary><div class="ans"><p>JVM = the engine that runs bytecode. JRE = JVM + standard libraries. JDK = JRE + development tools (<code>javac</code>, <code>jlink</code>, <code>jcmd</code>…). Since Java 11 Oracle ships only JDKs (some vendors still offer JRE builds); a minimal runtime is built with <code>jlink</code>.</p></div></details>
 <details class="qa"><summary><span class="qn">Q2</span>Explain parent delegation. Why does it exist?</summary><div class="ans"><p>A class loader asks its parent first and only loads the class itself if the parent cannot. It guarantees core classes like <code>java.lang.String</code> always come from the bootstrap loader (security and consistency) and avoids loading the same class twice.</p></div></details>
 <details class="qa"><summary><span class="qn">Q3</span>Why is Java slow at startup and fast later?</summary><div class="ans"><p>At start, classes are loaded, verified and interpreted. The JIT compiles hot methods only after collecting profiles (C1 after a few hundred calls, C2 after thousands). C2 code uses speculative optimisations (inlining, escape analysis) that can beat static compilers. CDS, the AOT cache (Java 24–25) or native image reduce the startup part.</p></div></details>
 <details class="qa"><summary><span class="qn">Q4</span>What is stored on the stack vs the heap?</summary><div class="ans"><p>Stack (per thread): frames with primitive local variables and <i>references</i>. Heap (shared): all objects and arrays, including their fields. <code>int x = 5</code> in a method lives on the stack; <code>new int[5]</code> lives on the heap, its reference on the stack. The JIT may skip a heap allocation entirely via escape analysis.</p></div></details>

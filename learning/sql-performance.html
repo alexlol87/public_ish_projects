@@ -291,9 +291,9 @@ Name the columns, or use a projection/DTO in JPA.</div>
 <p>In PostgreSQL readers never block writers and writers never block readers (thanks to MVCC, Multi-Version Concurrency Control; see <a href="postgresql.html#mvcc">MVCC</a>). Locks matter when two transactions want to <i>change</i> the same thing.</p>
 <table>
 <tr><th>Lock</th><th>Taken by</th><th>Blocks</th></tr>
-<tr><td>Row: <code>FOR UPDATE</code></td><td><code>UPDATE</code>/<code>DELETE</code> (implicit), <code>SELECT ... FOR UPDATE</code></td><td>other writers and lockers of that row, until commit</td></tr>
+<tr><td>Row: <code>FOR UPDATE</code></td><td><code>DELETE</code> and <code>UPDATE</code> of key columns (implicit), <code>SELECT ... FOR UPDATE</code></td><td>other writers and lockers of that row, until commit</td></tr>
 <tr><td>Row: <code>FOR NO KEY UPDATE</code></td><td>UPDATE not touching key columns</td><td>like FOR UPDATE but lets FK checks (<code>FOR KEY SHARE</code>) through</td></tr>
-<tr><td>Row: <code>FOR SHARE</code> / <code>FOR KEY SHARE</code></td><td>explicit; FK checks take KEY SHARE on the parent</td><td>writers of that row</td></tr>
+<tr><td>Row: <code>FOR SHARE</code> / <code>FOR KEY SHARE</code></td><td>explicit; FK checks take KEY SHARE on the parent</td><td>FOR SHARE: all writers of that row; FOR KEY SHARE: only DELETE and key changes</td></tr>
 <tr><td>Table: <code>ACCESS EXCLUSIVE</code></td><td>most <code>ALTER TABLE</code>, <code>DROP</code>, <code>VACUUM FULL</code></td><td>everything, even SELECT</td></tr>
 </table>
 <h3>Pessimistic read-modify-write</h3>
@@ -331,7 +331,7 @@ RETURNING jobs.*;</code></pre>
 </pre>
 <ul>
 <li>Prevent: lock rows in a consistent order (sort product ids before updating), keep transactions short, don't call remote services inside a transaction.</li>
-<li>Handle: catch the error (Spring maps it to <code>CannotAcquireLockException</code>/<code>DeadlockLoserDataAccessException</code>) and retry the whole transaction.</li>
+<li>Handle: catch the error (Spring translates 40P01, 40001 and lock timeouts into subclasses of <code>PessimisticLockingFailureException</code>; catch that base type) and retry the whole transaction.</li>
 <li>DDL (Data Definition Language) danger: <code>ALTER TABLE</code> waits for an ACCESS EXCLUSIVE lock and every query behind it queues too. Set <code>lock_timeout</code> in migrations.</li>
 <li>Inspect live blocking with <a href="postgresql.html#views">pg_locks and pg_blocking_pids()</a>.</li>
 </ul>

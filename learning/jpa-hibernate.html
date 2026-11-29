@@ -110,7 +110,7 @@ public record Address(String street, String city, @Column(length = 2) String cou
 <tr><th>Strategy</th><th>How the id is created</th><th>Consequence</th></tr>
 <tr><td><code>IDENTITY</code></td><td>Database auto-increment / identity column. The id exists only <em>after</em> the INSERT runs.</td><td>Hibernate must run each INSERT immediately on <code>persist()</code> to learn the id, so <b>JDBC insert batching is disabled</b> for that entity.</td></tr>
 <tr><td><code>SEQUENCE</code></td><td>Hibernate calls <code>select nextval('order_seq')</code> <em>before</em> the insert. With <code>allocationSize = 50</code> (the pooled optimizer) it fetches one value and hands out 50 ids from memory.</td><td>Inserts can wait for flush and be <b>batched</b>. The best choice on PostgreSQL and Oracle. The sequence's <code>INCREMENT BY</code> must equal <code>allocationSize</code>.</td></tr>
-<tr><td><code>UUID</code> (JPA 3.1+)</td><td>Generated in Java: <code>@GeneratedValue(strategy = GenerationType.UUID) UUID id;</code></td><td>Batching works, no database call. Random v4 UUIDs spread inserts across the index. Hibernate's <code>@UuidGenerator(style = TIME)</code> gives time-ordered ones.</td></tr>
+<tr><td><code>UUID</code> (JPA 3.1+)</td><td>Generated in Java: <code>@GeneratedValue(strategy = GenerationType.UUID) UUID id;</code></td><td>Batching works, no database call. Random v4 UUIDs spread inserts across the index. Hibernate's <code>@UuidGenerator(style = VERSION_7)</code> (Hibernate 7, incubating) or <code>style = TIME</code> gives time-ordered ones that insert at the end of the index.</td></tr>
 <tr><td><code>AUTO</code> (default)</td><td>The provider picks. Hibernate 6+ picks a sequence named <code>&lt;entity&gt;_SEQ</code> on databases that support sequences.</td><td>Be explicit instead, so a database change does not change your ids.</td></tr>
 </table>
 <pre><code class="language-sql">-- SEQUENCE with allocationSize 50: one round trip, 50 ids
@@ -174,7 +174,7 @@ stateDiagram-v2
   Managed --> Detached: transaction ends, clear(), detach()
   Detached --> Managed: merge() returns a managed copy
   Removed --> [*]: flush runs DELETE
-  Managed --> Managed: find() or query loads it, flush writes changes
+  [*] --> Managed: find() or query loads a row
 </pre>
 <table>
 <tr><th>State</th><th>Meaning</th><th>Changes saved?</th></tr>
@@ -298,7 +298,7 @@ public class Enrollment {
 <pre><code class="language-java">@Transactional(readOnly = true)
 public Order load(long id) { return orderRepository.findById(id).orElseThrow(); }
 
-// in the controller, after the transaction has ended:
+// in the controller, after the transaction has ended (with open-in-view disabled, see below):
 Order o = service.load(42);
 o.getLines().size();   // org.hibernate.LazyInitializationException:
                        // failed to lazily initialize a collection of role: Order.lines: could not initialize proxy - no Session</code></pre>
@@ -433,7 +433,7 @@ List&lt;Order&gt; lastDay();                                    // native SQL: t
 @Modifying(clearAutomatically = true, flushAutomatically = true)
 @Query("update Order o set o.status = :to where o.status = :from")
 int bulkMove(OrderStatus from, OrderStatus to);           // needs @Transactional on the caller</code></pre>
-<p>Named parameters bind by Java parameter name (compile with <code>-parameters</code>, which Spring Boot's build plugins do) or use <code>@Param("cid")</code>. Since Spring Data JPA 3.x, JPQL in <code>@Query</code> is parsed at startup, so syntax errors fail fast.</p>
+<p>Named parameters bind by Java parameter name (compile with <code>-parameters</code>, which Spring Boot's build plugins do) or use <code>@Param("cid")</code>. Spring Data validates JPQL in <code>@Query</code> at startup (it creates the query once while building the repository), so JPQL syntax errors and unknown entity fields fail fast. Native queries are not checked until they run.</p>
 
 <h3>Projections: interface and record</h3>
 <pre><code class="language-java">// Interface projection: Spring Data selects only these columns (closed projection)
@@ -672,7 +672,7 @@ spring:
 <tr><th>Spring Boot</th><th>Hibernate</th><th>Jakarta Persistence</th><th>Spring Data JPA</th></tr>
 <tr><td>2.7</td><td>5.6</td><td>JPA 2.2 (<code>javax.persistence</code>)</td><td>2.7</td></tr>
 <tr><td>3.0 to 3.5</td><td>6.1 to 6.6</td><td>3.1 (<code>jakarta.persistence</code>)</td><td>3.x</td></tr>
-<tr><td>4.0 (Nov 2025)</td><td>7.x (7.1 baseline; Boot 4.0.x manages 7.2)</td><td>3.2 (Jakarta EE 11)</td><td>4.0 (release train 2025.1)</td></tr>
+<tr><td>4.0 (Nov 2025)</td><td>7.2 (Spring Framework 7 requires 7.1+)</td><td>3.2 (Jakarta EE 11)</td><td>4.0 (release train 2025.1)</td></tr>
 </table>
 <h3>Hibernate 6 (Boot 3)</h3>
 <ul>
@@ -693,7 +693,7 @@ spring:
 <li>Derived queries are now built as JPQL strings instead of Criteria API objects (the Spring team reports clear throughput gains), single results use <code>getSingleResultOrNull()</code>.</li>
 <li>AOT (Ahead-Of-Time) repositories: query methods are generated as source at build time, enabled by default for AOT builds (<code>spring.aot.jpa.repositories.enabled=false</code> to disable). Helps GraalVM native images and startup.</li>
 <li>New <code>PredicateSpecification</code>, <code>UpdateSpecification</code>, <code>DeleteSpecification</code>; vector search methods via <code>hibernate-vector</code>.</li>
-<li>Spring Framework 7: <code>EntityManager</code> can be injected by plain constructor injection, without <code>@PersistenceContext</code>.</li>
+<li>Spring Framework 7: the <code>EntityManagerFactory</code> bean itself exposes the shared, transaction-bound <code>EntityManager</code>, so plain constructor injection works without <code>@PersistenceContext</code> (Spring Data's own registrar for this is deprecated).</li>
 </ul>
 
 <h2 id="pitfalls">Common pitfalls cheat sheet <span class="lvl l3">Deep dive</span></h2>

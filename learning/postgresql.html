@@ -200,7 +200,7 @@ CREATE INDEX products_color_idx ON products ((attrs -&gt;&gt; 'color'));        
 <h2 id="partitioning">Partitioning <span class="lvl l2">How it works</span></h2>
 <p>Partitioning splits one logical table into several physical child tables. The app still queries <code>orders</code>; PostgreSQL routes rows and prunes partitions that cannot match. Like filing invoices in one folder per month.</p>
 <pre><code class="language-sql">CREATE TABLE orders (
-  id          bigint GENERATED ALWAYS AS IDENTITY,
+  id          bigint GENERATED ALWAYS AS IDENTITY,   -- identity on a partitioned table: PG 17+
   customer_id bigint,
   status      text NOT NULL,
   total       numeric(12,2) NOT NULL,
@@ -219,6 +219,7 @@ CREATE TABLE events (...) PARTITION BY HASH (id);
 CREATE TABLE events_0 PARTITION OF events FOR VALUES WITH (MODULUS 4, REMAINDER 0);
 
 -- retention: instant, no vacuum debt
+-- (CONCURRENTLY is refused while a DEFAULT partition exists; then detach without it)
 ALTER TABLE orders DETACH PARTITION orders_2024_01 CONCURRENTLY;
 DROP TABLE orders_2024_01;</code></pre>
 <pre class="mermaid">flowchart TB
@@ -248,7 +249,7 @@ DROP TABLE orders_2024_01;</code></pre>
 </table>
 <pre><code class="language-sql">-- needs shared_preload_libraries = 'pg_stat_statements' in postgresql.conf, then:
 CREATE EXTENSION pg_stat_statements;
-SELECT calls, round(total_exec_time) AS total_ms, round(mean_exec_time, 1) AS mean_ms, rows, query
+SELECT calls, round(total_exec_time) AS total_ms, round(mean_exec_time::numeric, 1) AS mean_ms, rows, query
 FROM pg_stat_statements ORDER BY total_exec_time DESC LIMIT 10;
 
 -- pgvector: 5 most similar products by embedding
@@ -339,7 +340,7 @@ FROM pg_statio_user_tables ORDER BY pg_total_relation_size(relid) DESC LIMIT 10;
 <table>
 <tr><th>pool_mode</th><th>Server connection is returned…</th><th>Trade-off</th></tr>
 <tr><td><code>session</code></td><td>when the client disconnects</td><td>everything works; little gain with app-side pools</td></tr>
-<tr><td><code>transaction</code></td><td>after each transaction</td><td>best multiplexing; session state does not survive between transactions: no session-level <code>SET</code>, advisory locks, <code>LISTEN</code>, temp tables. Prepared statements work since PgBouncer 1.21 with <code>max_prepared_statements</code></td></tr>
+<tr><td><code>transaction</code></td><td>after each transaction</td><td>best multiplexing; session state does not survive between transactions: no session-level <code>SET</code>, advisory locks, <code>LISTEN</code>, temp tables. Protocol-level prepared statements (what JDBC uses) work since PgBouncer 1.21 with <code>max_prepared_statements</code> &gt; 0; on by default (200) since 1.24</td></tr>
 <tr><td><code>statement</code></td><td>after each statement</td><td>no multi-statement transactions; rarely used</td></tr>
 </table>
 <p>With PgBouncer you still keep a small HikariCP pool in each app (it saves the hop to PgBouncer). Cloud SQL offers Managed Connection Pooling; on Kubernetes PgBouncer often runs as a sidecar or a small deployment.</p>
@@ -353,7 +354,7 @@ pg_dumpall --globals-only &gt; roles.sql     # roles and tablespaces are not in 
 
 # physical: whole cluster, base for replicas and PITR
 pg_basebackup -D /backups/base -X stream -P
-pg_basebackup -D /backups/incr --incremental=/backups/base/backup_manifest   # PG 17+
+pg_basebackup -D /backups/incr --incremental=/backups/base/backup_manifest   # PG 17+, needs summarize_wal = on
 pg_combinebackup /backups/base /backups/incr -o /backups/full                # PG 17+</code></pre>
 <pre class="mermaid">flowchart LR
   BB["base backup<br/>Sunday 02:00"] --> W1["WAL archive<br/>Sun ... Wed"]
@@ -472,7 +473,7 @@ class CustomerQueries {
 <ul>
 <li>Migrations that are safe on a live database: <code>CREATE INDEX CONCURRENTLY</code> (put it in its own migration and disable Flyway's transaction for it: <code>-- flyway:executeInTransaction=false</code>, or a <code>V3__x.sql.conf</code> file), add constraints <code>NOT VALID</code> then validate, set <code>lock_timeout</code>.</li>
 <li>Test against real PostgreSQL with Testcontainers and <code>@ServiceConnection</code>, not H2: types, <code>ON CONFLICT</code>, JSONB and locking behave differently (<a href="spring-testing.html">Spring testing</a>).</li>
-<li>Catch <code>DuplicateKeyException</code> (SQLSTATE 23505) and retry on <code>CannotAcquireLockException</code>/serialization failures (40001, 40P01).</li>
+<li>Catch <code>DuplicateKeyException</code> (SQLSTATE 23505) and retry on <code>PessimisticLockingFailureException</code>, which covers serialization failures (40001), deadlocks (40P01) and lock timeouts.</li>
 <li>Use a dedicated app role with only the rights it needs; run migrations with a separate owner role if possible.</li>
 </ul></div>
 
@@ -484,7 +485,7 @@ class CustomerQueries {
 <details class="qa"><summary><span class="qn">Q5</span>jsonb vs json?</summary><div class="ans"><p><code>json</code> stores text as-is (keeps whitespace, key order, duplicates) and reparses each time. <code>jsonb</code> stores a parsed binary form: faster to query, GIN-indexable, supports containment <code>@&gt;</code>. Use jsonb unless you must keep the exact text.</p></div></details>
 <details class="qa"><summary><span class="qn">Q6</span>What causes table bloat and how do you fix it?</summary><div class="ans"><p>Dead tuples that vacuum cannot remove (long transactions, idle-in-transaction sessions, stale replication slots) or cannot keep up with. Fix the cause, tune per-table autovacuum, then compact with pg_repack or REPACK CONCURRENTLY (PG 19); VACUUM FULL locks the table.</p></div></details>
 <details class="qa"><summary><span class="qn">Q7</span>What does work_mem do and why is setting it high dangerous?</summary><div class="ans"><p>It is the memory per sort or hash operation before spilling to disk. One query can use several multiples, times every concurrent connection, so a large global value can exhaust RAM. Raise it per session or role for heavy reports.</p></div></details>
-<details class="qa"><summary><span class="qn">Q8</span>When would you use PgBouncer, and what breaks in transaction mode?</summary><div class="ans"><p>When many app instances would otherwise open too many connections. In transaction mode, session state is lost between transactions: session SET, advisory session locks, LISTEN/NOTIFY, temp tables; prepared statements need PgBouncer 1.21+ with max_prepared_statements.</p></div></details>
+<details class="qa"><summary><span class="qn">Q8</span>When would you use PgBouncer, and what breaks in transaction mode?</summary><div class="ans"><p>When many app instances would otherwise open too many connections. In transaction mode, session state is lost between transactions: session SET, advisory session locks, LISTEN/NOTIFY, temp tables; prepared statements need PgBouncer 1.21+ with max_prepared_statements set (default 200 since 1.24).</p></div></details>
 <details class="qa"><summary><span class="qn">Q9</span>pg_dump or physical backups?</summary><div class="ans"><p>pg_dump for portable, per-database, cross-version copies. Physical base backup plus archived WAL for fast restore of large clusters and PITR to any second. Production usually needs the physical kind (pgBackRest or managed backups), plus regular test restores.</p></div></details>
 <details class="qa"><summary><span class="qn">Q10</span>Name three PostgreSQL 18 features.</summary><div class="ans"><p>Asynchronous I/O (io_method), <code>uuidv7()</code>, virtual generated columns as default, B-tree skip scan, OLD/NEW in RETURNING, temporal WITHOUT OVERLAPS constraints, OAuth authentication, statistics kept across pg_upgrade.</p></div></details>
 

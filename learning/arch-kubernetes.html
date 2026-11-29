@@ -297,8 +297,9 @@ spec:
     cpu: "500m"        # half a core, used for scheduling and HPA percentages
     memory: "768Mi"
   limits:
-    memory: "768Mi"    # = request: predictable, never evicted for memory first
-    # no CPU limit: avoids throttling during JVM startup and GC; many teams prefer this</code></pre>
+    memory: "768Mi"    # = request: predictable memory, not evicted ahead of pods using more than they requested
+    # no CPU limit: avoids throttling during JVM startup and GC; many teams prefer this
+    # (without a CPU limit the pod is Burstable, not Guaranteed)</code></pre>
 <table>
 <tr><th>QoS (Quality of Service) class</th><th>When</th><th>Evicted under node pressure</th></tr>
 <tr><td>Guaranteed</td><td>Every container has CPU and memory limits equal to requests</td><td>Last</td></tr>
@@ -333,6 +334,7 @@ management:
           include: readinessState,db  # optional: add critical dependencies to READINESS only
   server:
     port: 8081                        # keep actuator off the public port</code></pre>
+<div class="callout warn"><b class="t">Probes on a separate management port</b>With <code>management.server.port</code> set, the probe endpoints run on a separate web server, so they can report UP while the main app's Tomcat is stuck. Spring Boot's docs suggest also exposing them on the main port with <code>management.endpoint.health.probes.add-additional-paths=true</code> (gives <code>/livez</code> and <code>/readyz</code> on port 8080) and pointing the probes there.</div>
 <div class="callout bad"><b class="t">Database in the liveness probe</b>If the database blips, every pod's liveness fails, Kubernetes restarts all of them at once, and the restart storm makes the outage worse. Restarting your app does not fix the database. Put external dependencies (if anywhere) in readiness, and think twice even there.</div>
 <pre class="mermaid">
 sequenceDiagram
@@ -483,7 +485,7 @@ spec:
       serviceAccountName: orders
       terminationGracePeriodSeconds: 45
       securityContext:
-        runAsNonRoot: true
+        runAsNonRoot: true                # image must set a numeric non-root USER, or the pod won't start
         seccompProfile: { type: RuntimeDefault }
       topologySpreadConstraints:          # spread replicas across zones
         - maxSkew: 1
@@ -516,7 +518,7 @@ spec:
             failureThreshold: 3
           lifecycle:
             preStop:
-              sleep: { seconds: 10 }   # native sleep action (beta and on by default since 1.30); let endpoints update
+              sleep: { seconds: 10 }   # native sleep action (beta since 1.30, stable since 1.34); let endpoints update
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

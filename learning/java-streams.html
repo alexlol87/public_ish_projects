@@ -207,7 +207,7 @@ String letters = "hello".chars().filter(Character::isLetter)
 <pre><code class="language-java">Optional&lt;User&gt; user = repo.findByEmail(email);
 
 String city = user.map(User::address).map(Address::city).orElse("unknown");
-User u      = user.orElseThrow(() -&gt; new NotFoundException(email));    // Java 10: orElseThrow()
+User u      = user.orElseThrow(() -&gt; new NotFoundException(email));    // no-arg orElseThrow() since Java 10
 user.ifPresentOrElse(this::greet, () -&gt; log.info("no user"));           // Java 9
 Optional&lt;User&gt; any = user.or(() -&gt; repo.findByPhone(phone));            // Java 9: fallback Optional
 List&lt;User&gt; found = ids.stream().map(repo::findById).flatMap(Optional::stream).toList(); // Java 9
@@ -356,11 +356,12 @@ public interface OrderMapper {
 <ul>
 <li><b>Security</b>: <code>readObject</code> can instantiate any class on the classpath. Chains of such classes ("gadget chains") have caused many remote code execution vulnerabilities (Apache Commons Collections, 2015). Mitigation since Java 9: deserialization filters (JEP 290), context-specific filters in Java 17 (JEP 415).</li>
 <li><b>Fragile</b>: tied to class structure; forget <code>serialVersionUID</code> and a recompile breaks old data.</li>
-<li><b>Java-only</b>, verbose, slow. Brian Goetz has called it a "horrible mistake".</li>
+<li><b>Java-only</b>, verbose, slow. Mark Reinhold (Java's chief architect) has called it a "horrible mistake" made in 1997.</li>
 </ul>
 <p>Records serialize more safely (always through the canonical constructor). Still, prefer JSON, Protobuf or Avro (see <a href="kafka.html">Kafka</a>).</p>
 <h3>Jackson JSON</h3>
-<pre><code class="language-java">ObjectMapper mapper = new ObjectMapper()
+<pre><code class="language-java">// Jackson 2 style (Spring Boot 3.x); Jackson 3 version in the callout below
+ObjectMapper mapper = new ObjectMapper()
     .registerModule(new JavaTimeModule())                         // Instant, LocalDate
     .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS)
     .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);  // tolerant reader
@@ -373,13 +374,13 @@ public record Customer(
     @JsonProperty("customer_id") String id,
     @JsonIgnore String internalNote,
     @JsonFormat(shape = JsonFormat.Shape.STRING) BigDecimal credit) { }</code></pre>
-<div class="callout"><b class="t">Jackson 3 and Spring Boot 4</b>Spring Boot 4 uses Jackson 3 by default: packages moved from <code>com.fasterxml.jackson.databind</code> to <code>tools.jackson.databind</code>, mappers are immutable and built with <code>JsonMapper.builder()</code>, exceptions are unchecked, and java.time support is built in. Annotations (<code>@JsonProperty</code> etc.) keep their old <code>com.fasterxml.jackson.annotation</code> package. In Spring, inject the auto-configured mapper rather than creating your own, so <code>spring.jackson.*</code> properties apply.</div>
+<div class="callout"><b class="t">Jackson 3 and Spring Boot 4</b>Spring Boot 4 uses Jackson 3 by default: packages moved from <code>com.fasterxml.jackson.databind</code> to <code>tools.jackson.databind</code>, mappers are immutable and built with <code>JsonMapper.builder()</code>, exceptions are unchecked (<code>JacksonException</code> extends <code>RuntimeException</code>), and java.time support is built in (no <code>JavaTimeModule</code>). Two defaults changed: dates are written as ISO-8601 strings (<code>WRITE_DATES_AS_TIMESTAMPS</code> is now false) and properties are sorted alphabetically; <code>spring.jackson.use-jackson2-defaults=true</code> restores the old behaviour. Customise with a <code>JsonMapperBuilderCustomizer</code> bean: <code>JsonMapper mapper = JsonMapper.builder().disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES).build();</code> Annotations (<code>@JsonProperty</code> etc.) keep their old <code>com.fasterxml.jackson.annotation</code> package. In Spring, inject the auto-configured mapper rather than creating your own, so <code>spring.jackson.*</code> properties apply.</div>
 <div class="callout bad"><b class="t">Polymorphic typing</b>Never enable default typing (<code>activateDefaultTyping</code>) for untrusted input: it reopens the gadget-chain problem. For type hierarchies use <code>@JsonTypeInfo(use = Id.NAME)</code> + <code>@JsonSubTypes</code>, which works nicely with sealed interfaces.</div>
 
 <h2 id="io">I/O vs NIO and the Files API <span class="lvl l3">Deep dive</span></h2>
 <p>Classic I/O (<code>java.io</code>) is a water pipe: bytes flow one way through a stream, and the thread waits while it flows. NIO (<code>java.nio</code>, New I/O, Java 1.4) is a bucket brigade: you fill a <b>buffer</b>, hand it to a <b>channel</b>, and with a <b>selector</b> one thread can watch many channels. NIO.2 (Java 7) added <code>Path</code> and <code>Files</code>.</p>
 <table>
-<tr><th></th><th><code>java.io</code></th><th><code>java.nio</code></th></tr>
+<tr><th>Aspect</th><th><code>java.io</code></th><th><code>java.nio</code></th></tr>
 <tr><td>Unit</td><td><code>InputStream</code>/<code>OutputStream</code> (bytes), <code>Reader</code>/<code>Writer</code> (chars)</td><td><code>Channel</code> + <code>ByteBuffer</code></td></tr>
 <tr><td>Blocking</td><td>Always blocking</td><td>Blocking or non-blocking (<code>Selector</code>)</td></tr>
 <tr><td>Direction</td><td>One-way</td><td>Channels can read and write</td></tr>

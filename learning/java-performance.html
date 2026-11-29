@@ -157,7 +157,7 @@ int sum = nums.stream().mapToInt(Integer::intValue).sum();
 <tr><th>Collection</th><th>get / contains</th><th>add</th><th>remove</th><th>Notes</th></tr>
 <tr><td><code>ArrayList</code></td><td>get(i) O(1), contains O(n)</td><td>O(1) amortised at end</td><td>O(n) (shifts)</td><td>Default list. Contiguous, CPU-cache friendly.</td></tr>
 <tr><td><code>LinkedList</code></td><td>O(n)</td><td>O(1) at ends</td><td>O(1) with iterator</td><td>Almost never faster than ArrayList/ArrayDeque in practice.</td></tr>
-<tr><td><code>ArrayDeque</code></td><td>-</td><td>O(1) both ends</td><td>O(1) both ends</td><td>Use for stacks and queues (not <code>Stack</code>).</td></tr>
+<tr><td><code>ArrayDeque</code></td><td>no index; contains O(n)</td><td>O(1) both ends</td><td>O(1) both ends</td><td>Use for stacks and queues (not <code>Stack</code>).</td></tr>
 <tr><td><code>HashMap</code> / <code>HashSet</code></td><td>O(1) average</td><td>O(1) average</td><td>O(1)</td><td>No order. Worst case O(log n) per bucket thanks to treeification.</td></tr>
 <tr><td><code>LinkedHashMap</code></td><td>O(1)</td><td>O(1)</td><td>O(1)</td><td>Insertion/access order; LRU via <code>removeEldestEntry</code>.</td></tr>
 <tr><td><code>TreeMap</code> / <code>TreeSet</code></td><td>O(log n)</td><td>O(log n)</td><td>O(log n)</td><td>Sorted, range queries (<code>subMap</code>, <code>ceilingKey</code>).</td></tr>
@@ -259,17 +259,15 @@ env:
 <tr><td>Spring AOT on the JVM (<code>spring.aot.enabled</code>)</td><td>Boot 3</td><td>small–medium</td><td>Build step, fixed bean conditions</td></tr>
 <tr><td>GraalVM native image</td><td>Boot 3</td><td>start in ~50–100 ms, lower RSS</td><td>Long builds, reflection hints, lower peak throughput (without PGO), different debugging</td></tr>
 </table>
-<pre><code class="language-dockerfile"># Java 25: build an AOT cache during the image build
-FROM eclipse-temurin:25-jdk AS build
-WORKDIR /app
-COPY target/app.jar app.jar
-RUN java -Djarmode=tools -jar app.jar extract --destination out
-# training run: Spring starts the context and exits
-RUN cd out &amp;&amp; java -XX:AOTCacheOutput=app.aot -Dspring.context.exit=onRefresh -jar app.jar
-
+<pre><code class="language-dockerfile"># Java 25: build an AOT cache during the image build.
+# Train on the SAME base image you run on: the cache only works with the identical JDK build.
 FROM eclipse-temurin:25-jre
 WORKDIR /app
-COPY --from=build /app/out .
+COPY target/app.jar app.jar
+RUN java -Djarmode=tools -jar app.jar extract --destination out &amp;&amp; rm app.jar
+WORKDIR /app/out
+# training run: Spring starts the context and exits
+RUN java -XX:AOTCacheOutput=app.aot -Dspring.context.exit=onRefresh -jar app.jar
 ENTRYPOINT ["java", "-XX:AOTCache=app.aot", "-jar", "app.jar"]</code></pre>
 <p>A training run that only starts the context captures startup; a run with representative traffic also captures method profiles (JEP 515) for faster warmup. Details: <a href="java-jvm.html#leyden">AOT cache on the JVM page</a>.</p>
 

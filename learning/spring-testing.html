@@ -248,9 +248,9 @@ class ProductDtoJsonTest {
     @Autowired JacksonTester&lt;ProductDto&gt; json;
 
     @Test
-    void serializesPriceAsString() throws Exception {
+    void serializesPriceAsNumber() throws Exception {
         var written = json.write(new ProductDto(1, "Phone", new BigDecimal("9.90")));
-        assertThat(written).extractingJsonPathStringValue("$.price").isEqualTo("9.90");
+        assertThat(written).extractingJsonPathNumberValue("$.price").isEqualTo(9.9);   // BigDecimal is a JSON number by default
         assertThat(written).doesNotHaveJsonPath("$.internalCost");
     }
 }</code></pre>
@@ -384,7 +384,7 @@ flowchart TB
 <li>Mock the same external boundaries everywhere (e.g. always mock <code>PaymentClient</code>), even if a given test doesn't use it.</li>
 <li>Avoid <code>@DirtiesContext</code>; reset state with SQL scripts or cleanup instead.</li>
 <li>Prefer slice tests and plain unit tests where possible.</li>
-<li>The cache holds 32 contexts by default (<code>spring.test.context.cache.maxSize</code>). Turn on <code>logging.level.org.springframework.test.context.cache=DEBUG</code> to see hits and misses. Framework 7 pauses cached contexts that are not in use (stops their lifecycle beans, such as message listeners and schedulers) to save resources.</li>
+<li>The cache holds 32 contexts by default (<code>spring.test.context.cache.maxSize</code>). Turn on <code>logging.level.org.springframework.test.context.cache=DEBUG</code> to see hits and misses. Framework 7 pauses cached contexts that are not in use (stops their <code>Lifecycle</code> beans, such as message listeners and schedulers, and restarts them when the context is reused); by default only when the next test needs a different context, configurable with <code>-Dspring.test.context.cache.pause=always|on_context_switch|never</code>.</li>
 </ul></div>
 
 <h2 id="async"><span class="lvl l3">Deep dive</span> Testing @Async and @Scheduled</h2>
@@ -441,7 +441,7 @@ class ArchitectureTest {
 <pre><code class="language-xml">&lt;plugin&gt;
   &lt;groupId&gt;org.jacoco&lt;/groupId&gt;
   &lt;artifactId&gt;jacoco-maven-plugin&lt;/artifactId&gt;
-  &lt;version&gt;0.8.13&lt;/version&gt;
+  &lt;version&gt;0.8.14&lt;/version&gt;   &lt;!-- 0.8.14+ for Java 25 --&gt;
   &lt;executions&gt;
     &lt;execution&gt;&lt;goals&gt;&lt;goal&gt;prepare-agent&lt;/goal&gt;&lt;/goals&gt;&lt;/execution&gt;   &lt;!-- attaches the agent to Surefire --&gt;
     &lt;execution&gt;&lt;id&gt;report&lt;/id&gt;&lt;phase&gt;verify&lt;/phase&gt;&lt;goals&gt;&lt;goal&gt;report&lt;/goal&gt;&lt;/goals&gt;&lt;/execution&gt;
@@ -477,11 +477,12 @@ class ArchitectureTest {
 <li><a href="https://docs.spring.io/spring-boot/reference/testing/testcontainers.html">Spring Boot reference: Testcontainers</a></li>
 <li><a href="https://docs.spring.io/spring-framework/reference/testing/annotations/integration-spring/annotation-mockitobean.html">Spring Framework reference: @MockitoBean and @MockitoSpyBean</a></li>
 <li><a href="https://docs.spring.io/spring-framework/reference/testing/testcontext-framework/ctx-management/caching.html">Spring Framework reference: Context caching</a></li>
+<li><a href="https://docs.spring.io/spring-framework/reference/testing/testcontext-framework/ctx-management/context-pausing.html">Spring Framework reference: Context pausing (7.0)</a></li>
+<li><a href="https://java.testcontainers.org/modules/databases/postgres">Testcontainers: Postgres module (2.x coordinates)</a></li>
 <li><a href="https://docs.spring.io/spring-framework/reference/testing/mockmvc/assertj.html">Spring Framework reference: MockMvcTester (AssertJ integration)</a></li>
 <li><a href="https://github.com/spring-projects/spring-boot/wiki/Spring-Boot-4.0-Migration-Guide">Spring Boot 4.0 migration guide (test changes)</a></li>
 <li><a href="https://github.com/spring-projects/spring-boot/wiki/Spring-Boot-4.0-Release-Notes">Spring Boot 4.0 release notes (RestTestClient)</a></li>
 <li><a href="https://junit.org/junit5/docs/current/user-guide/">JUnit user guide</a></li>
-<li><a href="https://java.testcontainers.org/">Testcontainers for Java</a></li>
 <li><a href="https://www.archunit.org/userguide/html/000_Index.html">ArchUnit user guide</a></li>
 <li><a href="https://www.jacoco.org/jacoco/trunk/doc/maven.html">JaCoCo Maven plugin</a></li>
 <li><a href="https://www.baeldung.com/spring-boot-testing">Baeldung: Testing in Spring Boot</a></li>

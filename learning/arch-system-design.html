@@ -61,7 +61,7 @@ flowchart LR
 <tr><td>Spinning disk seek</td><td>~5–10 ms</td><td>4 months</td></tr>
 <tr><td>Round trip Europe ↔ US West</td><td>~150 ms</td><td>5 years</td></tr>
 </table>
-<p>Takeaways: memory is ~100× faster than SSD, a network hop inside a data center costs about as much as 5,000 RAM reads, and a cross-continent call is ~300× a local network call. That is why caches are close to the app and why chatty cross-region calls kill latency.</p>
+<p>Takeaways: a random RAM read is ~1,000× faster than a random SSD read, a network hop inside a data center costs about as much as 5,000 RAM reads, and a cross-continent call is ~300× a local network call. That is why caches are close to the app and why chatty cross-region calls kill latency.</p>
 
 <h3>Throughput and size cheat sheet</h3>
 <div class="grid2">
@@ -244,7 +244,7 @@ sequenceDiagram
   U->>R: GET profile (load-balanced to replica)
   R-->>U: old name (stale read)
 </pre>
-<p>Fixes for this "I just saved and it's gone" bug: read your own recent writes from the primary, or route reads for a user to the primary for a few seconds after a write. In Spring you can route read-only transactions to replicas with an <code>AbstractRoutingDataSource</code> keyed on <code>TransactionSynchronizationManager.isCurrentTransactionReadOnly()</code>.</p>
+<p>Fixes for this "I just saved and it's gone" bug: read your own recent writes from the primary, or route reads for a user to the primary for a few seconds after a write. In Spring you can route read-only transactions to replicas with an <code>AbstractRoutingDataSource</code> keyed on <code>TransactionSynchronizationManager.isCurrentTransactionReadOnly()</code>, wrapped in a <code>LazyConnectionDataSourceProxy</code> so the connection is only fetched after the transaction's read-only flag is set.</p>
 
 <h2 id="sharding">Partitioning (sharding) and consistent hashing <span class="lvl l2">How it works</span></h2>
 <p>Replication copies all data everywhere; <b>partitioning</b> splits the data so each node owns a slice. Needed when the data or the write rate no longer fits one machine. Like splitting a phone book into A–F, G–M, N–Z volumes.</p>
@@ -355,7 +355,7 @@ flowchart LR
   <path class="line" d="M560,60 L640,60" marker-end="url(#ah)"/><text x="680" y="65" text-anchor="middle">handle</text>
   <path class="dash" d="M150,150 C200,150 200,90 230,90"/>
 </svg>
-<figcaption>Token bucket: a steady refill rate sets the long-term limit; the bucket size sets how big a burst is allowed. This is what most APIs (AWS, Stripe, Bucket4j, Resilience4j RateLimiter) use.</figcaption>
+<figcaption>Token bucket: a steady refill rate sets the long-term limit; the bucket size sets how big a burst is allowed. This is what many APIs and libraries (AWS API Gateway, Stripe, Bucket4j, Spring Cloud Gateway's Redis limiter) use.</figcaption>
 </figure>
 <h3>Distributed rate limiter with Redis</h3>
 <p>With 10 app instances, a local counter allows 10× the limit. Keep the counter in Redis and update it atomically (a Lua script or <code>INCR</code> + <code>EXPIRE</code>):</p>

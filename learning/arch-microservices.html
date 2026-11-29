@@ -156,7 +156,7 @@ public class Order extends AbstractAggregateRoot&lt;Order&gt; {     // aggregate
 <table>
 <tr><th>Protocol</th><th>Format</th><th>Strength</th><th>Typical use</th></tr>
 <tr><td>REST over HTTP/1.1 or 2</td><td>JSON</td><td>Universal, human-readable, cacheable</td><td>Public APIs, most internal APIs</td></tr>
-<tr><td>gRPC (Google Remote Procedure Call) over HTTP/2</td><td>Protocol Buffers (binary)</td><td>Fast, strongly typed contracts, streaming, code generation</td><td>High-volume internal calls, polyglot services</td></tr>
+<tr><td>gRPC (an RPC, Remote Procedure Call, framework that started at Google) over HTTP/2</td><td>Protocol Buffers (binary)</td><td>Fast, strongly typed contracts, streaming, code generation</td><td>High-volume internal calls, polyglot services</td></tr>
 <tr><td>GraphQL</td><td>JSON</td><td>Client chooses fields; one round trip for nested data</td><td>BFF for UIs aggregating many services</td></tr>
 <tr><td>Messaging (AMQP, Kafka)</td><td>JSON, Avro, Protobuf</td><td>Decoupling, buffering, fan-out, replay (Kafka)</td><td>Events, background work, integration</td></tr>
 </table>
@@ -312,7 +312,7 @@ sequenceDiagram
   PV->>BR: publish verification result
   Note over CT,PV: can-i-deploy checks both sides before release
 </pre>
-<p>With <b>Spring Cloud Contract</b> the provider writes contracts (Groovy/YAML), the plugin generates provider tests and a WireMock stub JAR that consumers use in their tests. <b>Pact</b> is consumer-driven and language-neutral. Either way, a breaking API change fails a build instead of production. More in <a href="spring-testing.html">Spring testing</a>.</p>
+<p>With <b>Spring Cloud Contract</b> the contracts (Groovy/YAML/Java) live in the provider's repository (often proposed by the consumer as a pull request), and the plugin generates provider tests and a WireMock stub JAR that consumers use in their tests. <b>Pact</b> is consumer-driven and language-neutral. Either way, a breaking API change fails a build instead of production. More in <a href="spring-testing.html">Spring testing</a>.</p>
 
 <h2 id="twelve-factor">The twelve-factor app <span class="lvl l3">Deep dive</span></h2>
 <p>A 2011 checklist from Heroku engineers for apps that run well in the cloud. Most of it is now "how Spring Boot on Kubernetes works by default", which is why it is worth knowing.</p>

@@ -13,7 +13,7 @@
 <svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs></svg>
 <main>
 <h1>Apache Kafka and event streaming</h1>
-<p class="lead">How Kafka stores events as an append-only log, how producers, brokers and consumer groups work together, what "exactly-once" really means, and how to build, test and run Kafka services with Spring for Apache Kafka. Versions: Apache Kafka 4.x (KRaft only), Spring for Apache Kafka 4.0 (Spring Boot 4) with notes for 3.x (Boot 3.5).</p>
+<p class="lead">How Kafka stores events as an append-only log, how producers, brokers and consumer groups work together, what "exactly-once" really means, and how to build, test and run Kafka services with Spring for Apache Kafka. Versions: Apache Kafka 4.x (KRaft only; latest 4.4, October 2026), Spring for Apache Kafka 4.x (Spring Boot 4) with notes for 3.x (Boot 3.5).</p>
 <div class="tldr"><b>In 30 seconds</b><ul>
 <li>Kafka is a <b>distributed, replicated log</b>: producers append records to the end, consumers read at their own position (the <b>offset</b>). Reading does not delete anything; records expire by time or size, or are compacted by key.</li>
 <li>A <b>topic</b> is split into <b>partitions</b>. Order is guaranteed only <i>inside</i> one partition, and the record <b>key</b> decides the partition, so "all events for order 42 in order" means "use the order id as key".</li>
@@ -338,7 +338,7 @@ try {
 <tr><td><code>RangeAssignor</code> (eager)</td><td>Per topic, contiguous ranges. Everyone revokes everything at each rebalance.</td></tr>
 <tr><td><code>RoundRobinAssignor</code> / <code>StickyAssignor</code> (eager)</td><td>Better balance / tries to keep previous assignment, but still stop-the-world.</td></tr>
 <tr><td><code>CooperativeStickyAssignor</code></td><td>Incremental: only partitions that actually move are revoked, in two quick rounds. Others keep processing. Client default list since 3.0 is <code>[RangeAssignor, CooperativeStickyAssignor]</code> to allow rolling upgrade.</td></tr>
-<tr><td>New protocol <code>group.protocol=consumer</code> (KIP-848, GA in Kafka 4.0)</td><td>The <b>broker</b> computes assignments (server-side assignors <code>uniform</code>, <code>range</code> via <code>group.remote.assignor</code>). No group-wide barrier: each member reconciles independently via heartbeats. Faster, simpler clients. <code>partition.assignment.strategy</code> is not used with it.</td></tr>
+<tr><td>New protocol <code>group.protocol=consumer</code> (KIP-848, GA in Kafka 4.0; the client default is still <code>classic</code>, and since 4.3 (KIP-1274) classic consumers log a recommendation to switch)</td><td>The <b>broker</b> computes assignments (server-side assignors <code>uniform</code>, <code>range</code> via <code>group.remote.assignor</code>). No group-wide barrier: each member reconciles independently via heartbeats. Faster, simpler clients. <code>partition.assignment.strategy</code> is not used with it.</td></tr>
 </table>
 <div class="callout ok"><b class="t">Reduce rebalance pain</b>Use the new protocol (<code>group.protocol=consumer</code>) on Kafka 4.x clusters, or <code>CooperativeStickyAssignor</code> with the classic one. Set <code>group.instance.id</code> (static membership) so a pod restart within the session timeout does not trigger a rebalance. Keep per-poll work bounded (<code>max.poll.records</code>, default 500).</div>
 
@@ -409,7 +409,7 @@ try {
 <p>A <b>poison pill</b> is a record the consumer can never process (bad JSON, unknown schema, a bug). Because a partition is read in order, one poison pill blocks everything behind it, forever, unless you move it aside. A <b>DLT</b> (dead-letter topic) is where it goes.</p>
 <pre class="mermaid">flowchart LR
   R["record"] --> D{"deserializes?"}
-  D -- no --> DLT["orders.DLT (with exception headers)"]
+  D -- no --> DLT["orders-dlt (with exception headers)"]
   D -- yes --> L{"listener ok?"}
   L -- yes --> OK["commit offset"]
   L -- "no, transient" --> RT["retry: in place (blocking) or via retry topic (non-blocking)"]
@@ -449,7 +449,7 @@ try {
 <li>Records are <b>acquired</b> with a time-limited lock (<code>group.share.record.lock.duration.ms</code>, default 30 s). The consumer acknowledges each one: <code>ACCEPT</code> (done), <code>RELEASE</code> (give back for redelivery), <code>REJECT</code> (unprocessable), and since 4.2 <code>RENEW</code> (extend the lock).</li>
 <li>After a delivery-count limit (<code>group.share.delivery.count.limit</code>, default 5) a record is archived instead of redelivered.</li>
 <li><b>No ordering guarantee</b>, by design. Use share groups for independent jobs (send email, render a PDF (Portable Document Format)), not for per-entity state changes.</li>
-<li>Status: early access in Kafka 4.0, preview in 4.1, <b>production-ready in 4.2</b> (February 2026). Client API: <code>KafkaShareConsumer</code>. Spring Kafka 4.0 added early support (<code>ShareKafkaListenerContainerFactory</code>), promoted to full support in Spring Kafka 4.1.</li>
+<li>Status: early access in Kafka 4.0, preview in 4.1, <b>production-ready in 4.2</b> (February 2026). Kafka 4.4 (KIP-1191) adds an optional DLQ for rejected records and records over the delivery limit (<code>errors.deadletterqueue.*</code>, needs <code>share.version=2</code>). Client API: <code>KafkaShareConsumer</code>. Spring Kafka 4.0 added early-access support (<code>ShareKafkaListenerContainerFactory</code>), promoted to full production support in Spring Kafka 4.1 (with Kafka 4.2 clients).</li>
 </ul>
 <pre><code class="language-java">@Bean
 ShareConsumerFactory&lt;String, String&gt; shareConsumerFactory(KafkaProperties boot) {
@@ -534,8 +534,9 @@ class OrderStats {
 
         orders.filter((id, o) -&gt; o.total() &gt; 0)
               .selectKey((id, o) -&gt; o.customerId())                         // repartition by customer
-              .join(customers, (o, c) -&gt; new EnrichedOrder(o, c.tier()))    // stream-table join
-              .groupByKey()
+              .join(customers, (o, c) -&gt; new EnrichedOrder(o, c.tier()),    // stream-table join
+                    Joined.with(Serdes.String(), new JacksonJsonSerde&lt;&gt;(Order.class), null)) // serdes for the repartition topic
+              .groupByKey(Grouped.with(Serdes.String(), new JacksonJsonSerde&lt;&gt;(EnrichedOrder.class)))
               .windowedBy(TimeWindows.ofSizeWithNoGrace(Duration.ofMinutes(5)))
               .count(Materialized.as("orders-per-customer-5m"))              // state store
               .toStream()
@@ -643,12 +644,12 @@ void onBatch(List&lt;ConsumerRecord&lt;String, Click&gt;&gt; records) {
 <h3>Blocking retries: DefaultErrorHandler</h3>
 <pre><code class="language-java">@Bean
 DefaultErrorHandler errorHandler(KafkaTemplate&lt;Object, Object&gt; template) {
-    var recoverer = new DeadLetterPublishingRecoverer(template);   // default target: &lt;topic&gt;.DLT, same partition
+    var recoverer = new DeadLetterPublishingRecoverer(template);   // default target: &lt;topic&gt;-dlt (older versions: .DLT), same partition
     var backOff = new ExponentialBackOffWithMaxRetries(4);
     backOff.setInitialInterval(500);
     backOff.setMultiplier(2.0);
     var handler = new DefaultErrorHandler(recoverer, backOff);
-    handler.addNotRetryableExceptions(ValidationException.class, JsonParseException.class);
+    handler.addNotRetryableExceptions(ValidationException.class);   // deserialization errors are already not retryable
     return handler;   // Boot wires a single CommonErrorHandler bean into the default container factory
 }</code></pre>
 <ul>
@@ -671,13 +672,13 @@ DefaultErrorHandler errorHandler(KafkaTemplate&lt;Object, Object&gt; template) {
 <pre><code class="language-java">@RetryableTopic(
     attempts = "3",                                                  // 1 main + 2 retries (default 3)
     backOff = @BackOff(delay = 1000, multiplier = 2),                // Spring Kafka 4.0. In 3.x: backoff = @Backoff(...)
-    exclude = { ValidationException.class },                         // straight to DLT
-    topicSuffixingStrategy = TopicSuffixingStrategy.SUFFIX_WITH_INDEX_VALUE)
+    exclude = { ValidationException.class })                         // straight to DLT
+    // topics: orders-retry-1000, orders-retry-2000, orders-dlt (suffix = delay value by default)
 @KafkaListener(topics = "orders", groupId = "billing")
 void onOrder(OrderEvent event) { billing.charge(event); }
 
 @DltHandler
-void dlt(OrderEvent event, @Header(KafkaHeaders.EXCEPTION_MESSAGE) String error) {
+void dlt(OrderEvent event, @Header(KafkaHeaders.DLT_EXCEPTION_MESSAGE) String error) {
     log.error("gave up on {}: {}", event.orderId(), error);
 }</code></pre>
 <ul>
@@ -810,6 +811,9 @@ class BillingIT {
 <li><a href="https://kafka.apache.org/40/generated/producer_config.html">Kafka 4.0 producer configs (linger.ms 5, acks all, idempotence defaults)</a></li>
 <li><a href="https://cwiki.apache.org/confluence/display/KAFKA/KIP-1030:+Change+constraints+and+default+values+for+various+configurations">KIP-1030: changed default values in 4.0</a></li>
 <li><a href="https://kafka.apache.org/blog/2026/02/17/apache-kafka-4.2.0-release-announcement/">Apache Kafka 4.2.0 release announcement (share groups production-ready, KIP-1071, KIP-1034)</a></li>
+<li><a href="https://kafka.apache.org/blog/2026/05/22/apache-kafka-4.3.0-release-announcement/">Apache Kafka 4.3.0 release announcement (KIP-1274 classic protocol deprecation path)</a></li>
+<li><a href="https://kafka.apache.org/blog/2026/10/22/apache-kafka-4.4.0-release-announcement/">Apache Kafka 4.4.0 release announcement (share group DLQ, KIP-1191)</a></li>
+<li><a href="https://docs.spring.io/spring-kafka/reference/retrytopic/topic-naming.html">Spring Kafka: retry topic naming</a></li>
 <li><a href="https://cwiki.apache.org/confluence/spaces/KAFKA/pages/255070434/KIP-932+Queues+for+Kafka">KIP-932: Queues for Kafka</a></li>
 <li><a href="https://docs.spring.io/spring-kafka/reference/">Spring for Apache Kafka reference</a></li>
 <li><a href="https://docs.spring.io/spring-kafka/reference/4.0/whats-new.html">Spring for Apache Kafka 4.0: what's new (Jackson 3 classes, KRaft-only, @BackOff)</a></li>

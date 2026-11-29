@@ -231,7 +231,7 @@ ENTRYPOINT ["java", "-jar", "application.jar"]</code></pre>
 
 <h3>What each part buys you</h3>
 <ul>
-<li><b><code>-Djarmode=tools … extract --layers</code></b> (Spring Boot 3.3+; older versions used <code>-Djarmode=layertools … extract</code>, now deprecated): splits the fat jar into four folders ordered by how often they change. The resulting <code>application.jar</code> is a thin jar whose manifest references the extracted libraries, so you still start it with <code>java -jar</code>. Check layers with <code>java -Djarmode=tools -jar app.jar list-layers</code>.</li>
+<li><b><code>-Djarmode=tools … extract --layers</code></b> (Spring Boot 3.3+; older versions used <code>-Djarmode=layertools … extract</code>, now deprecated): splits the fat jar into four folders ordered by how often they change. The resulting <code>application.jar</code> is a thin jar whose manifest references the extracted libraries, so you still start it with <code>java -jar</code>. Check layers with <code>java -Djarmode=tools -jar app.jar list-layers</code>. Variant: <code>extract --layers --launcher</code> keeps the exploded classic layout with the Boot loader in <code>spring-boot-loader/</code>; then start with <code>ENTRYPOINT ["java", "org.springframework.boot.loader.launch.JarLauncher"]</code> (the package is <code>…loader.launch</code> since Boot 3.2, still so in Boot 4; the old <code>org.springframework.boot.loader.JarLauncher</code> is gone). Spring's docs recommend the plain <code>java -jar application.jar</code> form shown above.</li>
 <li><b>Tests skipped in the image build</b> because CI already ran <code>mvn verify</code> in a previous step. Building the image is packaging, not testing.</li>
 <li><b><code>--mount=type=cache</code></b> (BuildKit): the <code>~/.m2</code> folder survives between builds on the same builder without ending up in any layer.</li>
 <li><b>Non-root</b>: <code>USER</code> after the copies; <code>--chown</code> avoids a separate <code>chown -R</code> layer that would duplicate all files.</li>
@@ -239,7 +239,7 @@ ENTRYPOINT ["java", "-jar", "application.jar"]</code></pre>
 </ul>
 
 <h3>Faster startup: AOT cache and CDS</h3>
-<p>The extracted layout is friendly to <b>CDS</b> (Class Data Sharing: a pre-parsed archive of classes) and the newer <b>AOT cache</b> (Ahead-Of-Time cache, JEP 483, Java 24+; Java 25 adds method profiles too). You do a "training run" at build time that starts the context and exits, then start with the cache. Spring's docs show it this way:</p>
+<p>The extracted layout is friendly to <b>CDS</b> (Class Data Sharing: a pre-parsed archive of classes) and the newer <b>AOT cache</b> (Ahead-Of-Time cache, JEP 483 in Java 24; Java 25 adds the one-step <code>-XX:AOTCacheOutput</code> flag, JEP 514, and method profiles, JEP 515). You do a "training run" at build time that starts the context and exits, then start with the cache. Spring's docs show it this way (Java 25+; on Java 24 use CDS with <code>-XX:ArchiveClassesAtExit=application.jsa</code> and <code>-XX:SharedArchiveFile=application.jsa</code> instead):</p>
 <pre><code class="language-dockerfile"># after the COPY lines, before USER
 RUN java -XX:AOTCacheOutput=app.aot -Dspring.context.exit=onRefresh -jar application.jar
 ENTRYPOINT ["java", "-XX:AOTCache=app.aot", "-jar", "application.jar"]</code></pre>

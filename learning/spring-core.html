@@ -261,7 +261,7 @@ flowchart LR
   E -- no --> F["Skipped, listed in report as negative match"]
   E -- yes --> G["Its @Bean methods are registered, each with its own conditions"]
 </pre>
-<p>The list lives in <code>META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports</code> (one class name per line; since Boot 2.7, the old <code>spring.factories</code> key was removed in 3.0). A simplified real-world example:</p>
+<p>The list lives in <code>META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports</code> (one class name per line; introduced in Boot 2.7, and since Boot 3.0 the old <code>spring.factories</code> key is no longer read). A simplified real-world example:</p>
 <pre><code class="language-java">@AutoConfiguration(after = DataSourceAutoConfiguration.class)
 @ConditionalOnClass(JdbcTemplate.class)                 // spring-jdbc on classpath?
 @ConditionalOnSingleCandidate(DataSource.class)         // exactly one DataSource?
@@ -348,12 +348,12 @@ flowchart TB
   B --> C["3. SPRING_APPLICATION_JSON"]
   C --> D["4. Java system properties: -Dserver.port=9000"]
   D --> E["5. OS environment variables: SERVER_PORT=9000"]
-  E --> F["6. application-PROFILE.yml outside the jar, then inside"]
-  F --> G["7. application.yml outside the jar (./config/, ./), then inside (classpath)"]
+  E --> F["6. Config files outside the jar (./config/, ./): application-PROFILE.yml, then application.yml"]
+  F --> G["7. Config files inside the jar (classpath): application-PROFILE.yml, then application.yml"]
   G --> H["8. @PropertySource on @Configuration classes"]
   H --> I["9. Default properties (SpringApplication.setDefaultProperties)"]
 </pre>
-<p>Higher wins. Simplified from the official list of 15+ sources. Practical consequence: put defaults in <code>application.yml</code>, override per environment with environment variables (Kubernetes ConfigMaps/Secrets) and never rebuild.</p>
+<p>Higher wins. Simplified from the official list of 15+ sources. Note that an <code>application.yml</code> outside the jar beats a profile-specific file packaged inside it. Practical consequence: put defaults in <code>application.yml</code>, override per environment with environment variables (Kubernetes ConfigMaps/Secrets) and never rebuild.</p>
 <h3>Profiles</h3>
 <ul>
 <li>Activate: <code>SPRING_PROFILES_ACTIVE=prod,eu</code> or <code>--spring.profiles.active=prod</code>.</li>
@@ -378,7 +378,7 @@ public record PaymentProperties(
     base-url: https://pay.example.com      # kebab-case in files (recommended)
     max-retries: 5
     allowed-currencies: [EUR, USD]
-# env var equivalent: SHOP_PAYMENT_MAXRETRIES=5, SHOP_PAYMENT_ALLOWEDCURRENCIES_0_=EUR</code></pre>
+# env var equivalent: SHOP_PAYMENT_MAXRETRIES=5, SHOP_PAYMENT_ALLOWEDCURRENCIES_0=EUR</code></pre>
 <p>Register with <code>@ConfigurationPropertiesScan</code> on the main class or <code>@EnableConfigurationProperties(PaymentProperties.class)</code>. A broken value (missing <code>base-url</code>) stops the app at startup with a clear message: <b>fail fast</b> is the point. Add <code>spring-boot-configuration-processor</code> as an annotation processor to get IDE (Integrated Development Environment) autocompletion for your own keys.</p>
 <div class="grid2">
 <div class="card"><h4><code>@Value</code></h4><p>One key, supports SpEL, no relaxed binding for complex types, no validation, scattered across classes. Fine for one-offs.</p></div>
@@ -437,7 +437,7 @@ sequenceDiagram
 </pre>
 <ul>
 <li>Phases: <code>BEFORE_COMMIT</code>, <code>AFTER_COMMIT</code> (default), <code>AFTER_ROLLBACK</code>, <code>AFTER_COMPLETION</code>. Without an active transaction the listener is skipped unless <code>fallbackExecution = true</code>.</li>
-<li>In <code>AFTER_COMMIT</code> the transaction is finished: if the listener writes to the database it needs its own <code>@Transactional(propagation = REQUIRES_NEW)</code>. Since Framework 6.1 Spring rejects other propagations on such listeners at startup.</li>
+<li>In <code>AFTER_COMMIT</code> the transaction is finished: if the listener writes to the database it needs its own <code>@Transactional(propagation = REQUIRES_NEW)</code>. Since Framework 6.1 a <code>@Transactional</code> on a <code>@TransactionalEventListener</code> must be <code>REQUIRES_NEW</code> or <code>NOT_SUPPORTED</code>; any other propagation is rejected at startup.</li>
 <li>If the app crashes between commit and listener, the event is lost. For guaranteed delivery use the <b>transactional outbox</b> pattern or Spring Modulith's event publication registry (<a href="arch-messaging.html">messaging</a>).</li>
 <li>Built-in lifecycle events: <code>ApplicationStartingEvent</code>, <code>ApplicationEnvironmentPreparedEvent</code>, <code>ContextRefreshedEvent</code>, <code>ApplicationStartedEvent</code>, <code>ApplicationReadyEvent</code>, <code>ContextClosedEvent</code>, <code>ApplicationFailedEvent</code>.</li>
 </ul>
@@ -589,7 +589,6 @@ flowchart LR
   V --> A["applicationTaskExecutor becomes SimpleAsyncTaskExecutor (new virtual thread per task) for @Async, async MVC"]
   V --> S["TaskScheduler becomes SimpleAsyncTaskScheduler for @Scheduled"]
   V --> M["RabbitMQ, Kafka, JMS, Pulsar, Redis listener containers"]
-  V --> H["Boot 4: JDK HttpClient-based HTTP clients"]
 </pre>
 <ul>
 <li>The <code>spring.task.execution.pool.*</code> settings no longer apply: there is <b>no pool</b>. Limit concurrency with <code>spring.task.execution.simple.concurrency-limit</code>, a <code>Semaphore</code>, or <code>@ConcurrencyLimit</code> (Framework 7).</li>
@@ -643,7 +642,7 @@ class Notifier {
     @ConcurrencyLimit(10)                        // at most 10 threads inside at once (great with virtual threads)
     public Report render(long id) { ... }
 }
-// Programmatic: new RetryTemplate(RetryPolicy.withMaxRetries(4)).invoke(() -&gt; client.call());</code></pre>
+// Programmatic: new RetryTemplate(RetryPolicy.withMaxRetries(4)).execute(() -&gt; client.call());</code></pre>
 <p>This replaces the separate Spring Retry project for simple cases (Boot 4 no longer manages Spring Retry's version). Circuit breakers still come from Resilience4j (<a href="resilience.html">resilience</a>).</p>
 <h3>Jackson 3</h3>
 <ul>
@@ -666,7 +665,7 @@ class Notifier {
 <details class="qa"><summary><span class="qn">Q3</span>How do you inject a prototype bean into a singleton correctly?</summary><div class="ans">Inject <code>ObjectProvider&lt;T&gt;</code> and call <code>getObject()</code> each time, or use <code>@Lookup</code>, <code>jakarta.inject.Provider</code>, or a scoped proxy. Plain constructor injection resolves it only once.</div></details>
 <details class="qa"><summary><span class="qn">Q4</span>What does proxyBeanMethods = false change?</summary><div class="ans">The <code>@Configuration</code> class is not CGLIB-subclassed, so a call to another <code>@Bean</code> method is a plain Java call that creates a new object. Startup is faster and it suits AOT/native images. Safe if beans are passed as method parameters. All Boot auto-configurations use it.</div></details>
 <details class="qa"><summary><span class="qn">Q5</span>How does Spring Boot auto-configuration decide to create a DataSource?</summary><div class="ans"><code>@EnableAutoConfiguration</code> loads class names from <code>AutoConfiguration.imports</code>. <code>DataSourceAutoConfiguration</code> has <code>@ConditionalOnClass(DataSource, EmbeddedDatabaseType)</code>, and its bean methods use <code>@ConditionalOnMissingBean(DataSource.class)</code>: if a JDBC driver/pool is present and you did not declare your own, it creates a Hikari pool from <code>spring.datasource.*</code>. <code>--debug</code> shows the evaluation.</div></details>
-<details class="qa"><summary><span class="qn">Q6</span>An environment variable and application.yml define the same key. Which wins?</summary><div class="ans">The environment variable. Order (highest first): test properties, command line, <code>SPRING_APPLICATION_JSON</code>, system properties, OS env, profile-specific files, <code>application.yml</code>, <code>@PropertySource</code>, defaults.</div></details>
+<details class="qa"><summary><span class="qn">Q6</span>An environment variable and application.yml define the same key. Which wins?</summary><div class="ans">The environment variable. Order (highest first): test properties, command line, <code>SPRING_APPLICATION_JSON</code>, system properties, OS env, config files outside the jar (profile-specific, then plain), config files inside the jar (same order), <code>@PropertySource</code>, defaults.</div></details>
 <details class="qa"><summary><span class="qn">Q7</span>Why doesn't my @Transactional method roll back?</summary><div class="ans">Common reasons: it throws a checked exception (commits by default; use <code>rollbackFor</code>), it was called via <code>this</code> (no proxy), it is private/final, the object isn't a Spring bean, the exception was caught inside, or the work ran on another thread.</div></details>
 <details class="qa"><summary><span class="qn">Q8</span>REQUIRED vs REQUIRES_NEW vs NESTED?</summary><div class="ans">REQUIRED joins an existing transaction (one rollback undoes everything). REQUIRES_NEW suspends it and opens an independent one on a second connection (commits independently; risk of pool exhaustion and deadlock with the outer one). NESTED uses a JDBC savepoint in the same transaction: inner can roll back alone, but the outer rollback undoes the inner too.</div></details>
 <details class="qa"><summary><span class="qn">Q9</span>@EventListener vs @TransactionalEventListener?</summary><div class="ans"><code>@EventListener</code> runs synchronously at publish time inside the publisher's transaction; its exception propagates to the publisher. <code>@TransactionalEventListener</code> is deferred to a transaction phase (default after commit), so side effects like emails happen only for committed data. Neither is durable: use an outbox for guarantees.</div></details>
@@ -678,6 +677,7 @@ class Notifier {
 <ul class="sources">
 <li><a href="https://docs.spring.io/spring-framework/reference/core/beans.html">Spring Framework reference: The IoC container</a></li>
 <li><a href="https://docs.spring.io/spring-framework/reference/data-access/transaction.html">Spring Framework reference: Transaction management</a></li>
+<li><a href="https://docs.spring.io/spring-framework/docs/7.0.3/javadoc-api/org/springframework/transaction/annotation/RestrictedTransactionalEventListenerFactory.html">Javadoc: RestrictedTransactionalEventListenerFactory (6.1 propagation rule)</a></li>
 <li><a href="https://docs.spring.io/spring-framework/reference/core/resilience.html">Spring Framework reference: Resilience features (@Retryable, @ConcurrencyLimit)</a></li>
 <li><a href="https://docs.spring.io/spring-framework/reference/web/webmvc-versioning.html">Spring Framework reference: API versioning</a></li>
 <li><a href="https://docs.spring.io/spring-boot/reference/features/external-config.html">Spring Boot reference: Externalized configuration</a></li>

@@ -164,7 +164,7 @@ stateDiagram-v2
   Processed --> [*]
 </pre>
 <ul>
-<li>Configure it per broker: RabbitMQ <code>x-dead-letter-exchange</code> (and quorum queues' <code>x-delivery-limit</code>), Kafka a <code>.DLT</code> topic written by the consumer, Pub/Sub a dead-letter topic with <code>maxDeliveryAttempts</code>, SQS a redrive policy with <code>maxReceiveCount</code>.</li>
+<li>Configure it per broker: RabbitMQ <code>x-dead-letter-exchange</code> (and quorum queues' <code>x-delivery-limit</code>), Kafka a dead-letter topic (<code>orders-dlt</code> by default in current Spring Kafka, <code>orders.DLT</code> in older versions) written by the consumer, Pub/Sub a dead-letter topic with <code>maxDeliveryAttempts</code>, SQS a redrive policy with <code>maxReceiveCount</code>.</li>
 <li>Store the <b>reason</b> with the message (exception class, message, original topic/offset, attempt count). Spring's DLQ helpers add these as headers.</li>
 <li><b>Alert</b> on DLQ depth &gt; 0 and give operators a replay tool. A DLQ nobody watches is just slow data loss.</li>
 <li>In ordered streams (Kafka partition) a poison message blocks the whole partition until it is skipped to a DLT.</li>
@@ -301,8 +301,10 @@ class SearchIndexer {
 
 @Bean
 DefaultErrorHandler errorHandler(KafkaTemplate&lt;Object, Object&gt; template) {
-    var recoverer = new DeadLetterPublishingRecoverer(template);       // writes to "orders-dlt"
-    var handler = new DefaultErrorHandler(recoverer, new ExponentialBackOff(500, 2.0));
+    var recoverer = new DeadLetterPublishingRecoverer(template);       // writes to "orders-dlt", same partition
+    var backOff = new ExponentialBackOff(500, 2.0);
+    backOff.setMaxAttempts(3);                                          // default is effectively unlimited: never reaches the DLT
+    var handler = new DefaultErrorHandler(recoverer, backOff);
     handler.addNotRetryableExceptions(IllegalArgumentException.class);  // straight to DLT
     return handler;                                                     // Boot wires it into the container factory
 }</code></pre>

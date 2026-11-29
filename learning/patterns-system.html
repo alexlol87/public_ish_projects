@@ -227,10 +227,10 @@ void resize(ResizeJob job) { imageService.resize(job); }</code></pre>
 <p>The requester sends a message with a <b>reply-to</b> address and a <b>correlation ID</b>; the responder sends the answer to that address, and the requester matches it by correlation ID. Useful when the responder is behind a queue (long jobs, load leveling) but you still want an answer. Spring AMQP <code>RabbitTemplate.convertSendAndReceive</code> and Spring Kafka <code>ReplyingKafkaTemplate</code> implement it. If you need it everywhere, plain HTTP may be simpler.</p>
 <h3>Dead-letter queue (DLQ)</h3>
 <p>A message that keeps failing (a <b>poison message</b>: bad JSON, a bug, missing reference) must not block the queue or be retried forever. After N attempts it is moved to a dead-letter queue, where you alert, inspect, fix and replay.</p>
-<pre><code class="language-java">// Spring Kafka: retry 3 times with 1 s gap, then publish to "orders.DLT"
+<pre><code class="language-java">// Spring Kafka: retry 3 times with 1 s gap, then publish to "orders-dlt"
 @Bean
 DefaultErrorHandler errorHandler(KafkaTemplate&lt;Object, Object&gt; template) {
-    var recoverer = new DeadLetterPublishingRecoverer(template);   // default target: topic + ".DLT"
+    var recoverer = new DeadLetterPublishingRecoverer(template);   // default target: topic + "-dlt" (older versions: ".DLT")
     var handler = new DefaultErrorHandler(recoverer, new FixedBackOff(1000L, 3));
     handler.addNotRetryableExceptions(JsonParseException.class);  // poison: skip retries
     return handler;

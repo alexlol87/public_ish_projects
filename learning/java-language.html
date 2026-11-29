@@ -215,7 +215,7 @@ static &lt;T&gt; void copy(List&lt;? super T&gt; dst, List&lt;? extends T&gt; sr
 List&lt;Number&gt; nums = new ArrayList&lt;&gt;();
 copy(nums, List.of(1, 2, 3));        // T = Integer: Integer list produces, Number list consumes
 
-double sum(Collection&lt;? extends Number&gt; c) {   // read only: can call c.get / iterate
+double sum(Collection&lt;? extends Number&gt; c) {   // read only: iterate, read as Number
     return c.stream().mapToDouble(Number::doubleValue).sum();
 }
 void fill(List&lt;? super Integer&gt; l) { l.add(42); }  // write only: reading gives Object</code></pre>
@@ -416,7 +416,7 @@ String sql = """
 <h3>Unnamed variables and patterns _ (Java 22, JEP 456)</h3>
 <pre><code class="language-java">try { Integer.parseInt(s); } catch (NumberFormatException _) { return false; }
 for (var _ : List.of(1, 2, 3)) count++;
-map.forEach((_, v) -&gt; total += v);
+map.forEach((_, v) -&gt; System.out.println(v));
 var _ = queue.poll();                         // side effect only
 if (obj instanceof Point(var x, _)) use(x);</code></pre>
 
@@ -457,7 +457,7 @@ public class Hello {
 }
 // run:  java Hello.java</code></pre></div>
 </div>
-<p>Instance <code>main</code> also works in normal classes: the launcher picks <code>static main(String[])</code> first, then falls back to <code>main()</code> on a new instance.</p>
+<p>Instance <code>main</code> also works in normal classes. The launcher picks a <code>main(String[])</code> method if there is one, otherwise a no-argument <code>main()</code>; if the chosen method is not <code>static</code>, it first creates an instance with the no-arg constructor.</p>
 <h3>Module import declarations (Java 25, JEP 511)</h3>
 <pre><code class="language-java">import module java.base;      // every exported package of java.base: java.util, java.io, java.time...
 import module java.sql;       // java.sql + javax.sql (+ modules it requires transitively)
@@ -505,7 +505,7 @@ module com.acme.orders {
 <tr><td><b>21</b> (2023)</td><td>Record patterns (JEP 440), pattern matching for switch (JEP 441)</td><td>Virtual threads (JEP 444), sequenced collections (JEP 431), generational ZGC (JEP 439)</td></tr>
 <tr><td>22</td><td>Unnamed variables and patterns <code>_</code> (JEP 456)</td><td>Foreign Function &amp; Memory API (JEP 454), launch multi-file programs (JEP 458)</td></tr>
 <tr><td>23</td><td>Markdown documentation comments <code>///</code> (JEP 467)</td><td>ZGC generational by default (JEP 474)</td></tr>
-<tr><td>24</td><td>–</td><td>Stream gatherers (JEP 485), Class-File API (JEP 484), AOT class loading (JEP 483), virtual threads without pinning on <code>synchronized</code> (JEP 491), quantum-resistant ML-KEM / ML-DSA (JEP 496, 497)</td></tr>
+<tr><td>24</td><td>No new final language features (module imports, flexible constructor bodies, simple source files and primitive patterns were in preview)</td><td>Stream gatherers (JEP 485), Class-File API (JEP 484), AOT class loading (JEP 483), virtual threads without pinning on <code>synchronized</code> (JEP 491), quantum-resistant ML-KEM / ML-DSA (JEP 496, 497)</td></tr>
 <tr><td><b>25</b> (2025)</td><td>Flexible constructor bodies (JEP 513), compact source files + instance main (JEP 512), module import declarations (JEP 511); primitive patterns 3rd preview (JEP 507)</td><td>Scoped values (JEP 506), compact object headers (JEP 519), AOT ergonomics + profiling (JEP 514, 515), KDF API (JEP 510), structured concurrency 5th preview (JEP 505), stable values preview (JEP 502)</td></tr>
 </table>
 

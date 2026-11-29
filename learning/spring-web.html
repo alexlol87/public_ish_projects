@@ -269,7 +269,7 @@ class TimingInterceptor implements HandlerInterceptor {
                 (System.nanoTime() - (long) req.getAttribute("t0")) / 1000);
     }
 }
-// register: WebMvcConfigurer.addInterceptors(r -&gt; r.addInterceptor(new TimingInterceptor()).addPathPatterns("/api/**"))</code></pre>
+// register in a WebMvcConfigurer: public void addInterceptors(InterceptorRegistry r) { r.addInterceptor(new TimingInterceptor()).addPathPatterns("/api/**"); }</code></pre>
 <p>Note: <code>postHandle</code> is too late to change a <code>@ResponseBody</code> response (already written); use <code>ResponseBodyAdvice</code> for that.</p>
 
 <h2 id="clients"><span class="lvl l2">How it works</span> Calling other services: RestClient and HTTP interfaces</h2>
@@ -343,7 +343,7 @@ A remote call without a read timeout can hold a request thread forever. Combine 
 <tr><td><code>server.tomcat.threads.min-spare</code></td><td>10</td><td>Threads kept alive when idle</td></tr>
 <tr><td><code>server.tomcat.max-connections</code></td><td>8192</td><td>Open connections Tomcat accepts and watches</td></tr>
 <tr><td><code>server.tomcat.accept-count</code></td><td>100</td><td>OS backlog once max-connections is reached; beyond that, connections are refused</td></tr>
-<tr><td><code>server.tomcat.connection-timeout</code></td><td>20s (Tomcat default)</td><td>Wait for the request line after connecting</td></tr>
+<tr><td><code>server.tomcat.connection-timeout</code></td><td>60s (Tomcat connector default)</td><td>Wait for the request line after connecting</td></tr>
 </table>
 <div class="grid2">
 <div class="card"><h4>Platform thread pool</h4><p>200 requests block on I/O at once; request 201 waits. Raising to 2000 threads costs memory (about 1 MB stack reserved each) and context switching. Predictable, and it naturally limits load on the DB.</p></div>

@@ -298,7 +298,7 @@ sequenceDiagram
 <tr><td>Ciphers</td><td>many, incl. CBC (Cipher Block Chaining), RC4, 3DES</td><td>5 AEAD suites only</td></tr>
 <tr><td>Certificate</td><td>sent in clear</td><td>encrypted</td></tr>
 <tr><td>Renegotiation, compression</td><td>exist (and caused attacks)</td><td>removed</td></tr>
-<tr><td>Java</td><td>all supported JDKs</td><td>since JDK 11 (backported to 8u261), default enabled</td></tr>
+<tr><td>Java</td><td>all supported JDKs</td><td>since JDK 11, enabled by default (also backported to 8u261)</td></tr>
 </table>
 
 <h3>0-RTT (early data) and its catch</h3>
@@ -321,7 +321,7 @@ flowchart BT
   TS[("Browser / JVM truststore")] -.->|contains| ROOT
 </pre>
 <p><b>Validation</b> by the client: build a path from leaf to a trusted root, check each signature, check validity dates, check the hostname matches a SAN entry, check key usage, check revocation (if configured). The server must send the leaf <b>and the intermediates</b>; forgetting the intermediate is the classic "works in Chrome, fails in Java" bug (browsers sometimes fetch or cache missing intermediates, the JVM does not).</p>
-<p>Root CAs sign offline and rarely; intermediates do daily signing so a compromised intermediate can be revoked without replacing the root everywhere. Certificate lifetimes are getting shorter: the CA/Browser Forum ballot SC-081 reduces maximum public TLS certificate validity from 398 days to 200 days (March 2026), 100 days (March 2027) and 47 days (March 2029). Automate renewal (ACME (Automatic Certificate Management Environment) protocol, cert-manager in Kubernetes, managed certificates on the cloud load balancer).</p>
+<p>Root CAs sign offline and rarely; intermediates do daily signing so a compromised intermediate can be revoked without replacing the root everywhere. Certificate lifetimes are getting shorter: CA/Browser Forum ballot SC-081 (April 2025) cut maximum public TLS certificate validity from 398 days to 200 days on 15 March 2026, and it drops to 100 days on 15 March 2027 and 47 days on 15 March 2029. Automate renewal (ACME (Automatic Certificate Management Environment) protocol, cert-manager in Kubernetes, managed certificates on the cloud load balancer).</p>
 
 <h3>SNI, OCSP, pinning</h3>
 <ul>
@@ -354,7 +354,7 @@ flowchart BT
 <tr><td><code>TLS_AES_128_CCM_SHA256</code>, <code>TLS_AES_128_CCM_8_SHA256</code></td><td>IoT, rarely enabled</td></tr>
 </table>
 <p><b>Forward secrecy</b> (also "perfect forward secrecy", PFS): each connection uses fresh, ephemeral (EC)DH keys that are thrown away afterwards. If the server's private key is stolen next year, recorded traffic from today still cannot be decrypted, because the private key was only used to <i>sign</i>, not to encrypt the session key. With old TLS 1.2 "RSA key transport" suites (<code>TLS_RSA_WITH_...</code>), the client encrypted the secret with the server's RSA key, so one stolen key decrypts all recorded history. TLS 1.3 removed that option.</p>
-<div class="callout"><b class="t">Post-quantum key exchange</b>"Harvest now, decrypt later": an attacker records traffic today and decrypts it with a future quantum computer. Hybrid groups such as <code>X25519MLKEM768</code> (classical X25519 + ML-KEM, NIST FIPS 203) are already the default in Chrome, Firefox and Cloudflare. In the JDK, ML-KEM and ML-DSA arrived as APIs in JDK 24 (JEPs 496/497); check your JDK's release notes for hybrid TLS group support before relying on it.</div>
+<div class="callout"><b class="t">Post-quantum key exchange</b>"Harvest now, decrypt later": an attacker records traffic today and decrypts it with a future quantum computer. Hybrid groups such as <code>X25519MLKEM768</code> (classical X25519 + ML-KEM, NIST FIPS 203) are already the default in Chrome, Firefox and Cloudflare. In the JDK, ML-KEM and ML-DSA arrived as APIs in JDK 24 (JEPs 496/497), and JDK 27 adds the hybrid TLS 1.3 groups (JEP 527: <code>X25519MLKEM768</code>, enabled by default and preferred first, plus <code>SecP256r1MLKEM768</code> and <code>SecP384r1MLKEM1024</code>). Java 25 LTS does not have them, so on 25 terminate TLS at a proxy or load balancer that does post-quantum key exchange.</div>
 
 <h2 id="mtls">Mutual TLS (mTLS) <span class="lvl l2">How it works</span></h2>
 <p>Normal TLS is like showing your passport to a hotel; the hotel does not show you anything back except its sign over the door. With mTLS both sides show a passport: the server asks the client for a certificate too, so the server knows <i>which service or partner</i> is calling, before any HTTP is parsed.</p>
@@ -476,7 +476,7 @@ Set-Cookie: __Host-csrf=abc...; Path=/; Secure; SameSite=Strict</code></pre>
 <tr><td><code>Secure</code></td><td>only sent over HTTPS</td></tr>
 <tr><td><code>HttpOnly</code></td><td>not readable by JavaScript (<code>document.cookie</code>), so XSS (Cross-Site Scripting) cannot steal it</td></tr>
 <tr><td><code>SameSite=Strict</code></td><td>never sent on cross-site requests (even clicking a link from another site)</td></tr>
-<tr><td><code>SameSite=Lax</code></td><td>sent on top-level GET navigations from other sites, not on cross-site POST/iframe/fetch. Browser default when unset (Chrome). Main CSRF (Cross-Site Request Forgery) defence.</td></tr>
+<tr><td><code>SameSite=Lax</code></td><td>sent on top-level GET navigations from other sites, not on cross-site POST/iframe/fetch. Browser default when unset (Chrome). A strong CSRF (Cross-Site Request Forgery) mitigation, but not a full replacement for CSRF tokens (same-site subdomains, GET with side effects).</td></tr>
 <tr><td><code>SameSite=None</code></td><td>always sent cross-site; requires <code>Secure</code>. Needed for embedded widgets and some SSO flows.</td></tr>
 <tr><td><code>Domain</code> / <code>Path</code></td><td>scope. Omitting <code>Domain</code> = host-only (safer). <code>__Host-</code> prefix forces Secure, Path=/ and no Domain.</td></tr>
 <tr><td><code>Max-Age</code> / <code>Expires</code></td><td>persistent cookie; without them it is a session cookie (gone when browser closes)</td></tr>
@@ -616,7 +616,8 @@ sequenceDiagram
 <li><a href="https://developer.mozilla.org/en-US/docs/Web/HTTP/CORS">MDN: Cross-Origin Resource Sharing</a> and <a href="https://developer.mozilla.org/en-US/docs/Web/HTTP/Cookies">MDN: Using HTTP cookies</a></li>
 <li><a href="https://docs.spring.io/spring-boot/reference/features/ssl.html">Spring Boot reference: SSL bundles</a></li>
 <li><a href="https://cloud.google.com/vpc/docs/vpc">Google Cloud: VPC networks overview</a>, <a href="https://cloud.google.com/nat/docs/overview">Cloud NAT overview</a></li>
-<li><a href="https://cabforum.org/working-groups/server/baseline-requirements/">CA/Browser Forum Baseline Requirements</a></li>
+<li><a href="https://cabforum.org/working-groups/server/baseline-requirements/">CA/Browser Forum Baseline Requirements</a>, <a href="https://cabforum.org/2025/04/11/ballot-sc081v3-introduce-schedule-of-reducing-validity-and-data-reuse-periods/">Ballot SC-081v3: schedule of reducing validity periods</a></li>
+<li><a href="https://openjdk.org/jeps/527">JEP 527: Post-Quantum Hybrid Key Exchange for TLS 1.3</a></li>
 <li><a href="https://letsencrypt.org/2024/12/05/ending-ocsp/">Let's Encrypt: Ending OCSP support</a></li>
 <li><a href="https://cheatsheetseries.owasp.org/cheatsheets/Transport_Layer_Security_Cheat_Sheet.html">OWASP Transport Layer Security Cheat Sheet</a></li>
 <li><a href="https://www.baeldung.com/java-ssl">Baeldung: Introduction to SSL in Java</a>, <a href="https://www.baeldung.com/spring-boot-https-self-signed-certificate">Baeldung: HTTPS using a self-signed certificate in Spring Boot</a></li>

@@ -395,7 +395,7 @@ Mono&lt;Void&gt; transfer(long from, long to, BigDecimal amt) {
 <li>Calling a blocking JPA/JDBC <code>@Transactional</code> method from a reactive one: they use different transaction managers. A JDBC transaction is bound to a ThreadLocal, so it does not follow the reactive chain.</li>
 <li>Self-invocation: <code>this.transfer()</code> bypasses the proxy, as in MVC (see <a href="spring-basics.html">spring-basics.html</a>).</li>
 <li>Long streams inside a transaction: a <code>Flux</code> that stays open for minutes keeps the connection and locks for minutes.</li>
-<li>With both JDBC (for example Flyway) and R2DBC present, there can be two transaction managers. Name the one you mean: <code>@Transactional(transactionManager = "connectionFactoryTransactionManager")</code>.</li>
+<li>With both JDBC (for example <code>spring-boot-starter-jdbc</code> for a <code>JdbcTemplate</code>) and R2DBC present, there can be two transaction managers. Flyway alone does not add one: it builds its own private DataSource. Name the one you mean: <code>@Transactional(transactionManager = "connectionFactoryTransactionManager")</code>.</li>
 </ul></div>
 
 <h2 id="migrations">Migrations, other reactive stores and security <span class="lvl l2">How it works</span></h2>
@@ -418,7 +418,7 @@ Mono&lt;Void&gt; transfer(long from, long to, BigDecimal amt) {
 <tr><td>MongoDB</td><td><code>spring-boot-starter-data-mongodb-reactive</code></td><td><code>ReactiveMongoRepository</code>, <code>ReactiveMongoTemplate</code></td><td>tailable cursors and change streams give a natural <code>Flux</code>. Multi-document transactions need a replica set.</td></tr>
 <tr><td>Redis</td><td><code>spring-boot-starter-data-redis-reactive</code></td><td><code>ReactiveRedisTemplate</code>, <code>ReactiveStringRedisTemplate</code></td><td>Lettuce driver (Netty based). Pub/Sub as <code>Flux</code>. See <a href="redis.html">redis.html</a></td></tr>
 <tr><td>Cassandra, Elasticsearch</td><td><code>…-data-cassandra-reactive</code>, <code>…-data-elasticsearch</code></td><td>reactive repositories / templates</td><td></td></tr>
-<tr><td>Kafka</td><td><code>reactor-kafka</code></td><td><code>KafkaReceiver</code>, <code>KafkaSender</code></td><td>the Reactor team has announced the end of reactor-kafka, so prefer Spring Kafka listeners for new code. See <a href="kafka.html">kafka.html</a></td></tr>
+<tr><td>Kafka</td><td><code>reactor-kafka</code></td><td><code>KafkaReceiver</code>, <code>KafkaSender</code></td><td>discontinued by the Reactor team in May 2025 (repository archived, open-source support ended June 2026), so use Spring Kafka listeners for new code. See <a href="kafka.html">kafka.html</a></td></tr>
 </table>
 <h3>Spring Security on WebFlux</h3>
 <p>The concepts are the same as in MVC (<a href="spring-security.html">spring-security.html</a>), but the types are reactive: a <code>SecurityWebFilterChain</code> built from <code>ServerHttpSecurity</code>, a <code>ReactiveUserDetailsService</code>, and <code>ReactiveSecurityContextHolder</code> (backed by the Reactor Context) instead of <code>SecurityContextHolder</code>.</p>
@@ -585,7 +585,7 @@ class ProductRepositoryTest {
 <pre><code class="language-xml">&lt;dependency&gt;
   &lt;groupId&gt;io.projectreactor.tools&lt;/groupId&gt;
   &lt;artifactId&gt;blockhound-junit-platform&lt;/artifactId&gt;   &lt;!-- installs BlockHound automatically for every JUnit 5 test --&gt;
-  &lt;version&gt;1.0.13.RELEASE&lt;/version&gt;
+  &lt;version&gt;1.0.19.RELEASE&lt;/version&gt;   &lt;!-- latest on Maven Central at the time of writing --&gt;
   &lt;scope&gt;test&lt;/scope&gt;
 &lt;/dependency&gt;</code></pre>
 <pre><code class="language-xml">&lt;!-- JDK 13+: BlockHound redefines JDK classes, which needs this JVM flag --&gt;
