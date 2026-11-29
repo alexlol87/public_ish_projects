@@ -242,8 +242,8 @@ classDiagram
   }
   StorageFactory &lt;|.. GcpFactory
   StorageFactory &lt;|.. LocalFactory
-  GcpFactory ..&gt; BlobStore : GCS
-  GcpFactory ..&gt; MessageQueue : PubSub
+  GcpFactory ..&gt; BlobStore : Cloud Storage
+  GcpFactory ..&gt; MessageQueue : Pub-Sub
   LocalFactory ..&gt; BlobStore : files
   LocalFactory ..&gt; MessageQueue : in-memory
 </pre>
@@ -302,7 +302,7 @@ classDiagram
 }
 var spec = HttpRequestSpec.builder().url("https://api.example.com").header("Accept", "application/json").build();</code></pre>
 <p><b>Lombok:</b> <code>@Builder</code> generates the same code for a class or a record (<code>@Builder public record User(String name, int age) {}</code>); add <code>toBuilder = true</code> for copy-with-changes. Without Lombok, a record "wither" (<code>User withAge(int a) { return new User(name, a); }</code>) often replaces a builder for small types.</p>
-<p><b>In the JDK / Spring:</b> <code>StringBuilder</code>, <code>HttpRequest.newBuilder()</code>, <code>HttpClient.newBuilder()</code>, <code>Stream.builder()</code>, <code>Thread.ofVirtual().name("w").start(r)</code> (Java 21), Spring's <code>RestClient.builder()</code>, <code>WebClient.builder()</code>, <code>UriComponentsBuilder</code>, <code>ResponseEntity.ok().header(...).body(x)</code>, Spring Security's <code>HttpSecurity</code> DSL (Domain-Specific Language).</p>
+<p><b>In the JDK / Spring:</b> <code>StringBuilder</code>, <code>HttpRequest.newBuilder()</code>, <code>HttpClient.newBuilder()</code>, <code>Thread.ofVirtual().name("w").start(r)</code> (Java 21), Spring's <code>RestClient.builder()</code>, <code>UriComponentsBuilder</code>, <code>ResponseEntity.ok().header(...).body(x)</code>.</p>
 <div class="callout warn"><b class="t">When NOT to use it</b>
 For 2 or 3 required fields: a constructor or record is clearer and the compiler enforces that all values are given. A builder moves "you forgot a required field" from compile time to run time, so validate in <code>build()</code>.</div>
 
@@ -412,7 +412,7 @@ final class CachingPriceService implements PriceService {
 // LoggingPriceService looks the same: hold inner, log, delegate.
 
 PriceService svc = new LoggingPriceService(new CachingPriceService(new DbPriceService(ds)));</code></pre>
-<p><b>In the JDK / Spring:</b> <code>java.io</code> is the textbook example: <code>new BufferedReader(new InputStreamReader(new FileInputStream(f)))</code>. Also <code>Collections.unmodifiableList()</code> and <code>Collections.synchronizedMap()</code>. Spring: <code>TransactionAwareDataSourceProxy</code>, <code>ServerHttpRequestDecorator</code> in WebFlux, <code>ContentCachingRequestWrapper</code>, <code>BeanPostProcessor</code>s that wrap beans.</p>
+<p><b>In the JDK / Spring:</b> <code>java.io</code> is the textbook example: <code>new BufferedReader(new InputStreamReader(new FileInputStream(f)))</code>. Also <code>Collections.unmodifiableList()</code> and <code>Collections.synchronizedMap()</code>. Spring: <code>ServerHttpRequestDecorator</code> in WebFlux, <code>ContentCachingRequestWrapper</code>.</p>
 <div class="callout warn"><b class="t">When NOT to use it</b>
 When the cross-cutting concern applies to many beans: use AOP (Aspect-Oriented Programming) or an annotation like <code>@Cacheable</code> instead of hand-writing a wrapper for each. Deep stacks are hard to debug and order matters (cache outside or inside logging?).</div>
 
@@ -526,7 +526,7 @@ var gamingSetup = new Bundle("Setup", List.of(
                                           new Product("Keyboard", new BigDecimal("90"))), BigDecimal.TEN)),
         new BigDecimal("100"));
 gamingSetup.price(); // 1230</code></pre>
-<p><b>In the JDK / Spring:</b> AWT/Swing <code>Container</code> holding <code>Component</code>s, file trees (<code>Path</code>), Spring's <code>CompositeCacheManager</code>, <code>CompositePropertySource</code>, <code>HandlerMethodArgumentResolverComposite</code>, Micrometer's <code>CompositeMeterRegistry</code>.</p>
+<p><b>In the JDK / Spring:</b> AWT/Swing <code>Container</code> holding <code>Component</code>s, file trees (<code>Path</code>), Spring's <code>CompositeCacheManager</code>, Micrometer's <code>CompositeMeterRegistry</code>.</p>
 <div class="callout warn"><b class="t">When NOT to use it</b>
 When the data is not really a tree, or when leaves and groups need very different operations (you end up with methods that throw on leaves).</div>
 
@@ -645,7 +645,7 @@ Spring can inject <code>Map&lt;String, T&gt;</code> (bean name to bean) or <code
 Map&lt;String, Function&lt;Parcel, Money&gt;&gt; rules = Map.of(
         "flat",   p -&gt; Money.of(5),
         "weight", p -&gt; Money.of(p.kg() * 2));</code></pre>
-<p><b>In the JDK / Spring:</b> <code>Comparator</code>, <code>ThreadPoolExecutor</code>'s <code>RejectedExecutionHandler</code>, <code>javax.crypto.Cipher</code> algorithms. Spring: <code>PasswordEncoder</code>, <code>ResourceLoader</code>, <code>TaskExecutor</code>, <code>CacheManager</code>, <code>PlatformTransactionManager</code>, <code>HttpMessageConverter</code>s.</p>
+<p><b>In the JDK / Spring:</b> <code>Comparator</code>, <code>ThreadPoolExecutor</code>'s <code>RejectedExecutionHandler</code>. Spring: <code>PasswordEncoder</code>, <code>CacheManager</code>, <code>PlatformTransactionManager</code>, <code>HttpMessageConverter</code>s.</p>
 <div class="callout warn"><b class="t">When NOT to use it</b>
 For two branches that will never grow, an <code>if</code> is clearer. If the "strategies" are really a closed set of data variants, a sealed type with a <code>switch</code> may be simpler.</div>
 
@@ -686,7 +686,7 @@ classDiagram
         "select id, name from customer where country = ?",
         (rs, rowNum) -&gt; new Customer(rs.getLong("id"), rs.getString("name")),   // RowMapper callback
         "DE");</code></pre>
-<p><b>Elsewhere:</b> <code>AbstractList</code> (implement <code>get</code> and <code>size</code>, inherit the rest), <code>HttpServlet.service()</code> calling <code>doGet</code>/<code>doPost</code>, <code>InputStream.read(byte[])</code> built on <code>read()</code>, Spring's <code>RestTemplate</code>, <code>TransactionTemplate</code>, <code>RetryTemplate</code>, <code>KafkaTemplate</code>, <code>OncePerRequestFilter.doFilterInternal</code>.</p>
+<p><b>Elsewhere:</b> <code>AbstractList</code> (implement <code>get</code> and <code>size</code>, inherit the rest), <code>HttpServlet.service()</code> calling <code>doGet</code>/<code>doPost</code>, Spring's <code>TransactionTemplate</code>, <code>KafkaTemplate</code>, <code>OncePerRequestFilter.doFilterInternal</code>.</p>
 <div class="callout warn"><b class="t">When NOT to use it</b>
 Inheritance-based Template Method locks you into one base class and couples subclasses to it. Prefer the callback/lambda form (composition) for new code. Skip it when there are fewer than two variations.</div>
 
@@ -740,7 +740,7 @@ class LoyaltyListener {
 }</code></pre>
 <div class="callout warn"><b class="t">Spring events are synchronous by default</b>
 <code>publishEvent</code> calls each listener in the same thread, one after another; an exception in a listener propagates to the publisher. Add <code>@Async</code> to a listener to run it on another thread. Events live only in memory: if the app crashes, they are lost. For reliable cross-service events use a message broker and the transactional outbox (see <a href="arch-messaging.html">Messaging</a>, <a href="kafka.html">Kafka</a>). Spring Modulith adds a persistent event publication registry on top of these events.</div>
-<p><b>In the JDK / Spring:</b> <code>java.beans.PropertyChangeListener</code>, Swing listeners, <code>java.util.concurrent.Flow</code> (reactive streams, Java 9), the deprecated <code>java.util.Observer</code> (deprecated since Java 9). Spring: <code>ApplicationListener</code>, <code>@EventListener</code>, <code>ApplicationReadyEvent</code>; Project Reactor's <code>Flux</code> is Observer with back-pressure (see <a href="reactive-reactor.html">Reactor</a>).</p>
+<p><b>In the JDK / Spring:</b> <code>java.beans.PropertyChangeListener</code>, Swing listeners, <code>java.util.concurrent.Flow</code> (Java 9), <code>java.util.Observer</code> (deprecated since Java 9). Spring: <code>ApplicationListener</code>, <code>@EventListener</code>; Project Reactor's <code>Flux</code> is Observer with back-pressure (see <a href="reactive-reactor.html">Reactor</a>).</p>
 <div class="callout warn"><b class="t">When NOT to use it</b>
 When the caller needs the result or must know that the work succeeded: call the service directly. Too many events turn control flow into a scavenger hunt ("who reacts to this?").</div>
 
@@ -771,7 +771,7 @@ class CorrelationIdFilter extends OncePerRequestFilter {     // jakarta.servlet 
     protected void doFilterInternal(HttpServletRequest req, HttpServletResponse res, FilterChain chain)
             throws ServletException, IOException {
         String id = Optional.ofNullable(req.getHeader("X-Correlation-Id")).orElse(UUID.randomUUID().toString());
-        MDC.put("correlationId", id);
+        MDC.put("correlationId", id);   // MDC (Mapped Diagnostic Context): adds the id to every log line
         try {
             chain.doFilter(req, res);      // pass to the next handler; NOT calling it stops the chain
         } finally {
@@ -780,7 +780,7 @@ class CorrelationIdFilter extends OncePerRequestFilter {     // jakarta.servlet 
     }
 }</code></pre>
 <p><b>Spring Security filter chain:</b> one servlet filter (<code>DelegatingFilterProxy</code> then <code>FilterChainProxy</code>) delegates to a <code>SecurityFilterChain</code> bean, an ordered list of filters such as CSRF (Cross-Site Request Forgery) protection, <code>BearerTokenAuthenticationFilter</code>, <code>ExceptionTranslationFilter</code> and <code>AuthorizationFilter</code>. Each can reject the request or pass it on. See <a href="spring-security.html">Spring Security</a>.</p>
-<p><b>Elsewhere:</b> <code>java.util.logging.Logger</code> passing to parent handlers, Spring MVC <code>HandlerInterceptor</code>s, WebFlux <code>WebFilter</code>, Spring Cloud Gateway filters, Spring Security's <code>AuthenticationManager</code> (<code>ProviderManager</code> tries each <code>AuthenticationProvider</code>), exception handler resolvers.</p>
+<p><b>Elsewhere:</b> Spring MVC <code>HandlerInterceptor</code>s, WebFlux <code>WebFilter</code>, Spring Security's <code>ProviderManager</code> (tries each <code>AuthenticationProvider</code>).</p>
 <div class="callout warn"><b class="t">When NOT to use it</b>
 When every request must go through every step in a fixed order with no early exit: a plain sequence of calls is clearer. Watch for "request fell off the end of the chain and nobody handled it".</div>
 
@@ -912,7 +912,7 @@ classDiagram
     public Iterator&lt;Integer&gt; iterator() { return IntStream.range(from, to).iterator(); }
 }
 for (int i : new Range(0, 3)) System.out.println(i);   // enhanced for works on any Iterable</code></pre>
-<p><b>In the JDK / Spring:</b> <code>Iterator</code>, <code>Spliterator</code> (splittable iterator behind parallel streams), <code>ResultSet</code>, <code>Scanner</code>, <code>DirectoryStream</code>. Spring Data's <code>Slice</code>/<code>Page</code> and <code>Stream&lt;T&gt;</code> query methods, Spring Batch <code>ItemReader</code>.</p>
+<p><b>In the JDK / Spring:</b> <code>Iterator</code>, <code>Spliterator</code> (behind parallel streams), <code>ResultSet</code>, <code>Scanner</code>; Spring Data <code>Stream&lt;T&gt;</code> query methods, Spring Batch <code>ItemReader</code>.</p>
 <div class="callout warn"><b class="t">When NOT to use it</b>
 Writing a custom iterator for a <code>List</code> you could just return (as an unmodifiable view). Never modify a collection while iterating except through <code>iterator.remove()</code> (fail-fast <code>ConcurrentModificationException</code>).</div>
 
@@ -983,7 +983,7 @@ var history = new ArrayDeque&lt;Editor.Snapshot&gt;();
 history.push(editor.save());
 editor.type("oops");
 editor.restore(history.pop());</code></pre>
-<p><b>In the JDK / Spring:</b> <code>java.io.Serializable</code> is a general snapshot mechanism; Spring Batch's <code>ExecutionContext</code> stores step state so a failed job can restart where it stopped; Spring Web Flow and Spring Statemachine persist snapshots. Event sourcing snapshots are mementos too.</p>
+<p><b>In the JDK / Spring:</b> <code>java.io.Serializable</code> is a general snapshot mechanism; Spring Batch's <code>ExecutionContext</code> stores step state so a failed job can restart where it stopped. Event sourcing snapshots are mementos too.</p>
 <div class="callout warn"><b class="t">When NOT to use it</b>
 When state is large (snapshots eat memory; store diffs or use Command-based undo instead). If the object is already an immutable record, every old version is already a memento.</div>
 
@@ -1080,13 +1080,6 @@ For anything beyond a tiny grammar: use a parser generator (ANTLR) or an existin
 <tr><td>Iterator</td><td><code>Stream</code> (see <a href="java-streams.html">Streams</a>)</td></tr>
 <tr><td>Null checks everywhere</td><td><code>Optional</code> for return values, Null Object</td></tr>
 </table>
-
-<h3>Lambdas replacing Strategy and Command</h3>
-<pre><code class="language-java">// Strategy as a parameter
-static List&lt;Order&gt; pick(List&lt;Order&gt; orders, Predicate&lt;Order&gt; rule) {
-    return orders.stream().filter(rule).toList();
-}
-pick(orders, o -&gt; o.total().compareTo(BigDecimal.valueOf(100)) &gt; 0);</code></pre>
 
 <h3>Records + sealed interfaces = algebraic data types</h3>
 <p>An ADT (Algebraic Data Type) is "a value is exactly one of these shapes, each with its own fields". Sealed interfaces give the "one of" (a sum type); records give the "with these fields" (a product type). This models results and errors far better than flags and nullable fields.</p>
@@ -1270,21 +1263,21 @@ For fixed queries a derived query method (<code>findByStatusAndTotalGreaterThan<
 
 <h2 id="interview">Interview questions <span class="lvl l3">Deep dive</span></h2>
 <details class="qa"><summary><span class="qn">Q1</span>How do you implement a thread-safe Singleton in Java, and do you need one in Spring?</summary><div class="ans">
-An <code>enum</code> with a single <code>INSTANCE</code> (Effective Java Item 3): thread-safe, serialization- and reflection-safe. For lazy init, the holder-class idiom. Double-checked locking works only with a <code>volatile</code> field. In Spring you normally don't write one: a bean is a singleton per <code>ApplicationContext</code>, injectable and mockable. Remember it is shared by all request threads, so keep it stateless or thread-safe.</div></details>
+An <code>enum</code> with one <code>INSTANCE</code>, or the lazy holder idiom; double-checked locking only with a <code>volatile</code> field. In Spring you don't write one: a bean is a singleton per <code>ApplicationContext</code>, mockable, and shared by all request threads, so keep it stateless. See <a href="#singleton">Singleton</a>.</div></details>
 <details class="qa"><summary><span class="qn">Q2</span>Decorator vs Proxy vs Adapter: what's the difference?</summary><div class="ans">
 All three wrap an object. <b>Adapter</b> changes the interface (makes A look like B). <b>Decorator</b> keeps the interface and adds behaviour; the client builds the stack deliberately (<code>BufferedReader(FileReader)</code>). <b>Proxy</b> keeps the interface and controls access (lazy loading, security, transactions, remoting); usually created by a framework and invisible to the client (Spring AOP, Hibernate lazy proxies).</div></details>
 <details class="qa"><summary><span class="qn">Q3</span>How does <code>@Transactional</code> work, and why does it fail on self-invocation?</summary><div class="ans">
-Spring wraps the bean in a proxy (CGLIB subclass by default in Boot, or a JDK dynamic proxy for interfaces). The proxy's <code>TransactionInterceptor</code> begins a transaction, calls the target, then commits or rolls back (by default on unchecked exceptions). A call <code>this.other()</code> inside the bean goes straight to the target object, bypassing the proxy, so no transaction logic runs. Fix: move the method to another bean, or restructure so the transactional method is the entry point.</div></details>
+Spring injects a proxy (CGLIB subclass by default in Boot) whose <code>TransactionInterceptor</code> begins, calls the target, then commits or rolls back (by default on unchecked exceptions and errors). <code>this.other()</code> inside the bean calls the target directly, bypassing the proxy. Fix: move the method to another bean.</div></details>
 <details class="qa"><summary><span class="qn">Q4</span>How would you implement Strategy in Spring Boot without a big switch?</summary><div class="ans">
-Make each strategy a bean implementing a common interface, then inject <code>Map&lt;String, Strategy&gt;</code> (keyed by bean name) or <code>List&lt;Strategy&gt;</code> and build a map keyed by a method like <code>type()</code>. Look up by key at runtime and fail clearly for unknown keys. New strategy = new class, no existing code changed.</div></details>
+Each strategy is a bean implementing one interface; inject <code>Map&lt;String, Strategy&gt;</code> (keyed by bean name) or a <code>List</code> you index by a key method, and fail clearly on unknown keys. New strategy = new class (see <a href="#strategy">Strategy</a>).</div></details>
 <details class="qa"><summary><span class="qn">Q5</span>Strategy vs State: they look the same in UML, so what differs?</summary><div class="ans">
 Both delegate to an interface with several implementations. In <b>Strategy</b> the client picks the algorithm and the strategies don't know about each other. In <b>State</b> the object's own lifecycle drives which implementation is active, and states (or a transition function) decide the next state. Strategy answers "how to do it", State answers "what am I allowed to do now".</div></details>
 <details class="qa"><summary><span class="qn">Q6</span>Where is Template Method used in Spring, and why the callback style?</summary><div class="ans">
-<code>JdbcTemplate</code>, <code>RestTemplate</code>, <code>TransactionTemplate</code>, <code>KafkaTemplate</code>, <code>JmsTemplate</code>. The template owns resource handling (open, execute, translate exceptions, close) and you pass the variable part as a callback (<code>RowMapper</code>, <code>TransactionCallback</code>). Callbacks (composition) avoid forcing you to subclass and are lambda-friendly.</div></details>
+<code>JdbcTemplate</code>, <code>TransactionTemplate</code>, <code>KafkaTemplate</code>, <code>JmsTemplate</code>: the template owns resource handling and exception translation; you pass the variable step as a callback (<code>RowMapper</code>, <code>TransactionCallback</code>). Callbacks are composition: no subclassing, lambda-friendly.</div></details>
 <details class="qa"><summary><span class="qn">Q7</span>Are Spring application events synchronous? How do you make them safe with transactions?</summary><div class="ans">
-Yes, by default listeners run in the publisher's thread and transaction, in order; an exception propagates to the publisher. Use <code>@TransactionalEventListener</code> (default <code>AFTER_COMMIT</code>) so side effects like emails only happen if the transaction commits; add <code>@Async</code> to run on another thread. Events are in-memory: for guaranteed delivery use an outbox table plus a broker, or Spring Modulith's event publication registry.</div></details>
+Yes: same thread and transaction, exceptions propagate to the publisher. Use <code>@TransactionalEventListener</code> (default <code>AFTER_COMMIT</code>) for side effects, <code>@Async</code> for another thread, and an outbox or Spring Modulith's publication registry for guaranteed delivery.</div></details>
 <details class="qa"><summary><span class="qn">Q8</span>Explain Chain of Responsibility using Spring Security.</summary><div class="ans">
-<code>DelegatingFilterProxy</code> hands requests to <code>FilterChainProxy</code>, which picks the matching <code>SecurityFilterChain</code> and runs its ordered filters. Each filter does its job (CSRF check, token authentication, authorization) and either calls <code>chain.doFilter()</code> to pass on, or writes a response (401/403) and stops. Adding behaviour = inserting a filter at a position (<code>addFilterBefore</code>).</div></details>
+<code>FilterChainProxy</code> runs the ordered filters of the matching <code>SecurityFilterChain</code>; each either calls <code>chain.doFilter()</code> to pass on or writes a 401/403 and stops. New behaviour = insert a filter (<code>addFilterBefore</code>).</div></details>
 <details class="qa"><summary><span class="qn">Q9</span>Does Java 21 make the Visitor pattern obsolete?</summary><div class="ans">
 Mostly, for hierarchies you own. A <code>sealed</code> interface with records, plus a pattern-matching <code>switch</code> with record deconstruction, gives you new operations without touching the types, and the compiler enforces exhaustiveness. Classic Visitor still matters for open (non-sealed) hierarchies, library APIs (<code>FileVisitor</code>, annotation processing), and when you want the traversal logic inside the structure.</div></details>
 <details class="qa"><summary><span class="qn">Q10</span>What's wrong with returning entities from REST controllers? What is a DTO for?</summary><div class="ans">

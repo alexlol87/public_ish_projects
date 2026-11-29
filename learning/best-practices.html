@@ -36,7 +36,7 @@ ul.check input { margin-top: 4px; }
 </ul></div>
 
 <div class="callout"><b class="t">This page and the team's AGENTS.md rules</b>
-The repository also contains machine-readable coding rules for coding agents and reviewers in <a href="../spring_boot_java_rules/README.md"><code>spring_boot_java_rules/</code></a>: <a href="../spring_boot_java_rules/AGENTS.common.md"><code>AGENTS.common.md</code></a> (rule IDs <code>C-</code>), <a href="../spring_boot_java_rules/AGENTS.mvc-hibernate.md"><code>AGENTS.mvc-hibernate.md</code></a> (<code>M-</code>) and <a href="../spring_boot_java_rules/AGENTS.webflux-r2dbc.md"><code>AGENTS.webflux-r2dbc.md</code></a> (<code>W-</code>). This page explains the <em>why</em> behind those rules; where they line up, the rule ID is shown like this: <span class="tag">C-3.1</span>. When the two disagree for your team, the AGENTS file (the team's decision) wins.</div>
+The repository also contains machine-readable coding rules for coding agents and reviewers in <a href="https://github.com/alexlol87/public_ish_projects/blob/main/spring_boot_java_rules/README.md"><code>spring_boot_java_rules/</code></a>: <a href="https://github.com/alexlol87/public_ish_projects/blob/main/spring_boot_java_rules/AGENTS.common.md"><code>AGENTS.common.md</code></a> (rule IDs <code>C-</code>), <a href="https://github.com/alexlol87/public_ish_projects/blob/main/spring_boot_java_rules/AGENTS.mvc-hibernate.md"><code>AGENTS.mvc-hibernate.md</code></a> (<code>M-</code>) and <a href="https://github.com/alexlol87/public_ish_projects/blob/main/spring_boot_java_rules/AGENTS.webflux-r2dbc.md"><code>AGENTS.webflux-r2dbc.md</code></a> (<code>W-</code>). Most rules there are a choice between options with one marked <i>recommended</i>, plus a blank <b>Decision</b> line the team fills in. This page explains the <em>why</em>; where it follows a rule's recommended (or fixed) option, the rule ID is shown like this: <span class="tag">C-3.1</span>. Once your team has filled in a decision, the AGENTS file wins.</div>
 
 <h2 id="why">Why best practices exist <span class="lvl l1">Basics</span></h2>
 <p>A best practice is a <b>shortcut someone paid for</b>: a team got burned (an outage, a security hole, a week lost reading confusing code) and wrote down the rule so the next team doesn't have to. Treat rules as compressed experience, not religion: know the reason, and you will know when the rule does not apply.</p>
@@ -47,13 +47,7 @@ flowchart LR
   C --> O["Operate it in production"]
   O -->|"bugs, incidents, new features"| R
 </pre>
-<p>Most practices on this page optimize one of three costs:</p>
-<table>
-<tr><th>Cost</th><th>What reduces it</th><th>Sections</th></tr>
-<tr><td><b>Reading cost</b>: how long until a new person understands this code?</td><td>Names, small functions, consistent structure</td><td><a href="#clean">Clean code</a>, <a href="#spring">Spring Boot</a></td></tr>
-<tr><td><b>Change cost</b>: how risky is the next change?</td><td>Immutability, tests, small commits, clear boundaries</td><td><a href="#ej">Effective Java</a>, <a href="#testing">Testing</a>, <a href="#workflow">Workflow</a></td></tr>
-<tr><td><b>Run cost</b>: how fast can you find and fix a production problem?</td><td>Logs, metrics, timeouts, error handling</td><td><a href="#logging">Logging</a>, <a href="#performance">Performance</a>, <a href="#config">Config and observability</a></td></tr>
-</table>
+<p>Most practices on this page lower one of three costs: <b>reading cost</b> (how long until a new person understands the code: <a href="#clean">clean code</a>, <a href="#spring">Spring conventions</a>), <b>change cost</b> (how risky the next change is: <a href="#ej">immutability</a>, <a href="#testing">tests</a>, <a href="#workflow">small commits</a>) and <b>run cost</b> (how fast you find a production problem: <a href="#logging">logs</a>, <a href="#performance">timeouts</a>, <a href="#config">observability</a>).</p>
 
 <h2 id="clean">Clean code: names, functions, comments <span class="lvl l1">Basics</span></h2>
 <p>Write code like a good newspaper article: the headline (method name) tells you what happens, the first paragraph (the top of the method) gives the gist, details come later. A reader should rarely have to open a method to know what it does.</p>
@@ -84,7 +78,7 @@ OrderPricing, OrderShipping   // named after what they do</code></pre></div>
 </ul>
 
 <h3>Small functions that do one thing</h3>
-<p>A function should do one thing at one level of abstraction. If you can describe it only with "and" ("validates <em>and</em> saves <em>and</em> emails"), split it. The team rule is "aim for 30 lines or fewer" <span class="tag">C-5.1</span> and "at most 4 parameters, else a record" <span class="tag">C-5.2</span>.</p>
+<p>A function should do one thing at one level of abstraction. If you can describe it only with "and" ("validates <em>and</em> saves <em>and</em> emails"), split it. The recommended options are "aim for 30 lines or fewer" <span class="tag">C-5.1</span> and "at most 4 parameters, else a record" <span class="tag">C-5.2</span>.</p>
 <div class="grid2">
 <div class="card"><h4>Bad: one long method, mixed levels</h4>
 <pre><code class="language-java">public void placeOrder(OrderRequest req) {
@@ -171,7 +165,7 @@ Public APIs other people call without reading the code (shared libraries, client
     }
     return payments.refund(order);
 }</code></pre>
-<p>No <code>else</code> after <code>return</code>/<code>throw</code> <span class="tag">C-3.1</span> <span class="tag">C-3.2</span>; braces always <span class="tag">C-1.4</span>.</p></div>
+<p>No <code>else</code> after <code>return</code>/<code>throw</code> <span class="tag">C-3.1</span> <span class="tag">C-3.2</span>; at most 2 levels of nesting <span class="tag">C-3.3</span>; braces always <span class="tag">C-1.4</span>.</p></div>
 </div>
 
 <h3>Avoid boolean flag parameters</h3>
@@ -213,30 +207,17 @@ Duration retention = Duration.ofDays(1);   // a unit in the type</code></pre></d
 If the value can differ between environments or change without a release (timeouts, limits, URLs), it is <b>configuration</b> (<code>@ConfigurationProperties</code>), not a constant <span class="tag">C-4.9</span>. Business invariants ("an order has at most 100 lines") are constants in the class that owns the concept <span class="tag">C-4.10</span>.</div>
 
 <h3>Use modern Java to say more with less</h3>
-<div class="grid2">
-<div class="card"><h4>Old style</h4>
-<pre><code class="language-java">String label;
-switch (status) {
-    case NEW: label = "New"; break;
-    case PAID: label = "Paid"; break;
-    default: label = "?";      // new enum value silently lands here
-}
-if (shape instanceof Circle) {
-    Circle c = (Circle) shape;
-    area = Math.PI * c.r() * c.r();
-}</code></pre></div>
-<div class="card"><h4>Java 21+</h4>
-<pre><code class="language-java">String label = switch (status) {   // exhaustive: compile error on a new value
+<p>An old <code>switch</code> statement with <code>break</code> and <code>default</code> silently swallows a new enum value; an <code>instanceof</code> check followed by a cast repeats the type. Modern Java says the same with less and lets the compiler check it:</p>
+<pre><code class="language-java">String label = switch (status) {   // exhaustive: compile error on a new enum value
     case NEW -&gt; "New";
     case PAID -&gt; "Paid";
     case CANCELLED -&gt; "Cancelled";
 };
-double area = switch (shape) {     // pattern matching, sealed types
+double area = switch (shape) {     // pattern matching over a sealed interface
     case Circle c -&gt; Math.PI * c.r() * c.r();
     case Square s -&gt; s.side() * s.side();
-};</code></pre></div>
-</div>
-<p>Switch expressions are standard since Java 14, pattern matching for <code>switch</code> and record patterns since Java 21 <span class="tag">C-3.6</span> <span class="tag">C-3.7</span>. More in <a href="java-language.html">Java language</a>.</p>
+};</code></pre>
+<p>Switch expressions are standard since Java 14, pattern matching for <code>switch</code> and record patterns since Java 21 <span class="tag">C-3.6</span> <span class="tag">C-3.7</span>. More in <a href="java-language.html#switch">Java language: switch</a>.</p>
 
 <h2 id="ej">Effective Java highlights <span class="lvl l1">Basics</span></h2>
 <p><i>Effective Java</i> (Joshua Bloch, 3rd edition, 2018) is the classic book of Java best practices: 90 "items", each a rule with its reasoning. These are the ones you will use every week. (Item numbers refer to the 3rd edition.)</p>
@@ -256,7 +237,7 @@ Temperature.fahrenheit(70.7);</code></pre>
 </div>
 
 <h3>Builders for many parameters (Item 2)</h3>
-<p>With 4+ parameters, or many optional ones, constructors become a "telescope" of overloads, and JavaBeans setters leave the object half-built and mutable. A builder gives named, readable creation and produces an immutable object at the end. Lombok <code>@Builder</code> (also on records) is the team default for types with 4+ fields <span class="tag">C-7.2</span>.</p>
+<p>With 4+ parameters, or many optional ones, constructors become a "telescope" of overloads, and JavaBeans setters leave the object half-built and mutable. A builder gives named, readable creation and produces an immutable object at the end. Lombok <code>@Builder</code> (also on records) is the recommended choice for types with 4+ fields <span class="tag">C-7.2</span>.</p>
 <div class="grid2">
 <div class="card"><h4>Bad: telescoping constructor or setters</h4>
 <pre><code class="language-java">new HttpRequestSpec("GET", url, null, null, 5000, 3, true);
@@ -276,52 +257,31 @@ spec.setTimeout(5000);   // and can be changed by anyone later</code></pre></div
 
 <h3>Minimize mutability (Item 17): records</h3>
 <p>An immutable object is like a printed receipt: once created it never changes, so you can hand it to any thread or cache without worry. Since Java 16, <b>records</b> give you immutable data carriers with <code>equals</code>, <code>hashCode</code> and <code>toString</code> for free <span class="tag">C-4.6</span>.</p>
-<div class="grid2">
-<div class="card"><h4>Bad: mutable, leaky</h4>
-<pre><code class="language-java">public class Shipment {
-    private List&lt;Parcel&gt; parcels;
-    public List&lt;Parcel&gt; getParcels() { return parcels; }   // caller can modify
-    public void setParcels(List&lt;Parcel&gt; p) { parcels = p; } // caller keeps a reference
-}</code></pre></div>
-<div class="card"><h4>Good: immutable record, defensive copy</h4>
 <pre><code class="language-java">public record Shipment(String trackingNo, List&lt;Parcel&gt; parcels) {
     public Shipment {                       // compact constructor validates
         Objects.requireNonNull(trackingNo);
-        parcels = List.copyOf(parcels);     // unmodifiable copy
+        parcels = List.copyOf(parcels);     // unmodifiable copy: caller's list can't leak in
     }
     public Shipment withParcel(Parcel p) {  // "change" = new object
         var next = new ArrayList&lt;&gt;(parcels); next.add(p);
         return new Shipment(trackingNo, next);
     }
-}</code></pre></div>
-</div>
-<p>Rules for immutable classes: all fields <code>private final</code>, no setters, class <code>final</code> (or a record), defensive copies of mutable inputs and outputs. JPA entities are the exception: they must be mutable (see <a href="jpa-hibernate.html">JPA and Hibernate</a>), so keep their mutation behind meaningful methods (<code>order.cancel()</code>, not <code>setStatus</code>) <span class="tag">M-4.2</span>.</p>
+}</code></pre>
+<p>The mutable alternative (a getter returning the internal list, a setter keeping the caller's reference) lets anyone change the object behind your back. Rules for immutable classes: all fields <code>private final</code>, no setters, class <code>final</code> (or a record), defensive copies of mutable inputs and outputs (<a href="java-language.html#records">records in depth</a>). JPA entities are the exception: they must be mutable (see <a href="jpa-hibernate.html">JPA and Hibernate</a>), so keep their mutation behind meaningful methods (<code>order.cancel()</code>, not <code>setStatus</code>) <span class="tag">M-4.2</span>.</p>
 
 <h3>equals and hashCode (Items 10 and 11)</h3>
 <p>If two objects are "the same" for your domain, <code>equals</code> must say so, and <b>whenever you override <code>equals</code> you must override <code>hashCode</code></b>, or <code>HashSet</code> and <code>HashMap</code> silently break.</p>
-<div class="grid2">
-<div class="card"><h4>Bad: equals without hashCode</h4>
-<pre><code class="language-java">class Sku {
-    String code;
-    @Override public boolean equals(Object o) {
-        return o instanceof Sku s &amp;&amp; code.equals(s.code);
-    }
-    // no hashCode: two equal Skus land in different buckets
-}
-Set&lt;Sku&gt; set = new HashSet&lt;&gt;();
-set.add(new Sku("A1"));
-set.contains(new Sku("A1"));   // false (usually)!</code></pre></div>
-<div class="card"><h4>Good: a record, or both methods together</h4>
+<p>A class that overrides only <code>equals</code> puts two equal objects into different hash buckets, so <code>set.add(new Sku("A1"))</code> followed by <code>set.contains(new Sku("A1"))</code> usually returns <code>false</code>. Use a record, or write both together:</p>
 <pre><code class="language-java">record Sku(String code) {}    // equals + hashCode generated
 
 // a class you must write by hand:
 @Override public boolean equals(Object o) {
     return o instanceof Sku other &amp;&amp; code.equals(other.code);
 }
-@Override public int hashCode() { return code.hashCode(); }</code></pre></div>
-</div>
+@Override public int hashCode() { return code.hashCode(); }</code></pre>
+<p>The full contract (reflexive, symmetric, transitive, consistent): <a href="java-language.html#equality">Java language: equals and hashCode</a>.</p>
 <div class="callout warn"><b class="t">JPA entities are special</b>
-Never use Lombok <code>@Data</code> or <code>@EqualsAndHashCode</code> on entities: generated IDs change after <code>persist</code>, lazy collections get loaded, and objects disappear from sets. Use the ID-based pattern with a constant <code>hashCode</code> described in <span class="tag">M-4.3</span> and on <a href="jpa-hibernate.html">JPA and Hibernate</a>.</div>
+Never use Lombok <code>@Data</code> or <code>@EqualsAndHashCode</code> on entities: generated IDs change after <code>persist</code>, lazy collections get loaded, and objects disappear from sets. Use the ID-based pattern with a constant <code>hashCode</code> <span class="tag">M-4.3</span>, explained on <a href="jpa-hibernate.html#equals">JPA and Hibernate: equals and hashCode</a>.</div>
 
 <h3>Prefer interfaces and composition (Items 18, 20, 64)</h3>
 <div class="grid2">
@@ -509,33 +469,16 @@ new ConcurrentHashMap&lt;&gt;()                  // or better: no shared state</
 
 <h3>Streams vs loops</h3>
 <p>Streams shine for <b>transformations</b>: filter, map, group, collect. Loops win when you need early exit with complex conditions, checked exceptions, index access, or mutation of several variables (Item 45: "use streams judiciously") <span class="tag">C-3.8</span>.</p>
-<div class="grid2">
-<div class="card"><h4>Stream that should be a loop (or vice versa)</h4>
-<pre><code class="language-java">// side effects in a stream: hard to read, not thread-safe in parallel
-List&lt;String&gt; names = new ArrayList&lt;&gt;();
-orders.stream().forEach(o -&gt; {
-    if (o.isPaid()) { names.add(o.customer()); total[0] += o.amount(); }
-});
-
-// loop that is just a transformation
-List&lt;String&gt; emails = new ArrayList&lt;&gt;();
-for (Customer c : customers) {
-    if (c.isActive()) { emails.add(c.email().toLowerCase()); }
-}</code></pre></div>
-<div class="card"><h4>Each in its strength</h4>
-<pre><code class="language-java">List&lt;String&gt; emails = customers.stream()
+<p>Smells in both directions: a <code>forEach</code> that adds to an outside list and updates a counter (side effects in a stream), or a loop that only filters and maps (a transformation in disguise).</p>
+<pre><code class="language-java">List&lt;String&gt; emails = customers.stream()       // transformation: stream
         .filter(Customer::isActive)
         .map(c -&gt; c.email().toLowerCase())
         .toList();
 
-Map&lt;Status, Long&gt; countByStatus = orders.stream()
-        .collect(groupingBy(Order::status, counting()));
-
-for (Line line : lines) {               // early exit + checked exception
+for (Line line : lines) {                       // early exit + checked exception: loop
     if (line.isTrailer()) { break; }
     writer.write(line.raw());
-}</code></pre></div>
-</div>
+}</code></pre>
 <div class="callout warn"><b class="t">parallelStream() is not a free speed-up</b>
 It runs on the shared common <code>ForkJoinPool</code>, which all of your app's parallel streams share. In a web server, use it only after measuring, for CPU-heavy work on large data. Never for I/O. Details in <a href="java-streams.html">Java streams</a>.</div>
 
@@ -553,7 +496,7 @@ It runs on the shared common <code>ForkJoinPool</code>, which all of your app's 
 <p>The deep explanations are on <a href="multithreading.html">Multithreading</a>, <a href="sync-tools.html">Synchronization tools</a> and <a href="producer-consumer.html">Producer-consumer</a>.</p>
 
 <h2 id="spring">Spring Boot practices <span class="lvl l2">How it works</span></h2>
-<p>Spring Boot gives you a lot of freedom; these conventions make every service look the same, so anyone on the team can open any repo and find their way. The request flow and bean basics are on <a href="spring-basics.html">Spring Boot basics</a>.</p>
+<p>Spring Boot gives you a lot of freedom; these conventions make every service look the same, so anyone on the team can open any repo and find their way. The request flow and bean basics are on <a href="spring-basics.html">Spring Boot basics</a>; the container, configuration and AOP (Aspect-Oriented Programming) details on <a href="spring-core.html">Spring core</a>; controllers on <a href="spring-web.html">Spring web</a>.</p>
 <pre class="mermaid">
 flowchart LR
   C["Client"] -->|"JSON request DTO"| CT["Controller: validate, map, delegate"]
@@ -588,50 +531,20 @@ public class OrderService {
 
 // unit test: no Spring needed
 var service = new OrderService(fakeOrders, fakePayments);</code></pre>
-<p>With a single constructor, <code>@Autowired</code> is not needed. The team uses Lombok <code>@RequiredArgsConstructor</code> <span class="tag">C-6.1</span>; a hand-written constructor is equivalent.</p></div>
+<p>With a single constructor, <code>@Autowired</code> is not needed. The rules recommend Lombok <code>@RequiredArgsConstructor</code> <span class="tag">C-6.1</span>; a hand-written constructor is equivalent. How Spring resolves constructors: <a href="spring-core.html">Spring core</a>.</p></div>
 </div>
 
 <h3>Thin controllers</h3>
-<div class="grid2">
-<div class="card"><h4>Bad: business logic and repositories in the controller</h4>
-<pre><code class="language-java">@PostMapping("/orders/{id}/cancel")
-public Order cancel(@PathVariable Long id) {
-    Order o = orderRepository.findById(id).get();
-    if (o.getStatus().equals("SHIPPED")) {
-        return ResponseEntity.status(409).build(); ...
-    }
-    o.setStatus("CANCELLED");
-    stockRepository.release(o.getItems());
-    return orderRepository.save(o);   // entity returned as JSON
-}</code></pre></div>
-<div class="card"><h4>Good: map, delegate, map</h4>
+<p>A controller that loads the entity from a repository, checks <code>status.equals("SHIPPED")</code>, sets fields, releases stock and returns the entity as JSON mixes HTTP, business rules and persistence. A thin controller only maps, delegates and maps back <span class="tag">C-12</span>:</p>
 <pre><code class="language-java">@PostMapping("/orders/{orderId}/cancellation")
-@ResponseStatus(HttpStatus.OK)
 public OrderResponse cancel(@PathVariable("orderId") long orderId) {
-    Order order = orderService.cancel(orderId);
-    return orderMapper.toResponse(order);
-}
-// rule check, state change, stock release: OrderService
-// "already shipped": exception mapped to 409 by the advice</code></pre>
-<p>Controllers: no business logic, no repository calls <span class="tag">C-12</span>.</p></div>
-</div>
+    Order order = orderService.cancel(orderId);   // rules, state change, stock release
+    return orderMapper.toResponse(order);         // "already shipped" -&gt; exception -&gt; 409 by the advice
+}</code></pre>
 
 <h3>Transactions at the right boundary</h3>
 <p>A transaction is one unit of work: all of it happens or none of it does. Put <code>@Transactional</code> on the <b>service method that represents one use case</b>, not on controllers (too wide, holds a DB connection during JSON serialization) and not on every repository call (too narrow, two saves are not atomic).</p>
-<div class="grid2">
-<div class="card"><h4>Bad</h4>
-<pre><code class="language-java">public void transfer(long from, long to, BigDecimal amount) {
-    accounts.debit(from, amount);   // committed
-    accounts.credit(to, amount);    // fails -&gt; money vanished
-}
-
-@Transactional
-public void placeOrder(...) {
-    orders.save(order);
-    paymentClient.charge(order);    // slow HTTP call inside the transaction
-    this.sendMail(order);           // self-call: @Transactional/@Async on it ignored
-}</code></pre></div>
-<div class="card"><h4>Good</h4>
+<p>Without a transaction, <code>debit</code> commits and a failing <code>credit</code> makes money vanish. With one, both or neither:</p>
 <pre><code class="language-java">@Transactional
 public void transfer(long from, long to, BigDecimal amount) {
     accounts.debit(from, amount);
@@ -641,23 +554,16 @@ public void transfer(long from, long to, BigDecimal amount) {
 @Transactional(readOnly = true)    // reads: hint for Hibernate and the driver
 public OrderResponse find(long id) { ... }
 
-// side effects after commit:
-@TransactionalEventListener(phase = AFTER_COMMIT)
-void on(OrderPlaced event) { mail.sendConfirmation(event.orderId()); }</code></pre></div>
-</div>
+// side effects (mail, HTTP, messages) after commit, not inside the transaction:
+@TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
+void on(OrderPlaced event) { mail.sendConfirmation(event.orderId()); }</code></pre>
+<p>A slow HTTP call inside a transaction holds a DB connection for its whole duration and cannot be rolled back <span class="tag">M-7</span> <span class="tag">M-7.2</span>.</p>
 <div class="callout warn"><b class="t">The proxy trap</b>
-<code>@Transactional</code>, <code>@Async</code>, <code>@Cacheable</code> and <code>@Retryable</code> work through a proxy around the bean. A call from one method of the same class to another (<code>this.method()</code>) bypasses the proxy, so the annotation does nothing. See <a href="spring-basics.html">Spring Boot basics</a> and <span class="tag">M-7</span>. Keep remote calls outside transactions when you can; a DB connection held during a 5-second HTTP call drains the pool.</div>
+<code>@Transactional</code>, <code>@Async</code>, <code>@Cacheable</code> work through a proxy, so <code>this.method()</code> calls skip them <span class="tag">M-7</span>. How proxies and transaction propagation work: <a href="spring-core.html#tx">Spring core: transactions</a> and <a href="jpa-hibernate.html#tx">JPA: transactions</a>.</div>
 
 <h3>DTOs at the API, entities inside</h3>
 <p>A DTO (Data Transfer Object) is the shape of the data on the wire; an entity is the shape in the database. Keeping them separate means you can change one without breaking the other <span class="tag">C-8.3</span> <span class="tag">C-12</span>.</p>
-<div class="grid2">
-<div class="card"><h4>Bad: entity as request and response</h4>
-<pre><code class="language-java">@PostMapping("/users")
-public User create(@RequestBody User user) {   // client can set id, role, passwordHash!
-    return userRepository.save(user);          // lazy fields, cycles, internal columns leak
-}</code></pre>
-<p>Mass assignment (a client sets fields it shouldn't), lazy-loading exceptions or N+1 queries during serialization, infinite JSON recursion on bidirectional relations, and every DB rename breaks clients.</p></div>
-<div class="card"><h4>Good: records for request and response</h4>
+<p>An endpoint like <code>User create(@RequestBody User user)</code> lets the client set <code>id</code>, <code>role</code> or <code>passwordHash</code> (mass assignment), triggers lazy loading or N+1 queries during serialization, loops forever on bidirectional relations, and breaks clients on every column rename. Use records instead:</p>
 <pre><code class="language-java">public record CreateUserRequest(
         @NotBlank @Email String email,
         @NotBlank @Size(max = 100) String displayName) {}
@@ -669,11 +575,10 @@ public record UserResponse(long id, String email, String displayName) {}
 public UserResponse create(@Valid @RequestBody CreateUserRequest request) {
     return userMapper.toResponse(userService.register(request));
 }</code></pre>
-<p>Mapping with MapStruct (generated at compile time) or by hand <span class="tag">C-8</span>.</p></div>
-</div>
+<p>Mapping with MapStruct (generated at compile time) or by hand <span class="tag">C-8</span>; records as DTOs: <a href="jpa-hibernate.html#records">JPA and Hibernate: records</a>.</p>
 
 <h3>Validation at the edge</h3>
-<p>Validate the <b>shape</b> of input (required, length, format, range) where it enters the system, with Jakarta Bean Validation annotations and <code>@Valid</code>. Validate <b>business rules</b> ("the customer has no unpaid invoices") in the service, which has the data to decide. Don't re-check the same thing in every layer.</p>
+<p>Validate the <b>shape</b> of input (required, length, format, range) where it enters the system, with Jakarta Bean Validation annotations and <code>@Valid</code>. Validate <b>business rules</b> ("the customer has no unpaid invoices") in the service, which has the data to decide. Don't re-check the same thing in every layer. Error mapping and custom constraints: <a href="spring-web.html#validation">Spring web: validation</a>.</p>
 <pre><code class="language-java">public record TransferRequest(
         @NotNull Long fromAccountId,
         @NotNull Long toAccountId,
@@ -741,19 +646,7 @@ public class App { ... }</code></pre>
 
 <h3>Global exception handling with ProblemDetail</h3>
 <p><b>RFC 9457</b> "Problem Details for HTTP APIs" (it replaced RFC 7807 in 2023) is a standard JSON error format. Spring Framework 6+ has the <code>ProblemDetail</code> class; enable built-in handling with <code>spring.mvc.problemdetails.enabled=true</code> and map your own exceptions in <b>one</b> <code>@RestControllerAdvice</code> <span class="tag">C-9.3</span>.</p>
-<div class="grid2">
-<div class="card"><h4>Bad: try/catch in every controller, stack traces to clients</h4>
-<pre><code class="language-java">@GetMapping("/{id}")
-public ResponseEntity&lt;?&gt; get(@PathVariable long id) {
-    try {
-        return ResponseEntity.ok(service.get(id));
-    } catch (Exception e) {
-        return ResponseEntity.status(500)
-            .body(e.getMessage() + "\n" + Arrays.toString(e.getStackTrace()));
-    }
-}</code></pre></div>
-<div class="card"><h4>Good: one advice, standard body</h4>
-<pre><code class="language-java">@RestControllerAdvice
+<pre><code class="language-java">@RestControllerAdvice      // not try/catch in every controller
 class ApiExceptionHandler extends ResponseEntityExceptionHandler {
 
     @ExceptionHandler(OrderNotFoundException.class)
@@ -766,40 +659,22 @@ class ApiExceptionHandler extends ResponseEntityExceptionHandler {
 }</code></pre>
 <pre><code class="language-json">{ "type": "about:blank", "title": "Order not found", "status": 404,
   "detail": "Order 42 does not exist", "instance": "/api/v1/orders/42",
-  "code": "ORDER_NOT_FOUND" }</code></pre></div>
-</div>
-<p>Unknown exceptions become a generic <code>500</code> with no internal message; the details go to the log with the trace ID, which you may include in the response so support can find it.</p>
+  "code": "ORDER_NOT_FOUND" }</code></pre>
+<p>Unknown exceptions become a generic <code>500</code> with no internal message; the details go to the log with the trace ID, which you may include in the response so support can find it. Field-level validation errors and <code>type</code> URIs: <a href="api-design.html#errors">API design: errors</a>.</p>
 
 <h3>Turn off open-in-view</h3>
-<p><b>OSIV</b> (Open Session In View) keeps the JPA (Jakarta Persistence API) session open for the whole HTTP request, so lazy relations "just work" in controllers and JSON serialization. Spring Boot enables it by default and logs a warning at startup for exactly that reason.</p>
-<div class="grid2">
-<div class="card"><h4>With OSIV on (default)</h4>
-<ul>
-<li>Lazy loading during serialization causes hidden N+1 queries.</li>
-<li>A DB connection is held for the full request, including slow downstream calls, so the pool runs dry under load.</li>
-<li>Data access is no longer visible in the service layer.</li>
-</ul></div>
-<div class="card"><h4>With OSIV off (recommended)</h4>
-<pre><code class="language-yaml">spring:
-  jpa:
-    open-in-view: false</code></pre>
-<p>Load what you need in the service (fetch joins, <code>@EntityGraph</code>, DTO projections) and return DTOs. A <code>LazyInitializationException</code> now shows you exactly where a query was missing. See <a href="jpa-hibernate.html">JPA and Hibernate</a>.</p></div>
-</div>
+<p><b>OSIV</b> (Open Session In View) keeps the JPA (Jakarta Persistence API) session open for the whole HTTP request, so lazy relations "just work" during JSON serialization. Spring Boot enables it by default and logs a warning at startup. The price: hidden N+1 queries in the view, and a DB connection held for the whole request, so the pool runs dry under load. Turn it off and load what each use case needs in the service <span class="tag">M-5</span>:</p>
+<pre><code class="language-yaml">spring.jpa.open-in-view: false</code></pre>
+<p>A <code>LazyInitializationException</code> then points at the missing fetch. Fixes (fetch joins, <code>@EntityGraph</code>, projections): <a href="jpa-hibernate.html#osiv">JPA and Hibernate: open-session-in-view</a>.</p>
 
 <h3>Always paginate collections</h3>
-<div class="grid2">
-<div class="card"><h4>Bad</h4>
-<pre><code class="language-java">@GetMapping("/orders")
-List&lt;Order&gt; all() { return repo.findAll(); }
-// fine with 100 rows, OutOfMemoryError with 10 million</code></pre></div>
-<div class="card"><h4>Good</h4>
+<p><code>findAll()</code> behind an endpoint is fine with 100 rows and an <code>OutOfMemoryError</code> with 10 million. Page every list and cap the size:</p>
 <pre><code class="language-java">@GetMapping("/orders")
 PagedModel&lt;OrderResponse&gt; list(@PageableDefault(size = 20) Pageable pageable) {
-    return new PagedModel&lt;&gt;(service.find(pageable));
+    return new PagedModel&lt;&gt;(service.find(pageable));   // stable JSON shape, unlike raw PageImpl
 }</code></pre>
-<pre><code class="language-yaml">spring.data.web.pageable.max-page-size: 100   # cap what clients can ask for</code></pre>
-<p>Spring Data's <code>PagedModel</code> gives a stable JSON shape <span class="tag">C-12.3</span>. For very large or fast-changing data, use keyset (cursor) pagination instead of <code>OFFSET</code> (see <a href="sql-performance.html">SQL performance</a>).</p></div>
-</div>
+<pre><code class="language-yaml">spring.data.web.pageable.max-page-size: 100   # default is 2000</code></pre>
+<p>Spring Data's <code>PagedModel</code> <span class="tag">C-12.3</span>. For very large or fast-changing data use keyset (cursor) pagination instead of <code>OFFSET</code>: <a href="api-design.html#pagination">API design: pagination</a>, <a href="sql-performance.html">SQL performance</a>.</p>
 
 <h3>REST API practices in one table</h3>
 <p>The full treatment (resource design, versioning, idempotency keys, caching headers, OpenAPI) is on <a href="api-design.html">API design</a>. The short version <span class="tag">C-12</span>:</p>
@@ -817,14 +692,7 @@ PagedModel&lt;OrderResponse&gt; list(@PageableDefault(size = 20) Pageable pageab
 <p>Logs are the black-box flight recorder of your service. At 3 a.m. during an incident they are all you have, so they must be searchable, connected (one request across many services) and safe to share.</p>
 
 <h3>Levels and basics</h3>
-<table>
-<tr><th>Level</th><th>Meaning</th><th>Example</th></tr>
-<tr><td><code>ERROR</code></td><td>Someone must act</td><td>Payment provider unreachable after retries</td></tr>
-<tr><td><code>WARN</code></td><td>Unexpected, but handled</td><td>Fallback price used; retry succeeded on attempt 3</td></tr>
-<tr><td><code>INFO</code></td><td>Business events and lifecycle</td><td>Order 42 placed; application started</td></tr>
-<tr><td><code>DEBUG</code></td><td>Troubleshooting details, off in production by default</td><td>Calculated discount 5% from rule X</td></tr>
-<tr><td><code>TRACE</code></td><td>Very fine-grained, rarely used</td><td>Each item of a loop</td></tr>
-</table>
+<p><code>ERROR</code>: someone must act (payment provider down after retries). <code>WARN</code>: unexpected but handled (fallback used). <code>INFO</code>: business events and lifecycle (order placed, app started). <code>DEBUG</code>: troubleshooting detail, off in production. <code>TRACE</code>: rarely <span class="tag">C-10</span>. SLF4J and Logback setup: <a href="observability.html#logging">Observability: logging basics</a>.</p>
 <div class="grid2">
 <div class="card"><h4>Bad</h4>
 <pre><code class="language-java">System.out.println("order " + order);
@@ -873,16 +741,16 @@ sequenceDiagram
   P-->>O: 201 Created
   O-->>G: 201 Created
 </pre>
-<p>With <code>spring-boot-starter-actuator</code> plus <code>micrometer-tracing-bridge-otel</code> (or the Boot 4 OpenTelemetry starter), Spring adds <code>traceId</code>/<code>spanId</code> to the MDC and propagates the W3C <code>traceparent</code> header on <code>RestClient</code>/<code>WebClient</code> built from Boot's builders. Custom MDC keys must be removed in <code>finally</code>, because threads are reused. In WebFlux, MDC needs context propagation (see <a href="reactive-reactor.html">Reactor</a>). More on <a href="observability.html">Observability</a>.</p>
+<p>With Micrometer Tracing on the classpath (Boot 4: the OpenTelemetry starter), Spring fills <code>traceId</code>/<code>spanId</code> in the MDC and propagates the W3C <code>traceparent</code> header on clients built from Boot's builders. Remove custom MDC keys in <code>finally</code> (threads are reused). Setup, WebFlux context propagation and metrics: <a href="observability.html#structured">Observability: structured logging and trace IDs</a>.</p>
 
 <div class="callout bad"><b class="t">Never log secrets or PII</b>
-PII (Personally Identifiable Information): names, emails, addresses, phone numbers, IDs of real people. Secrets: passwords, tokens, API keys, session IDs, full card numbers (PCI DSS forbids storing them). Logs are copied to many systems and kept for months, and GDPR (EU General Data Protection Regulation) applies to them. Log internal IDs instead; mask or omit sensitive fields in <code>toString()</code> (records print everything by default, so override <code>toString</code> on records that hold secrets).</div>
+PII (Personally Identifiable Information): names, emails, addresses, phone numbers, IDs of real people. Secrets: passwords, tokens, API keys, session IDs, full card numbers (PCI DSS, the card industry's security standard, requires them masked or unreadable wherever stored). Logs are copied to many systems and kept for months, and GDPR (EU General Data Protection Regulation) applies to them. Log internal IDs instead; mask or omit sensitive fields in <code>toString()</code> (records print everything by default, so override <code>toString</code> on records that hold secrets).</div>
 
 <h2 id="security">Security practices <span class="lvl l2">How it works</span></h2>
 <p>Security is not a feature you add at the end; it is a set of habits applied everywhere: never trust input, give the least privilege, keep secrets out of code, and keep dependencies patched. Authentication and authorization in depth are on <a href="spring-security.html">Spring Security</a> and <a href="net-auth.html">Authentication</a>.</p>
 
 <h3>OWASP Top 10: 2021 vs 2025</h3>
-<p>The <b>OWASP</b> (Open Worldwide Application Security Project) Top 10 is the most-cited list of web application risk categories. The 2025 edition (published November 2025) replaced the 2021 list:</p>
+<p>The <b>OWASP</b> (Open Worldwide Application Security Project) Top 10 is the most-cited list of web application risk categories. The 2025 edition (release candidate November 2025, now the current edition on owasp.org) replaces the 2021 list:</p>
 <table>
 <tr><th>#</th><th>2025</th><th>2021</th><th>What it means for a Spring developer</th></tr>
 <tr><td>A01</td><td>Broken Access Control</td><td>Broken Access Control</td><td>Check authorization on every endpoint and object (IDOR: Insecure Direct Object Reference, "can user A read order of user B?"). <code>@PreAuthorize</code>, ownership checks in the service. SSRF (Server-Side Request Forgery) now belongs here.</td></tr>
@@ -928,19 +796,10 @@ Sort sort = Sort.by(ALLOWED_SORT.getOrDefault(field, "createdAt"));</code></pre>
 </ul>
 
 <h3>Secrets management</h3>
-<div class="grid2">
-<div class="card"><h4>Bad</h4>
 <pre><code class="language-yaml">spring:
   datasource:
-    password: Sup3rS3cret!     # committed to git forever
-payment:
-  api-key: sk_live_51H...      # in the Docker image too</code></pre></div>
-<div class="card"><h4>Good</h4>
-<pre><code class="language-yaml">spring:
-  datasource:
-    password: ${DB_PASSWORD}   # injected at runtime</code></pre>
-<p>Secrets come from the platform: Kubernetes Secrets, Google Secret Manager, HashiCorp Vault (Spring Cloud Vault / GCP integrations). Rotate them; scan the repo with secret scanning (GitHub secret scanning, gitleaks). A secret pushed once is compromised: rotate it, don't just delete the commit.</p></div>
-</div>
+    password: ${DB_PASSWORD}   # injected at runtime, never "Sup3rS3cret!" in git or the image</code></pre>
+<p>Secrets come from the platform: Kubernetes Secrets, Google Secret Manager, HashiCorp Vault (Spring Cloud Vault / GCP integrations). Rotate them; scan the repo with secret scanning (GitHub secret scanning, gitleaks). A secret pushed once is compromised: rotate it, don't just delete the commit.</p>
 
 <h3>Dependency scanning</h3>
 <p>Most of your running code is other people's libraries. Use <b>Dependabot</b> or <b>Renovate</b> for update PRs, a scanner such as <b>OWASP Dependency-Check</b>, Snyk, GitHub dependency review or Trivy for known CVEs (Common Vulnerabilities and Exposures) in CI (Continuous Integration), and the Spring Boot BOM (Bill of Materials) for consistent versions. Stay on a supported Spring Boot line; see <a href="devops-cicd.html">CI/CD</a>.</p>
@@ -954,50 +813,17 @@ flowchart LR
   X --> V["Verify with the same measurement"]
   V -->|"good enough? stop"| M
 </pre>
-<div class="grid2">
-<div class="card"><h4>Bad: micro-optimizing by intuition</h4>
-<pre><code class="language-java">// "StringBuilder is faster" in a method called once per request,
-// while the same request runs 200 SQL queries.
-// Caching everything "just in case" with no eviction.
-// Rewriting a loop as parallelStream() without a benchmark.</code></pre></div>
-<div class="card"><h4>Good: evidence first</h4>
-<ul>
-<li>Latency percentiles (p95, p99) from Micrometer metrics.</li>
-<li>Traces show which span is slow (DB? HTTP call?).</li>
-<li>JFR (Java Flight Recorder) / async-profiler for CPU and allocation.</li>
-<li>JMH (Java Microbenchmark Harness) for real micro-benchmarks.</li>
-<li>Hibernate statistics or a SQL log in tests to count queries.</li>
-</ul></div>
-</div>
+<p>Typical guesswork: a <code>StringBuilder</code> "optimization" in a request that also runs 200 SQL queries, caching everything without eviction, <code>parallelStream()</code> without a benchmark. Evidence instead: latency percentiles (p95, p99) from Micrometer, traces that show the slow span, JFR (Java Flight Recorder) or async-profiler for CPU and allocation, JMH (Java Microbenchmark Harness) for micro-benchmarks, and a query count in tests. Tools: <a href="java-performance.html">Java performance</a>.</p>
 
 <h3>N+1 queries</h3>
-<p>One query loads N parents, then one more query per parent loads its children: 1 + N round-trips instead of 1 or 2.</p>
-<div class="grid2">
-<div class="card"><h4>Bad: lazy loading in a loop</h4>
-<pre><code class="language-java">List&lt;Order&gt; orders = orderRepo.findByStatus(OPEN);   // 1 query
-for (Order o : orders) {
-    o.getLines().size();                              // +1 query each
-}
-// 500 orders = 501 queries</code></pre></div>
-<div class="card"><h4>Good: fetch what you need in one go</h4>
-<pre><code class="language-java">@EntityGraph(attributePaths = "lines")
-List&lt;Order&gt; findByStatus(Status status);            // 1 query (join)
-
-// or a DTO projection for read-only views
-@Query("select new com.example.order.OrderSummary(o.id, count(l)) " +
-       "from Order o join o.lines l group by o.id")
-List&lt;OrderSummary&gt; summaries();</code></pre>
-<p>Also <code>hibernate.default_batch_fetch_size</code> to batch lazy loads. Details on <a href="jpa-hibernate.html">JPA and Hibernate</a>.</p></div>
-</div>
+<p>One query loads N parents, then one more query per parent loads its children: 500 orders become 501 round-trips. It hides behind lazy loading in loops and in JSON serialization.</p>
+<pre><code class="language-java">@EntityGraph(attributePaths = "lines")   // fetch parents and children in one query
+List&lt;Order&gt; findByStatus(Status status);</code></pre>
+<p>Other fixes (fetch joins, DTO projections, <code>hibernate.default_batch_fetch_size</code>) and how to detect it: <a href="jpa-hibernate.html#nplus1">JPA and Hibernate: N+1</a>.</p>
 
 <h3>Connection pools and timeouts everywhere</h3>
 <p>A connection pool (HikariCP is Boot's default) is a fixed number of open DB connections that requests borrow. A bigger pool is not always faster: the database has a limited number of cores. Start with Hikari's default of 10, watch <code>hikaricp.connections.pending</code>, and keep transactions short.</p>
-<div class="grid2">
-<div class="card"><h4>Bad: waits forever</h4>
-<pre><code class="language-java">RestClient client = RestClient.create();   // default timeouts can be infinite
-client.get().uri(url).retrieve().body(Price.class);
-// downstream hangs -&gt; your threads hang -&gt; your pool empties -&gt; you are down too</code></pre></div>
-<div class="card"><h4>Good: every remote call has a deadline</h4>
+<p><code>RestClient.create()</code> with default settings can wait forever: the downstream hangs, your threads hang, your pool empties, and you are down too. Every remote call needs a deadline:</p>
 <pre><code class="language-yaml">spring:
   http:
     clients:                      # Boot 4 (Boot 3.4/3.5: spring.http.client.*)
@@ -1008,22 +834,14 @@ client.get().uri(url).retrieve().body(Price.class);
       connection-timeout: 3000    # ms to wait for a pooled connection
   transaction:
     default-timeout: 10s</code></pre>
-<p>DB queries, HTTP calls, message brokers, Redis, locks: everything gets a timeout <span class="tag">C-18</span> <span class="tag">M-3.2</span>. Add retries with backoff and circuit breakers on top (see <a href="resilience.html">Resilience</a>).</p></div>
-</div>
+<p>DB queries, HTTP calls, message brokers, Redis, locks: everything gets a timeout <span class="tag">C-18</span> <span class="tag">M-3.2</span>. Add retries with backoff and circuit breakers on top (see <a href="resilience.html#timeouts">Resilience: timeouts</a>).</p>
 <p>Other high-value habits: index the columns you filter and join on (see <a href="sql-performance.html">SQL performance</a>), cache only with an eviction and TTL (time to live) strategy (see <a href="caching.html">Caching</a>), and stream large results instead of loading them into memory. JVM tuning is on <a href="java-performance.html">Java performance</a>.</p>
 
 <h2 id="testing">Testing practices <span class="lvl l3">Deep dive</span></h2>
-<p>Tests are the safety net that lets you change code without fear. A good test fails only when behaviour breaks, and its name tells you what broke. Tools in detail: <a href="spring-testing.html">Spring testing</a>.</p>
+<p>Tests are the safety net that lets you change code without fear. A good test fails only when behaviour breaks, and its name tells you what broke. Tools in detail (slices, <code>@MockitoBean</code>, context caching, ArchUnit): <a href="spring-testing.html">Spring testing</a>.</p>
 
 <h3>FIRST and given-when-then</h3>
-<table>
-<tr><th>Letter</th><th>Property</th><th>Means</th></tr>
-<tr><td>F</td><td>Fast</td><td>Unit tests in milliseconds; the whole suite runs before every push</td></tr>
-<tr><td>I</td><td>Independent</td><td>No order dependence, no shared mutable state between tests</td></tr>
-<tr><td>R</td><td>Repeatable</td><td>Same result every time and everywhere: fixed <code>Clock</code>, no real network, no <code>Thread.sleep</code></td></tr>
-<tr><td>S</td><td>Self-validating</td><td>Pass or fail by assertion, no reading logs</td></tr>
-<tr><td>T</td><td>Timely</td><td>Written with (or before) the code, not months later</td></tr>
-</table>
+<p><b>FIRST</b>: <b>F</b>ast (unit tests in milliseconds, whole suite before every push), <b>I</b>ndependent (no order dependence or shared state), <b>R</b>epeatable (fixed <code>Clock</code>, no real network, no <code>Thread.sleep</code>), <b>S</b>elf-validating (assertions, not reading logs), <b>T</b>imely (written with the code).</p>
 <div class="grid2">
 <div class="card"><h4>Bad: tests the implementation</h4>
 <pre><code class="language-java">@Test
@@ -1048,7 +866,7 @@ void appliesFivePercentDiscountAboveOneHundredEuros() {
 </div>
 
 <h3>Testcontainers over H2</h3>
-<p>H2 is an in-memory database that only pretends to be PostgreSQL: different SQL dialect, no JSONB, different locking and constraint behaviour. Tests pass, production fails. <b>Testcontainers</b> starts the real database in Docker for your tests <span class="tag">C-15.15</span>.</p>
+<p>H2 is an in-memory database that only pretends to be PostgreSQL: different SQL dialect, no JSONB, different locking and constraint behaviour. Tests pass, production fails. <b>Testcontainers</b> starts the real database in Docker for your tests <span class="tag">C-15.15</span>. Setup variants and container reuse: <a href="spring-testing.html#testcontainers">Spring testing: Testcontainers</a>.</p>
 <pre><code class="language-java">@SpringBootTest
 @Testcontainers
 class OrderRepositoryIT {
@@ -1061,14 +879,7 @@ class OrderRepositoryIT {
     @Test
     void findsOpenOrdersOfCustomer() { ... }
 }</code></pre>
-<pre class="mermaid">
-flowchart TB
-  E2E["Few end-to-end tests: slow, broad"]
-  IT["Integration tests: Testcontainers, WireMock, slices"]
-  U["Many unit tests: fast, no Spring context"]
-  E2E --- IT --- U
-</pre>
-<p>Reuse the Spring context between test classes (same configuration, avoid many different <code>@MockitoBean</code> combinations) so the suite stays fast <span class="tag">C-15.13</span>. HTTP clients are tested against WireMock, including timeouts and 5xx errors <span class="tag">C-16</span>. Coverage is a hint, not a goal: 80% coverage of getters says less than 50% coverage of business rules <span class="tag">C-15.17</span>.</p>
+<p>The test pyramid (many unit tests, fewer integration tests, few end-to-end) is drawn on <a href="spring-testing.html#pyramid">Spring testing</a>. Reuse the Spring context between test classes (same configuration, avoid many different <code>@MockitoBean</code> combinations) so the suite stays fast <span class="tag">C-15.13</span>. HTTP clients are tested against WireMock, including timeouts and 5xx errors <span class="tag">C-16</span>. Coverage is a hint, not a goal: 80% coverage of getters says less than 50% coverage of business rules <span class="tag">C-15.17</span>.</p>
 
 <h2 id="config">Configuration, twelve-factor and observability <span class="lvl l3">Deep dive</span></h2>
 <p>The <b>Twelve-Factor App</b> (Heroku, 2011) is a checklist for services that run well in the cloud. The idea: the same build artifact runs in every environment; only configuration differs, and the app is disposable.</p>
@@ -1087,55 +898,18 @@ flowchart TB
 <tr><td>XI. Logs</td><td>Write to stdout as an event stream (structured JSON); the platform collects them</td></tr>
 <tr><td>XII. Admin processes</td><td>Migrations with Flyway/Liquibase in the release, not by hand</td></tr>
 </table>
-<div class="grid2">
-<div class="card"><h4>Bad: config baked in</h4>
-<pre><code class="language-java">if (hostname.startsWith("prod-")) {
-    url = "https://pay.example.com";
-} else {
-    url = "https://sandbox.pay.example.com";
-}</code></pre></div>
-<div class="card"><h4>Good: config from the environment</h4>
-<pre><code class="language-bash"># same image everywhere, different env
-PAYMENT_URL=https://pay.example.com
-SPRING_DATASOURCE_URL=jdbc:postgresql://db:5432/orders</code></pre></div>
-</div>
-
 <h3>Observability basics</h3>
-<p>Observability is being able to answer "what is my system doing and why?" from the outside. The three signals:</p>
-<div class="grid2">
-<div class="card"><h4>Metrics, logs, traces</h4>
-<ul>
-<li><b>Metrics</b>: numbers over time (request rate, errors, latency percentiles, pool usage). Micrometer + Prometheus/Cloud Monitoring.</li>
-<li><b>Logs</b>: individual events with context (above).</li>
-<li><b>Traces</b>: the path of one request through all services, with timing per step (OpenTelemetry).</li>
-</ul></div>
-<div class="card"><h4>Minimum for every service</h4>
-<ul>
-<li>Actuator <code>health</code> with liveness and readiness probes for Kubernetes.</li>
-<li>RED metrics per endpoint: Rate, Errors, Duration.</li>
-<li>Trace IDs in logs; alerts on symptoms users feel (error rate, latency), not on every CPU spike.</li>
-<li>Custom business metrics for what matters (<code>orders.placed</code>).</li>
-</ul></div>
-</div>
-<p>The full topic (Micrometer Observation API, OpenTelemetry, SLOs) is on <a href="observability.html">Observability</a>; deployment on <a href="arch-kubernetes.html">Kubernetes</a>.</p>
+<p>Observability is answering "what is my system doing and why?" from the outside, with three signals: <b>metrics</b> (numbers over time, Micrometer), <b>logs</b> (events with context, above) and <b>traces</b> (one request's path through all services, OpenTelemetry). The minimum for every service: Actuator health with liveness and readiness probes, RED metrics (Rate, Errors, Duration) per endpoint, trace IDs in logs, and alerts on symptoms users feel (error rate, latency) rather than every CPU spike. The full topic, including SLOs (Service Level Objectives): <a href="observability.html">Observability</a>; probes on <a href="arch-kubernetes.html">Kubernetes</a>.</p>
 
 <h2 id="workflow">Team workflow: review, Git, docs, refactoring, debt <span class="lvl l3">Deep dive</span></h2>
 <p>Good code comes out of a good process: small changes, reviewed by a colleague, with the reason recorded. These practices keep a team fast for years, not just for the next sprint.</p>
 
 <h3>Git practices</h3>
-<div class="grid2">
-<div class="card"><h4>Bad</h4>
-<pre><code class="language-bash">git commit -m "fix"
-git commit -m "wip"
-git commit -m "changes"
-# one PR: 3,000 lines, new feature + reformat + dependency upgrade</code></pre></div>
-<div class="card"><h4>Good: small commits, conventional messages</h4>
-<pre><code class="language-bash">git commit -m "feat(order): allow cancelling paid orders before shipping"
+<pre><code class="language-bash"># not "fix", "wip", "changes"
+git commit -m "feat(order): allow cancelling paid orders before shipping"
 git commit -m "fix(payment): retry on 503 from provider"
-git commit -m "refactor(order): extract DiscountPolicy"
 git commit -m "chore(deps): bump spring-boot to 4.0.1"</code></pre>
-<p><b>Conventional Commits</b>: <code>type(scope): summary</code> with types <code>feat</code>, <code>fix</code>, <code>refactor</code>, <code>test</code>, <code>docs</code>, <code>chore</code>, <code>perf</code>, <code>ci</code>; <code>!</code> or <code>BREAKING CHANGE:</code> for breaking changes. Tools can generate changelogs and semantic versions from them.</p></div>
-</div>
+<p><b>Conventional Commits</b>: <code>type(scope): summary</code> with types <code>feat</code>, <code>fix</code>, <code>refactor</code>, <code>test</code>, <code>docs</code>, <code>chore</code>, <code>perf</code>, <code>ci</code>; <code>!</code> or <code>BREAKING CHANGE:</code> for breaking changes. Tools generate changelogs and semantic versions from them. Branching models and CI: <a href="devops-cicd.html#branching">CI/CD: branching strategies</a>.</p>
 <ul>
 <li><b>One logical change per commit</b>; the message says why, the diff says what.</li>
 <li><b>Small PRs</b> (pull requests): aim for a few hundred changed lines at most. Review quality drops sharply on big diffs. Separate refactoring, formatting and dependency bumps from feature work.</li>
@@ -1144,18 +918,8 @@ git commit -m "chore(deps): bump spring-boot to 4.0.1"</code></pre>
 </ul>
 
 <h3>Code review checklist</h3>
-<p>Review is a conversation, not a gate: ask questions, explain the reason, separate "must fix" from "nit". Automate what tools can check (formatting, static analysis, tests) so humans review design and correctness. For coding agents and humans the same rules live in <a href="../spring_boot_java_rules/AGENTS.common.md">AGENTS.common.md</a>.</p>
-<table>
-<tr><th>Area</th><th>Questions</th></tr>
-<tr><td>Correctness</td><td>Does it do what the ticket says? Edge cases: empty, null, huge, concurrent, duplicate request?</td></tr>
-<tr><td>Design</td><td>Right layer? Thin controller? Transaction boundary right? Any new abstraction actually needed?</td></tr>
-<tr><td>Readability</td><td>Names, method size, nesting, comments explain why?</td></tr>
-<tr><td>Tests</td><td>Behaviour tested, including the failure path? Would the test fail if the code were wrong?</td></tr>
-<tr><td>Security</td><td>Input validated, authorization checked, no secrets or PII in logs, parameterized queries?</td></tr>
-<tr><td>Operations</td><td>Timeouts, logging at boundaries, metrics, migration backward compatible, config documented?</td></tr>
-<tr><td>Performance</td><td>N+1? Unbounded queries? Remote calls inside transactions or loops?</td></tr>
-<tr><td>API</td><td>Backward compatible? Error responses as ProblemDetail? OpenAPI updated?</td></tr>
-</table>
+<p>Review is a conversation, not a gate: ask questions, explain the reason, separate "must fix" from "nit". Automate what tools can check (formatting, static analysis, tests) so humans review design and correctness. For coding agents and humans the same rules live in <a href="https://github.com/alexlol87/public_ish_projects/blob/main/spring_boot_java_rules/AGENTS.common.md">AGENTS.common.md</a>.</p>
+<p>Walk the diff once per area: <b>correctness</b> (edge cases: empty, null, huge, concurrent, duplicate request), <b>design</b> (right layer, transaction boundary, is the new abstraction needed?), <b>readability</b>, <b>tests</b> (would the test fail if the code were wrong? failure path covered?), <b>security</b> (validation, authorization, no secrets in logs), <b>operations</b> (timeouts, metrics, backward-compatible migration), <b>performance</b> (N+1, unbounded queries, remote calls in loops or transactions) and <b>API</b> (backward compatible, ProblemDetail, OpenAPI updated). The item-by-item version is the <a href="#checklist">printable checklist</a> below.</p>
 
 <h3>Documentation: README and ADRs</h3>
 <div class="grid2">
@@ -1209,7 +973,7 @@ flowchart LR
 <ul class="check">
 <li><label><input type="checkbox"> Names reveal intent; no abbreviations, no Manager/Helper/Util</label></li>
 <li><label><input type="checkbox"> Methods do one thing, about 30 lines or fewer, 4 parameters or fewer</label></li>
-<li><label><input type="checkbox"> Guard clauses first, no <code>else</code> after <code>return</code>, nesting of 3 or fewer</label></li>
+<li><label><input type="checkbox"> Guard clauses first, no <code>else</code> after <code>return</code>, nesting of 2 levels or fewer</label></li>
 <li><label><input type="checkbox"> No boolean flag parameters; enums or separate methods</label></li>
 <li><label><input type="checkbox"> No magic numbers; config values in <code>@ConfigurationProperties</code></label></li>
 <li><label><input type="checkbox"> Comments explain why; no commented-out code; TODOs have a ticket</label></li>
@@ -1262,21 +1026,16 @@ flowchart LR
 </div>
 
 <h2 id="interview">Interview questions <span class="lvl l3">Deep dive</span></h2>
-<details class="qa"><summary><span class="qn">Q1</span>Why is constructor injection preferred over field injection?</summary><div class="ans"><p>Dependencies are explicit and can be <code>final</code>; the object is never half-initialized; unit tests just call the constructor without Spring or reflection; a long constructor makes "this class does too much" visible; circular dependencies fail at startup.</p></div></details>
-<details class="qa"><summary><span class="qn">Q2</span>When should you use Optional, and when not?</summary><div class="ans"><p>As a return type when "no result" is a normal outcome (<code>findById</code>). Not for fields, parameters, collection elements or collections themselves (return an empty collection). Never call <code>get()</code> without a check; prefer <code>orElseThrow</code>, <code>map</code>, <code>orElseGet</code>. For fields and parameters, use JSpecify <code>@Nullable</code>.</p></div></details>
-<details class="qa"><summary><span class="qn">Q3</span>Why should a REST API not return JPA entities?</summary><div class="ans"><p>It couples the API contract to the database schema, leaks internal fields, allows mass assignment on input, can trigger lazy loading (N+1 queries or <code>LazyInitializationException</code>) during serialization, and creates JSON cycles with bidirectional relations. DTOs give a stable, explicit contract.</p></div></details>
-<details class="qa"><summary><span class="qn">Q4</span>Where should @Transactional go, and what are the common pitfalls?</summary><div class="ans"><p>On the service method that represents one use case. Pitfalls: self-invocation bypasses the proxy; checked exceptions don't roll back by default; long remote calls inside the transaction hold a DB connection; putting it on the controller widens it to JSON serialization; <code>private</code> methods are not proxied.</p></div></details>
-<details class="qa"><summary><span class="qn">Q5</span>What is open-in-view and why disable it?</summary><div class="ans"><p>It keeps the persistence context open for the whole web request, so lazy loading works in the view/serialization. It hides N+1 queries and holds a DB connection for the full request, which exhausts the pool under load. With it off, data loading is explicit in the service layer.</p></div></details>
-<details class="qa"><summary><span class="qn">Q6</span>Why must equals and hashCode be overridden together?</summary><div class="ans"><p>Hash-based collections first use <code>hashCode</code> to find a bucket, then <code>equals</code> inside it. Equal objects with different hash codes end up in different buckets, so <code>contains</code> and <code>get</code> fail. The contract: equal objects must have equal hash codes.</p></div></details>
-<details class="qa"><summary><span class="qn">Q7</span>Why prefer Testcontainers over H2 for repository tests?</summary><div class="ans"><p>H2 has a different SQL dialect and behaviour (types, functions, locking, constraints). Tests that pass on H2 can fail on PostgreSQL. Testcontainers runs the same database version as production, and Boot's <code>@ServiceConnection</code> wires it with no extra config.</p></div></details>
-<details class="qa"><summary><span class="qn">Q8</span>What changed in the OWASP Top 10 2025?</summary><div class="ans"><p>Broken Access Control stays at A01 (SSRF folded into it). Security Misconfiguration rose to A02. Two new categories: A03 Software Supply Chain Failures (broadening outdated components) and A10 Mishandling of Exceptional Conditions. Injection dropped to A05, and the logging category was renamed to "Logging &amp; Alerting Failures".</p></div></details>
-<details class="qa"><summary><span class="qn">Q9</span>How do you trace one request across several services in the logs?</summary><div class="ans"><p>Micrometer Tracing (or OpenTelemetry) creates a trace ID per incoming request, puts it in the MDC so every log line has it, and propagates it in the W3C <code>traceparent</code> header on outgoing calls. With structured JSON logs you then filter by <code>traceId</code> in the log system.</p></div></details>
-<details class="qa"><summary><span class="qn">Q10</span>How do you refactor legacy code that has no tests?</summary><div class="ans"><p>First write characterization tests that capture current behaviour at a seam (often an API or integration level). Then refactor in small automated steps, running tests after each and committing when green. Keep behaviour changes in separate commits. For big rewrites, use the strangler fig pattern.</p></div></details>
+<details class="qa"><summary><span class="qn">Q1</span>When should you use Optional, and when not?</summary><div class="ans"><p>As a return type when "no result" is a normal outcome (<code>findById</code>). Not for fields, parameters, collection elements or collections themselves (return an empty collection). Never call <code>get()</code> without a check; prefer <code>orElseThrow</code>, <code>map</code>, <code>orElseGet</code>. For fields and parameters, use JSpecify <code>@Nullable</code>.</p></div></details>
+<details class="qa"><summary><span class="qn">Q2</span>Where should @Transactional go, and what are the common pitfalls?</summary><div class="ans"><p>On the service method that represents one use case. Pitfalls: self-invocation bypasses the proxy; checked exceptions don't roll back by default; long remote calls inside the transaction hold a DB connection; putting it on the controller widens it to JSON serialization; <code>private</code> methods are not proxied.</p></div></details>
+<details class="qa"><summary><span class="qn">Q3</span>What changed in the OWASP Top 10 2025?</summary><div class="ans"><p>Broken Access Control stays at A01 (SSRF folded into it). Security Misconfiguration rose to A02. Two new categories: A03 Software Supply Chain Failures (broadening outdated components) and A10 Mishandling of Exceptional Conditions. Injection dropped to A05, and the logging category was renamed to "Security Logging &amp; Alerting Failures" (alerting, not just monitoring).</p></div></details>
+<details class="qa"><summary><span class="qn">Q4</span>How do you trace one request across several services in the logs?</summary><div class="ans"><p>Micrometer Tracing (or OpenTelemetry) creates a trace ID per incoming request, puts it in the MDC so every log line has it, and propagates it in the W3C <code>traceparent</code> header on outgoing calls. With structured JSON logs you then filter by <code>traceId</code> in the log system.</p></div></details>
+<details class="qa"><summary><span class="qn">Q5</span>How do you refactor legacy code that has no tests?</summary><div class="ans"><p>First write characterization tests that capture current behaviour at a seam (often an API or integration level). Then refactor in small automated steps, running tests after each and committing when green. Keep behaviour changes in separate commits. For big rewrites, use the strangler fig pattern.</p></div></details>
 
 <h2 id="sources">Sources and further reading</h2>
 <ul class="sources">
 <li>Joshua Bloch, <i>Effective Java</i>, 3rd edition (Addison-Wesley, 2018)</li>
-<li><a href="../spring_boot_java_rules/AGENTS.common.md">AGENTS.common.md</a>, <a href="../spring_boot_java_rules/AGENTS.mvc-hibernate.md">AGENTS.mvc-hibernate.md</a>, <a href="../spring_boot_java_rules/AGENTS.webflux-r2dbc.md">AGENTS.webflux-r2dbc.md</a> (this repository's coding rules)</li>
+<li><a href="https://github.com/alexlol87/public_ish_projects/blob/main/spring_boot_java_rules/AGENTS.common.md">AGENTS.common.md</a>, <a href="https://github.com/alexlol87/public_ish_projects/blob/main/spring_boot_java_rules/AGENTS.mvc-hibernate.md">AGENTS.mvc-hibernate.md</a>, <a href="https://github.com/alexlol87/public_ish_projects/blob/main/spring_boot_java_rules/AGENTS.webflux-r2dbc.md">AGENTS.webflux-r2dbc.md</a> (this repository's coding rules)</li>
 <li><a href="https://google.github.io/styleguide/javaguide.html">Google Java Style Guide</a></li>
 <li><a href="https://top10.owasp.org/2025/0x00_2025-Introduction/">OWASP Top 10:2025</a> and <a href="https://owasp.org/Top10/2021/">OWASP Top 10:2021</a></li>
 <li><a href="https://cheatsheetseries.owasp.org/cheatsheets/Query_Parameterization_Cheat_Sheet.html">OWASP Query Parameterization Cheat Sheet</a>, <a href="https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html">OWASP Logging Cheat Sheet</a></li>

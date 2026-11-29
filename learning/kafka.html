@@ -39,7 +39,7 @@
   <text x="400" y="56" font-size="13" class="muted">m1, m2 acked = deleted.</text>
   <text x="400" y="74" font-size="13" class="muted">Broker tracks per-message state, pushes to consumers.</text>
 
-  <text x="10" y="128" font-weight="700">Kafka partition: append-only log, consumers keep their own offset</text>
+  <text x="10" y="112" font-weight="700">Kafka partition: append-only log, consumers keep their own offset</text>
   <rect class="box" x="20" y="150" width="60" height="40" rx="6"/><text x="50" y="175" text-anchor="middle">P</text>
   <g font-size="13">
   <rect class="box2" x="100" y="150" width="50" height="40"/><text x="125" y="175" text-anchor="middle">0</text>
@@ -50,8 +50,8 @@
   <rect class="box2" x="350" y="150" width="50" height="40"/><text x="375" y="175" text-anchor="middle">5</text>
   <rect class="box4" x="400" y="150" width="50" height="40" stroke-dasharray="4 3"/><text x="425" y="175" text-anchor="middle">6…</text>
   </g>
-  <path class="line" d="M80,170 L398,140" marker-end="url(#ah)"/>
-  <text x="300" y="138" font-size="12" class="muted">append at end</text>
+  <path class="line" d="M50,150 L50,134 L425,134 L425,148" marker-end="url(#ah)"/>
+  <text x="200" y="130" font-size="12" class="muted">append at end</text>
   <path class="line" d="M175,250 L175,194" marker-end="url(#ah)"/>
   <rect class="box3" x="110" y="252" width="140" height="36" rx="6"/><text x="180" y="275" text-anchor="middle" font-size="13">group "billing" @1</text>
   <path class="line" d="M375,250 L375,194" marker-end="url(#ah)"/>
@@ -59,7 +59,7 @@
   <text x="480" y="168" font-size="13">Old records stay until retention</text>
   <text x="480" y="186" font-size="13">(e.g. 7 days) or compaction.</text>
   <text x="480" y="204" font-size="13">New group can replay from 0.</text>
-  <text x="480" y="222" font-size="13">Consumers <b>pull</b> in batches.</text>
+  <text x="480" y="222" font-size="13">Consumers <tspan font-weight="700">pull</tspan> in batches.</text>
 </svg>
 <figcaption>In a queue, consuming is destructive. In Kafka, consuming only moves a bookmark. Many independent groups can read the same data at their own speed, and you can rewind.</figcaption>
 </figure>
