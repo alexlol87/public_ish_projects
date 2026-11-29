@@ -54,7 +54,7 @@
 <ul>
 <li><b>Port</b>: an interface owned by the domain. <i>Inbound/driving</i> ports are use cases the outside calls (<code>PlaceOrderUseCase</code>). <i>Outbound/driven</i> ports are what the domain needs (<code>OrderRepository</code>, <code>PaymentGateway</code>).</li>
 <li><b>Adapter</b>: implements or calls a port using a technology. A REST controller is a driving adapter; a JPA repository or a Kafka producer is a driven adapter.</li>
-<li><b>Dependency rule</b>: source code dependencies point <em>inwards</em> only. Adapters depend on the domain, never the reverse. This is dependency inversion (the D in SOLID) applied to the whole app.</li>
+<li><b>Dependency rule</b>: source code dependencies point <em>inwards</em> only. Adapters depend on the domain, never the reverse. This is dependency inversion (the D in SOLID, Robert C. Martin's five object-oriented design principles) applied to the whole app.</li>
 </ul>
 <pre class="mermaid">flowchart LR
   REST["REST controller (driving adapter)"] --> IN["PlaceOrderUseCase (inbound port)"]
@@ -89,7 +89,7 @@ public class PlaceOrderService implements PlaceOrderUseCase {   // inbound port 
 class StripePaymentAdapter implements PaymentGateway {
     private final RestClient stripe;
     StripePaymentAdapter(RestClient.Builder b) { this.stripe = b.baseUrl("https://api.stripe.com").build(); }
-    public PaymentResult charge(OrderId id, Money amount) { /* HTTP call, map DTOs */ return PaymentResult.ok(); }
+    public PaymentResult charge(OrderId id, Money amount) { /* HTTP call, map DTOs (Data Transfer Objects) */ return PaymentResult.ok(); }
 }
 
 @Configuration
@@ -198,7 +198,7 @@ class ModularityTests {
 <li><b>Queue-based load leveling</b>: protects the downstream from peaks. Cost: the caller no longer gets the result synchronously (return <code>202 Accepted</code> plus a status URL), and the queue can grow without bound, so alert on queue depth and age of oldest message.</li>
 <li><b>Competing consumers</b>: several workers read the same queue, each message goes to exactly one. Scale workers with queue depth (KEDA, Kubernetes Event-Driven Autoscaling, does this). Order across messages is lost; in Kafka a partition is consumed by only one consumer in the group, so parallelism is capped by partition count. See <a href="kafka.html">kafka.html</a>, <a href="producer-consumer.html">producer-consumer.html</a> for the in-JVM version.</li>
 <li><b>Priority queue</b>: urgent messages overtake others. Either a broker feature (RabbitMQ queue argument <code>x-max-priority</code>) or, more robust, separate queues per priority with more consumers on the high one. Watch out for starvation of low priority work.</li>
-<li><b>Throttling</b>: deliberately limit how much a tenant or a feature can consume (requests per second, concurrent jobs) and degrade or reject the rest, so that one noisy customer cannot exhaust shared capacity. It is the policy; a <a href="#rate">rate limiter</a> is the mechanism.</li>
+<li><b>Throttling</b>: deliberately limit how much a tenant or a feature can consume (requests per second, concurrent jobs) and degrade or reject the rest, so that one noisy customer cannot exhaust shared capacity. It is the policy; a <a href="#reliability">rate limiter</a> is the mechanism.</li>
 </ul>
 <pre><code class="language-java">// competing consumers with Spring AMQP: 3 to 10 concurrent consumers on one queue
 @RabbitListener(queues = "image.resize", concurrency = "3-10")
@@ -249,7 +249,7 @@ DefaultErrorHandler errorHandler(KafkaTemplate&lt;Object, Object&gt; template) {
 <h2 id="gateway">API gateway and backend for frontend (BFF) <span class="lvl l2">How it works</span></h2>
 <p>An <b>API gateway</b> is the single front door for all clients. Like a hotel reception: guests do not wander into the kitchen, they ask reception, which routes, checks the key card and keeps out troublemakers.</p>
 <pre class="mermaid">flowchart LR
-  WEB["Web SPA"] --> BW["Web BFF"]
+  WEB["Web single-page app"] --> BW["Web BFF"]
   MOB["Mobile app"] --> BM["Mobile BFF"]
   BW --> GW["API gateway: TLS, auth, rate limit, routing"]
   BM --> GW
@@ -356,7 +356,7 @@ spring:
   HalfOpen --> Closed: trial calls succeed
   HalfOpen --> Open: trial calls fail
 </pre>
-<pre><code class="language-java">// Resilience4j (resilience4j-spring-boot3) annotations, configured per name in application.yml
+<pre><code class="language-java">// Resilience4j annotations (from its Spring Boot starter), configured per name in application.yml
 @CircuitBreaker(name = "payment", fallbackMethod = "pending")
 @Retry(name = "payment")
 public PaymentResult charge(ChargeRequest req) {
@@ -366,13 +366,13 @@ private PaymentResult pending(ChargeRequest req, Throwable t) {
     return PaymentResult.pending(req.id());   // accept now, reconcile later
 }
 
-// exponential backoff with jitter: 200 ms, ~400 ms, ~800 ms, each +/- 50 % random
+// exponential backoff with jitter: ~200 ms, ~400 ms, ~800 ms, each randomised by +/- 50 %
 RetryConfig cfg = RetryConfig.custom()
     .maxAttempts(4)
     .intervalFunction(IntervalFunction.ofExponentialRandomBackoff(Duration.ofMillis(200), 2.0, 0.5))
     .retryExceptions(IOException.class)
     .build();</code></pre>
-<div class="callout"><b class="t">Spring Framework 7 built-ins</b>Spring Framework 7 (Boot 4) added core <code>@Retryable</code> and <code>@ConcurrencyLimit</code> annotations (enable with <code>@EnableResilientMethods</code>). They cover simple retry and bulkhead needs without a library; Resilience4j still adds circuit breakers and rate limiters.</div>
+<div class="callout"><b class="t">Spring Framework 7 built-ins</b>Spring Framework 7 (Boot 4) added core <code>@Retryable</code> (by default 3 retries, 1 s apart, with <code>delay</code>, <code>multiplier</code>, <code>jitter</code> and <code>maxDelay</code> attributes) and <code>@ConcurrencyLimit</code> (caps simultaneous calls of a method) in <code>org.springframework.resilience.annotation</code>; turn them on with <code>@EnableResilientMethods</code> on a <code>@Configuration</code> class. They cover simple retry and bulkhead needs without a library; Resilience4j still adds circuit breakers and time-based rate limiters.</div>
 <pre><code class="language-yaml"># health checks: Spring Boot Actuator exposes Kubernetes probe groups
 management:
   endpoint:
@@ -390,7 +390,7 @@ readinessProbe:
 <ul>
 <li><b>Lease-based</b>: instances compete for a lock with an expiry (a Kubernetes <code>Lease</code> object, a ZooKeeper/etcd node, a DB row, a Redis key). The holder renews it; if it stops renewing, another takes over.</li>
 <li><b>ShedLock</b> is the common lightweight choice for Spring: <code>@SchedulerLock(name = "nightlyReport", lockAtMostFor = "PT30M")</code> next to <code>@Scheduled</code> ensures one run per schedule using a DB table.</li>
-<li><b>Danger</b>: a paused leader (long GC, network partition) can wake up still believing it leads. Protect writes with a <b>fencing token</b> (a number that increases with each new lease; storage rejects writes with an older token).</li>
+<li><b>Danger</b>: a paused leader (long GC, garbage collection, pause or a network partition) can wake up still believing it leads. Protect writes with a <b>fencing token</b> (a number that increases with each new lease; storage rejects writes with an older token).</li>
 </ul>
 
 <h2 id="eda">Event-driven architecture <span class="lvl l2">How it works</span></h2>
@@ -426,7 +426,7 @@ readinessProbe:
   R --> RDB
 </pre>
 <ul>
-<li><b>Levels</b>: (1) separate command and query classes in one service and one database, read side uses SQL projections into DTOs (Data Transfer Objects) instead of loading JPA entities: cheap and often enough. (2) Separate read tables or a <a href="#matview">materialized view</a>. (3) Separate read database fed asynchronously by events.</li>
+<li><b>Levels</b>: (1) separate command and query classes in one service and one database, read side uses SQL projections into DTOs instead of loading JPA entities: cheap and often enough. (2) Separate read tables or a <a href="#matview">materialized view</a>. (3) Separate read database fed asynchronously by events.</li>
 <li><b>Use when</b>: reads and writes have very different shapes or loads (search, dashboards, 100:1 read ratio), or with event sourcing (where you have to build read models anyway).</li>
 <li><b>Trade-offs</b>: two models to maintain, and with separate stores the read side lags (eventual consistency). Do not apply it to a whole system; Fowler warns it suits specific bounded contexts only.</li>
 </ul>
@@ -501,7 +501,7 @@ final class Account {
 <p><b>Querying across services</b> then uses one of: <b>API composition</b> (a composer calls several services and joins in memory: simple, but slow for large sets) or a <b>CQRS view</b> (a service subscribes to events and keeps a denormalised read store).</p>
 
 <h2 id="saga">Saga: choreography vs orchestration <span class="lvl l3">Deep dive</span></h2>
-<p>A business transaction that spans services ("place order" = create order, reserve stock, charge card) cannot use one database transaction, and two-phase commit (2PC, XA) is slow, blocks on coordinator failure and is not supported by most brokers and NoSQL stores. A <b>Saga</b> is a sequence of <b>local transactions</b>; if a step fails, the saga runs <b>compensating transactions</b> that semantically undo the earlier steps. Booking a trip: you book flight, then hotel; if the hotel is full, you cancel the flight (with a fee perhaps, because it is a business undo, not a rollback).</p>
+<p>A business transaction that spans services ("place order" = create order, reserve stock, charge card) cannot use one database transaction, and two-phase commit (2PC, or XA, the X/Open standard for distributed transactions) is slow, blocks on coordinator failure and is not supported by most brokers and NoSQL stores. A <b>Saga</b> is a sequence of <b>local transactions</b>; if a step fails, the saga runs <b>compensating transactions</b> that semantically undo the earlier steps. Booking a trip: you book flight, then hotel; if the hotel is full, you cancel the flight (with a fee perhaps, because it is a business undo, not a rollback).</p>
 <h3>Choreography: services react to each other's events</h3>
 <pre class="mermaid">sequenceDiagram
   participant O as Order
@@ -647,7 +647,7 @@ class OutboxEvent {
 );</code></pre>
 <pre><code class="language-java">@KafkaListener(topics = "outbox.event.order")
 @Transactional
-public void on(@Header("id") String messageId, OrderCreated event) {
+public void on(@Header("id") String messageId, OrderCreated event) {   // Debezium EventRouter puts the outbox id in header "id"
     int inserted = jdbc.update(
         "INSERT INTO inbox(message_id) VALUES (?::uuid) ON CONFLICT DO NOTHING", messageId);
     if (inserted == 0) return;            // already processed: duplicate
@@ -790,6 +790,7 @@ public void on(@Header("id") String messageId, OrderCreated event) {
 <li><a href="https://docs.spring.io/spring-kafka/reference/kafka/annotation-error-handling.html">Spring for Apache Kafka: error handling and DeadLetterPublishingRecoverer</a></li>
 <li><a href="https://docs.spring.io/spring-boot/reference/actuator/endpoints.html#actuator.endpoints.kubernetes-probes">Spring Boot: Kubernetes probes</a></li>
 <li><a href="https://resilience4j.readme.io/docs">Resilience4j documentation</a></li>
+<li><a href="https://docs.spring.io/spring-framework/reference/core/resilience.html">Spring Framework 7: Resilience features (@Retryable, @ConcurrencyLimit)</a></li>
 <li><a href="https://www.baeldung.com/hexagonal-architecture-ddd-spring">Baeldung: Hexagonal Architecture, DDD and Spring</a>, <a href="https://www.baeldung.com/cs/saga-pattern-microservices">Baeldung: Saga pattern in microservices</a>, <a href="https://www.baeldung.com/spring-modulith">Baeldung: Introduction to Spring Modulith</a></li>
 <li><a href="https://samnewman.io/patterns/architectural/bff/">Sam Newman: Backends For Frontends</a></li>
 <li><a href="https://kubernetes.io/docs/concepts/workloads/pods/sidecar-containers/">Kubernetes: Sidecar containers</a></li>

@@ -156,18 +156,18 @@ VSIM docs VALUES 3 0.1 0.85 0.15 COUNT 5 WITHSCORES
 VCARD docs</code></pre>
 
 <table>
-<tr></tr>
-<tr></tr>
-<tr></tr>
-<tr></tr>
-<tr></tr>
-<tr></tr>
-<tr></tr>
-<tr></tr>
-<tr></tr>
-<tr></tr>
-<tr></tr>
-<tr></tr>
+<tr><th>Type</th><th>Think of it as</th><th>Key commands</th><th>Typical use</th></tr>
+<tr><td>String</td><td><code>byte[]</code> / counter</td><td><code>SET</code>, <code>GET</code>, <code>INCR</code></td><td>cache value, counter, lock</td></tr>
+<tr><td>List</td><td><code>Deque&lt;String&gt;</code></td><td><code>LPUSH</code>, <code>BRPOP</code>, <code>LRANGE</code></td><td>simple queue, recent items</td></tr>
+<tr><td>Hash</td><td><code>Map&lt;String,String&gt;</code></td><td><code>HSET</code>, <code>HGET</code>, <code>HINCRBY</code></td><td>object, session, cart</td></tr>
+<tr><td>Set</td><td><code>Set&lt;String&gt;</code></td><td><code>SADD</code>, <code>SISMEMBER</code>, <code>SINTER</code></td><td>tags, likes, uniqueness</td></tr>
+<tr><td>Sorted set</td><td>sorted <code>Map&lt;String,Double&gt;</code></td><td><code>ZADD</code>, <code>ZRANGE</code>, <code>ZRANK</code></td><td>leaderboard, delayed jobs, sliding window</td></tr>
+<tr><td>Stream</td><td>append-only log</td><td><code>XADD</code>, <code>XREADGROUP</code>, <code>XACK</code></td><td>event log, reliable queue</td></tr>
+<tr><td>Bitmap</td><td><code>BitSet</code></td><td><code>SETBIT</code>, <code>BITCOUNT</code></td><td>daily active users, flags</td></tr>
+<tr><td>HyperLogLog</td><td>approximate distinct counter</td><td><code>PFADD</code>, <code>PFCOUNT</code></td><td>unique visitors</td></tr>
+<tr><td>Geo</td><td>sorted set of coordinates</td><td><code>GEOADD</code>, <code>GEOSEARCH</code></td><td>nearby search</td></tr>
+<tr><td>JSON (8.0+ built in)</td><td>document</td><td><code>JSON.SET</code>, <code>JSON.GET</code></td><td>nested objects, partial updates</td></tr>
+<tr><td>Vector set (8.0 beta)</td><td>embeddings with nearest-neighbour search</td><td><code>VADD</code>, <code>VSIM</code></td><td>semantic search, recommendations</td></tr>
 </table>
 
 <!-- ============================================================ -->
@@ -505,7 +505,7 @@ SET v1:product:42 '{"id":42,...}' EX 630   # after loading from DB; 600 s + jitt
 <pre><code class="language-bash">INCR rate:u42:202611281530        # returns 1, 2, 3...
 EXPIRE rate:u42:202611281530 60 NX  # first request sets the TTL (7.0+ NX)
 # if the INCR result &gt; 100 -&gt; reject with HTTP 429</code></pre>
-<p>Simple and cheap, but bursty: 100 requests at 15:30:59 and 100 more at 15:31:00 are both allowed. Run <code>INCR</code> and <code>EXPIRE</code> in a pipeline or a <code>MULTI</code>, or the TTL may never be set if the app crashes in between.</p>
+<p>Simple and cheap, but bursty: 100 requests at 15:30:59 and 100 more at 15:31:00 are both allowed. Run <code>INCR</code> and <code>EXPIRE</code> in a <code>MULTI</code> or a Lua script (a plain pipeline is not atomic), or the TTL may never be set if the app crashes in between.</p>
 
 <h3>Rate limiter: sliding window with a sorted set</h3>
 <p>Store each request's timestamp as a member; count only those inside the last N ms. Atomic as a Lua script:</p>
@@ -548,7 +548,7 @@ Long rank = z.reverseRank("lb:2026-11", "alice");   // 0 = first</code></pre>
 <ul>
 <li><b>Simple</b>: <code>LPUSH</code> + <code>BRPOP</code>. A crash after pop loses the job.</li>
 <li><b>Reliable list</b>: <code>BLMOVE jobs jobs:processing RIGHT LEFT 0</code>, then <code>LREM jobs:processing 1 job</code> when done; a reaper re-queues stale items.</li>
-<li><b>Delayed jobs</b>: sorted set with score = run-at time; poll with <code>ZRANGE … BYSCORE -inf now LIMIT 0 10</code> and claim each with <code>ZREM</code> (only the client whose <code>ZREM</code> returns 1 runs it).</li>
+<li><b>Delayed jobs</b>: sorted set with score = run-at time; poll with <code>ZRANGE delayed -inf &lt;now&gt; BYSCORE LIMIT 0 10</code> and claim each with <code>ZREM</code> (only the client whose <code>ZREM</code> returns 1 runs it).</li>
 <li><b>Best</b>: a stream with a consumer group (acks, retries via <code>XAUTOCLAIM</code>, multiple groups). For serious messaging, a broker: <a href="q-rabbitmq.html">RabbitMQ</a> or <a href="kafka.html">Kafka</a>.</li>
 </ul>
 
@@ -624,7 +624,7 @@ class RedisConfig {
         t.setConnectionFactory(cf);
         t.setKeySerializer(RedisSerializer.string());
         t.setHashKeySerializer(RedisSerializer.string());
-        t.setValueSerializer(RedisSerializer.json());      // Jackson-based JSON with type info
+        t.setValueSerializer(RedisSerializer.json());      // Jackson JSON (Jackson 3 on Spring Data Redis 4)
         t.setHashValueSerializer(RedisSerializer.json());
         return t;
     }
@@ -724,13 +724,13 @@ class ViewCounter {
 <h2 id="license">License changes, Valkey and managed options <span class="lvl l3">Deep dive</span></h2>
 <p>For 15 years Redis was BSD-licensed (do anything). Then it wasn't, a fork appeared, and Redis partly came back. This affects which "Redis" your cloud provider gives you.</p>
 <pre class="mermaid">flowchart LR
-  A["Redis up to 7.2 (BSD 3-clause)"] --&gt; B["Redis 7.4, Mar 2024: RSALv2 or SSPLv1 (source-available)"]
+  A["Redis up to 7.2 (BSD 3-clause)"] --&gt; B["Redis 7.4 (license announced Mar 2024): RSALv2 or SSPLv1, source-available"]
   A --&gt; V["Valkey fork from 7.2.4 (Linux Foundation, BSD)"]
   B --&gt; C["Redis 8.0, May 2025: adds AGPLv3 option, renamed Redis Open Source"]
   V --&gt; V8["Valkey 8.0 (2024): multithreaded I/O"]
   V8 --&gt; V9["Valkey 9.0 (2025): hash field TTL, cluster databases"]</pre>
 <ul>
-<li><b>March 2024</b>: from 7.4 on, Redis is dual-licensed under RSALv2 (Redis Source Available License) and SSPLv1 (Server Side Public License). Neither is OSI (Open Source Initiative) approved; the goal was to stop cloud providers selling Redis as a service without contributing.</li>
+<li><b>March 2024</b> (announced; 7.4 shipped July 2024): from 7.4 on, Redis is dual-licensed under RSALv2 (Redis Source Available License) and SSPLv1 (Server Side Public License). Neither is OSI (Open Source Initiative) approved; the goal was to stop cloud providers selling Redis as a service without contributing.</li>
 <li><b>Valkey</b>: AWS, Google, Oracle, Ericsson and others forked the last BSD version (7.2.4) under the Linux Foundation. It stays wire-compatible; Lettuce, Jedis and Spring Data Redis work unchanged for core commands.</li>
 <li><b>May 2025, Redis 8</b>: adds <b>AGPLv3</b> (GNU Affero General Public License) as a third option, making it open source again, and bundles JSON, Query Engine, time series, probabilistic types and vector sets. AGPL requires you to publish modifications if you offer a modified Redis over a network; just <i>using</i> Redis from your app is unaffected.</li>
 <li>Divergence: Redis 8 features (JSON, vector sets, Query Engine, <code>HGETEX</code>…) are not in Valkey core (Valkey has its own modules such as valkey-json, valkey-search); Valkey has its own features. Check before relying on newer commands.</li>

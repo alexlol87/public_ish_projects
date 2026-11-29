@@ -1,0 +1,663 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WebFlux in practice: endpoints, WebClient, R2DBC and testing</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"></script>
+<script src="assets/site.js"></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs></svg>
+<main>
+<h1>WebFlux in practice: endpoints, WebClient, R2DBC and testing</h1>
+<p class="lead">How to build a real reactive Spring Boot service: write endpoints (annotated or functional), stream responses, call other services with a tuned WebClient, talk to SQL databases with R2DBC including transactions and migrations, and test all of it with StepVerifier, WebTestClient, Testcontainers and BlockHound. Ends with when to pick WebFlux at all.</p>
+<div class="tldr"><b>In 30 seconds</b><ul>
+<li>Endpoints: you can keep <code>@RestController</code> and return <code>Mono</code>/<code>Flux</code>, or use functional <code>RouterFunction</code>s. Streaming uses SSE (Server-Sent Events) or NDJSON (newline-delimited JSON).</li>
+<li><b>WebClient</b> is the non-blocking HTTP client. Use <code>retrieve()</code> for most calls. Always set a connect timeout, a response timeout and connection pool limits.</li>
+<li><b>R2DBC</b> (Reactive Relational Database Connectivity) is the non-blocking version of JDBC. Spring Data R2DBC is <i>not</i> JPA: there are no relations and no lazy loading. Transactions use <code>@Transactional</code> or <code>TransactionalOperator</code>. Flyway still runs over JDBC.</li>
+<li>Tests: <code>StepVerifier</code> for publishers (with virtual time for delays), <code>WebTestClient</code> for HTTP, <code>@DataR2dbcTest</code> + Testcontainers for the database, BlockHound to catch hidden blocking calls.</li>
+<li>For a typical CRUD service on Java 21+, Spring MVC with virtual threads is usually simpler. WebFlux is worth it for streaming, gateways and large fan-out.</li>
+</ul></div>
+<div class="callout"><b class="t">Prerequisites</b><a href="webflux.html">webflux.html</a> covers why WebFlux exists, the Netty event loop and a first controller. <a href="reactive-reactor.html">reactive-reactor.html</a> covers the operators, threading, backpressure and Context. This page is about the <i>frameworks around</i> Reactor.</div>
+
+<h2 id="endpoints">Two ways to write endpoints <span class="lvl l1">Basics</span></h2>
+<p>WebFlux gives you two styles on the same engine. <b>Annotated controllers</b> look exactly like Spring MVC, except they return Mono or Flux. <b>Functional endpoints</b> work like a routing table you write in code: a list of "this URL → this function".</p>
+<pre class="mermaid">
+flowchart LR
+  N[Netty] --> H[HttpHandler] --> WF[WebFilter chain] --> D[DispatcherHandler]
+  D --> HM1["RequestMappingHandlerMapping (@GetMapping...)"]
+  D --> HM2["RouterFunctionMapping (RouterFunction beans)"]
+  HM1 --> C[Controller method]
+  HM2 --> F[HandlerFunction]
+  C --> RH["Result handling + codecs (Jackson)"]
+  F --> RH
+</pre>
+<div class="grid2">
+<div class="card"><h4>Annotated controller</h4>
+<pre><code class="language-java">@RestController
+@RequestMapping("/api/products")
+class ProductController {
+    private final ProductRepository repo;
+    ProductController(ProductRepository repo) { this.repo = repo; }
+
+    @GetMapping("/{id}")
+    Mono&lt;ResponseEntity&lt;Product&gt;&gt; get(@PathVariable long id) {
+        return repo.findById(id)
+            .map(ResponseEntity::ok)
+            .defaultIfEmpty(ResponseEntity.notFound().build());
+    }
+
+    @PostMapping
+    @ResponseStatus(HttpStatus.CREATED)
+    Mono&lt;Product&gt; create(@Valid @RequestBody Mono&lt;NewProduct&gt; body) {
+        return body.map(NewProduct::toEntity).flatMap(repo::save);
+    }
+}</code></pre>
+<p>Familiar, works with <code>@Valid</code>, <code>@ExceptionHandler</code> and springdoc. The body can be a plain DTO (Data Transfer Object) or a <code>Mono&lt;DTO&gt;</code>.</p></div>
+<div class="card"><h4>Functional endpoints</h4>
+<pre><code class="language-java">@Configuration
+class ProductRoutes {
+    @Bean
+    RouterFunction&lt;ServerResponse&gt; productApi(ProductHandler h) {
+        return RouterFunctions.route()
+            .path("/api/products", b -&gt; b
+                .GET("/{id}", h::get)
+                .POST(RequestPredicates.contentType(MediaType.APPLICATION_JSON), h::create))
+            .filter((req, next) -&gt; next.handle(req)          // HandlerFilterFunction
+                .doOnNext(r -&gt; log.info("{} {}", req.path(), r.statusCode())))
+            .build();
+    }
+}
+@Component
+class ProductHandler {
+    private final ProductRepository repo;
+    ProductHandler(ProductRepository repo) { this.repo = repo; }
+
+    Mono&lt;ServerResponse&gt; get(ServerRequest req) {
+        long id = Long.parseLong(req.pathVariable("id"));
+        return repo.findById(id)
+            .flatMap(p -&gt; ServerResponse.ok().bodyValue(p))
+            .switchIfEmpty(ServerResponse.notFound().build());
+    }
+    Mono&lt;ServerResponse&gt; create(ServerRequest req) {
+        return req.bodyToMono(NewProduct.class)
+            .map(NewProduct::toEntity).flatMap(repo::save)
+            .flatMap(p -&gt; ServerResponse.created(URI.create("/api/products/" + p.id())).bodyValue(p));
+    }
+}</code></pre>
+<p>No reflection or annotations, and the routes are plain code you can compose. Validation and error mapping are your job.</p></div>
+</div>
+<table>
+<tr><th></th><th>Annotated</th><th>Functional (<code>RouterFunction</code>/<code>HandlerFunction</code>)</th></tr>
+<tr><td>Learning curve</td><td>none if you know MVC</td><td>small, but new</td></tr>
+<tr><td>Validation</td><td><code>@Valid</code> automatic</td><td>call a <code>Validator</code> yourself</td></tr>
+<tr><td>Cross-cutting logic</td><td><code>@ControllerAdvice</code>, AOP (Aspect-Oriented Programming)</td><td><code>.filter()</code>, <code>.before()</code>, <code>.after()</code>, <code>.onError()</code> per router</td></tr>
+<tr><td>Startup / native image</td><td>reflection-based</td><td>explicit, a little lighter</td></tr>
+<tr><td>Tests</td><td><code>@WebFluxTest(Controller.class)</code></td><td><code>WebTestClient.bindToRouterFunction(routes)</code></td></tr>
+</table>
+<p>Both exist in Spring MVC too (<code>RouterFunction</code> from <code>org.springframework.web.servlet.function</code>), so the choice is about style, not about reactive or not. See <a href="spring-web.html">spring-web.html</a> for the MVC side.</p>
+
+<h2 id="streaming">Streaming responses: SSE and NDJSON <span class="lvl l1">Basics</span></h2>
+<p>A normal JSON array response is like a printed letter: the client gets nothing until the whole thing is written. A streaming response is like a live ticker: each item is written and sent the moment it exists. WebFlux decides how to write a <code>Flux</code> from the <b>media type</b>:</p>
+<table>
+<tr><th><code>produces</code></th><th>Wire format</th><th>Client</th></tr>
+<tr><td><code>application/json</code></td><td>one JSON array <code>[{…},{…}]</code>. The Flux is collected first, then written.</td><td>any HTTP client</td></tr>
+<tr><td><code>text/event-stream</code> (SSE)</td><td><code>data:{…}\n\n</code> per item, with optional <code>id:</code>, <code>event:</code>, <code>retry:</code> lines</td><td>browsers (<code>EventSource</code>, auto-reconnect with <code>Last-Event-ID</code>)</td></tr>
+<tr><td><code>application/x-ndjson</code></td><td><code>{…}\n{…}\n</code>, one JSON per line</td><td>service-to-service streaming, CLI tools</td></tr>
+</table>
+<pre><code class="language-java">@GetMapping(value = "/prices", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+Flux&lt;ServerSentEvent&lt;Price&gt;&gt; prices(@RequestHeader(value = "Last-Event-ID", required = false) String lastId) {
+    Flux&lt;ServerSentEvent&lt;Price&gt;&gt; data = priceFeed.stream()             // a hot Flux, e.g. from Sinks
+        .map(p -&gt; ServerSentEvent.builder(p).id(p.seq()).event("price").build());
+    Flux&lt;ServerSentEvent&lt;Price&gt;&gt; heartbeat = Flux.interval(Duration.ofSeconds(15))
+        .map(i -&gt; ServerSentEvent.&lt;Price&gt;builder().comment("keep-alive").build());  // stops proxies closing idle streams
+    return Flux.merge(data, heartbeat);
+}
+
+@GetMapping(value = "/orders/export", produces = MediaType.APPLICATION_NDJSON_VALUE)
+Flux&lt;Order&gt; export() { return orders.findAll(); }   // rows are written as they come out of the DB, with backpressure</code></pre>
+<pre class="mermaid">
+sequenceDiagram
+  participant B as Browser EventSource
+  participant S as WebFlux SSE endpoint
+  participant F as hot price Flux
+  B->>S: GET /prices (Accept text/event-stream)
+  S->>F: subscribe
+  F-->>S: price 1
+  S-->>B: id 1, event price, data JSON
+  F-->>S: price 2
+  S-->>B: id 2, data JSON
+  Note over B: connection drops
+  B->>S: GET /prices with Last-Event-ID 2
+  Note over S: cancel was propagated to the old subscription
+</pre>
+<div class="callout warn"><b class="t">Streaming pitfalls</b><ul>
+<li>A client disconnect arrives as a <b>cancel</b>. Release resources in <code>doFinally</code>, not in <code>doOnComplete</code>.</li>
+<li>Proxies and load balancers buffer or close idle connections. Send heartbeats and disable response buffering on the proxy (for nginx: <code>X-Accel-Buffering: no</code>).</li>
+<li>Browsers allow only ~6 HTTP/1.1 connections per host, so many SSE tabs exhaust them. HTTP/2 removes this limit.</li>
+<li>For two-way messaging, use WebSocket (<code>WebSocketHandler</code>) or RSocket instead.</li>
+</ul></div>
+
+<h2 id="webclient">WebClient: calling other services <span class="lvl l1">Basics</span></h2>
+<p><code>WebClient</code> is the non-blocking HTTP client. You build a request, and it gives you back a Mono or Flux. It works in WebFlux and also in MVC apps. Create it from the <b>auto-configured <code>WebClient.Builder</code></b>: that builder already has Boot's Jackson codecs and Micrometer observation (metrics and tracing).</p>
+<h3>retrieve() vs exchangeToMono()</h3>
+<div class="grid2">
+<div class="card"><h4>retrieve(): the 95 % case</h4>
+<pre><code class="language-java">Mono&lt;Price&gt; price = client.get()
+    .uri("/prices/{sku}", sku)
+    .accept(MediaType.APPLICATION_JSON)
+    .retrieve()
+    .onStatus(s -&gt; s.value() == 404,
+              r -&gt; Mono.error(new UnknownSku(sku)))
+    .bodyToMono(Price.class);
+// toEntity(Price.class): also gives status + headers
+// bodyToFlux(Price.class): JSON array or NDJSON stream</code></pre>
+<p>4xx/5xx responses become <code>WebClientResponseException</code> (with subclasses such as <code>NotFound</code>) unless you handle them in <code>onStatus</code>. The body is released for you.</p></div>
+<div class="card"><h4>exchangeToMono(): full control</h4>
+<pre><code class="language-java">Mono&lt;Result&gt; r = client.get().uri("/jobs/{id}", id)
+    .exchangeToMono(resp -&gt; {
+        if (resp.statusCode().is2xxSuccessful())
+            return resp.bodyToMono(Job.class).map(Result::done);
+        if (resp.statusCode().value() == 202)
+            return resp.releaseBody().thenReturn(Result.pending());
+        return resp.createError();     // a WebClientResponseException
+    });</code></pre>
+<p>Use it when the status decides how to read the body. You <b>must</b> consume or release the body in the lambda. The old <code>exchange()</code> was deprecated (5.3) and removed because it leaked connections.</p></div>
+</div>
+<h3>Timeouts and the connection pool</h3>
+<p>Without configuration there is <b>no response timeout</b>. The pool allows 2 × cores connections per host (minimum 16), and a request waits up to <b>45 s</b> for a free connection. Configure all of this explicitly:</p>
+<pre><code class="language-java">@Bean
+WebClient pricingClient(WebClient.Builder builder) {
+    ConnectionProvider pool = ConnectionProvider.builder("pricing")
+        .maxConnections(50)                                  // per remote host
+        .pendingAcquireMaxCount(200)                         // waiting requests before failing fast
+        .pendingAcquireTimeout(Duration.ofSeconds(2))        // wait for a free connection
+        .maxIdleTime(Duration.ofSeconds(20))                 // LOWER than the server/LB keep-alive timeout
+        .maxLifeTime(Duration.ofMinutes(5))                  // recycle (DNS changes, load balancing)
+        .evictInBackground(Duration.ofSeconds(30))
+        .metrics(true)                                       // reactor.netty.connection.provider.* in Micrometer
+        .build();
+    HttpClient http = HttpClient.create(pool)
+        .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, 1_000)  // TCP connect
+        .responseTimeout(Duration.ofSeconds(3))              // time to the response (per request)
+        .compress(true);
+    return builder.baseUrl("https://pricing.internal")
+        .clientConnector(new ReactorClientHttpConnector(http))
+        .filter(new CorrelationIdFilter())
+        .codecs(c -&gt; c.defaultCodecs().maxInMemorySize(2 * 1024 * 1024))   // default 256 KB
+        .build();
+}</code></pre>
+<figure>
+<svg viewBox="0 0 760 170" role="img" aria-label="WebClient timeout layers">
+  <rect class="box4" x="20" y="20" width="720" height="34"/><text x="30" y="42" font-size="12">Reactor timeout(): whole operation, including retries (put it at the end)</text>
+  <rect class="box3" x="20" y="64" width="160" height="30"/><text x="28" y="84" font-size="12">pendingAcquireTimeout</text>
+  <rect class="box2" x="180" y="64" width="140" height="30"/><text x="188" y="84" font-size="12">connect timeout</text>
+  <rect class="box" x="320" y="64" width="300" height="30"/><text x="328" y="84" font-size="12">responseTimeout (request sent → response)</text>
+  <rect class="box2" x="620" y="64" width="120" height="30"/><text x="628" y="84" font-size="12">body read</text>
+  <line class="line" x1="20" y1="120" x2="740" y2="120" marker-end="url(#ah)"/>
+  <text x="20" y="145" font-size="12" class="muted">wait for pooled connection → open TCP + TLS (Transport Layer Security) → wait for server → stream body</text>
+</svg>
+<figcaption>Each layer guards a different stage. Missing ones show up as requests that hang "forever" under load.</figcaption>
+</figure>
+<div class="callout warn"><b class="t">Typical production issues</b><ul>
+<li><code>PrematureCloseException: Connection prematurely closed BEFORE response</code>: the server or load balancer closed an idle pooled connection. Set <code>maxIdleTime</code> below its idle timeout.</li>
+<li><code>PoolAcquirePendingLimitException</code> / <code>PoolAcquireTimeoutException</code>: too much concurrency for the pool. Limit <code>flatMap</code> concurrency or size the pool.</li>
+<li><code>DataBufferLimitException: Exceeded limit on max bytes to buffer</code>: the body is larger than 256 KB. Raise <code>maxInMemorySize</code> (or <code>spring.codec.max-in-memory-size</code>), or stream it with <code>bodyToFlux(DataBuffer.class)</code>.</li>
+</ul></div>
+<h3>Filters (client-side interceptors)</h3>
+<pre><code class="language-java">class CorrelationIdFilter implements ExchangeFilterFunction {
+    public Mono&lt;ClientResponse&gt; filter(ClientRequest req, ExchangeFunction next) {
+        return Mono.deferContextual(ctx -&gt; next.exchange(ClientRequest.from(req)
+            .header("X-Request-Id", ctx.getOrDefault("requestId", "none"))    // from the Reactor Context
+            .build()));
+    }
+}
+// Built-ins: ExchangeFilterFunctions.basicAuthentication(user, pw),
+// ServerOAuth2AuthorizedClientExchangeFilterFunction (adds OAuth2 tokens, from spring-security-oauth2-client)</code></pre>
+<p>Instead of writing the WebClient code by hand, you can declare an <b>HTTP interface</b> (<code>@HttpExchange</code>, Spring 6+) with methods returning <code>Mono</code>/<code>Flux</code>, and back it with a <code>WebClientAdapter</code>. Retries and fallbacks stay in Reactor (<a href="reactive-reactor.html#errors">errors and retry</a>) or Resilience4j's Reactor operators (<a href="resilience.html">resilience.html</a>).</p>
+
+<h2 id="filters">WebFilter and error handling <span class="lvl l2">How it works</span></h2>
+<p>A <code>WebFilter</code> is the reactive version of a servlet <code>Filter</code>: it wraps every request, for annotated and functional endpoints alike. Spring Security is built from WebFilters too.</p>
+<pre><code class="language-java">@Component
+@Order(Ordered.HIGHEST_PRECEDENCE)
+class TimingFilter implements WebFilter {
+    public Mono&lt;Void&gt; filter(ServerWebExchange ex, WebFilterChain chain) {
+        long start = System.nanoTime();
+        ex.getResponse().getHeaders().add("X-Served-By", "orders");   // headers BEFORE the response commits
+        return chain.filter(ex)
+            .doFinally(s -&gt; log.info("{} {} {} in {} ms", ex.getRequest().getMethod(),
+                ex.getRequest().getPath(), ex.getResponse().getStatusCode(),
+                (System.nanoTime() - start) / 1_000_000));
+    }
+}</code></pre>
+<div class="callout warn"><b class="t">The filter must return the chain</b>Returning <code>Mono.empty()</code> without calling <code>chain.filter(ex)</code> ends the request with an empty 200 response. Calling <code>chain.filter(ex).subscribe()</code> and returning something else breaks the request lifecycle. To change headers after the controller has run, use <code>ex.getResponse().beforeCommit(() -&gt; …)</code>.</div>
+<h3>Where errors are handled</h3>
+<pre class="mermaid">
+flowchart TD
+  E[error signal in handler or filter] --> Q1{"thrown in an annotated controller?"}
+  Q1 -- yes --> A["@ExceptionHandler in the controller or @RestControllerAdvice"]
+  Q1 -- no, functional or WebFilter --> Q2{"router has onError?"}
+  Q2 -- yes --> R["RouterFunction onError handler"]
+  Q2 -- no --> G["WebExceptionHandler chain: Boot's ErrorWebExceptionHandler (JSON error body)"]
+  A -- not handled --> G
+</pre>
+<pre><code class="language-java">@RestControllerAdvice
+class ApiErrors {
+    @ExceptionHandler(UnknownSku.class)
+    ProblemDetail unknown(UnknownSku e) {                         // RFC 9457 problem+json
+        return ProblemDetail.forStatusAndDetail(HttpStatus.NOT_FOUND, e.getMessage());
+    }
+    @ExceptionHandler(WebExchangeBindException.class)              // @Valid failed (WebFlux type, not MethodArgumentNotValidException)
+    ProblemDetail invalid(WebExchangeBindException e) {
+        ProblemDetail pd = ProblemDetail.forStatus(HttpStatus.BAD_REQUEST);
+        pd.setProperty("errors", e.getFieldErrors().stream().map(f -&gt; f.getField() + ": " + f.getDefaultMessage()).toList());
+        return pd;
+    }
+}</code></pre>
+<p>Set <code>spring.webflux.problemdetails.enabled=true</code> so that Spring's own exceptions (404, 405, 415…) are also rendered as <code>application/problem+json</code>. Throwing <code>ResponseStatusException</code> (or returning <code>Mono.error(…)</code>) is fine everywhere. See <a href="api-design.html">api-design.html</a> for error format design.</p>
+
+<h2 id="r2dbc">R2DBC: reactive SQL <span class="lvl l2">How it works</span></h2>
+<p>JDBC is a phone call where you hold the line until the database answers. R2DBC is a text message: you send the query, the thread goes on with other work, and the rows arrive as a <code>Flux</code> when they are ready. It is a <b>separate specification and separate drivers</b>, not a wrapper around JDBC.</p>
+<pre class="mermaid">
+flowchart TB
+  subgraph App
+    R["ReactiveCrudRepository (Spring Data R2DBC)"] --> T[R2dbcEntityTemplate]
+    T --> DC[DatabaseClient]
+    DC --> CF["ConnectionFactory (r2dbc-pool)"]
+  end
+  CF --> DR["driver: r2dbc-postgresql (Netty)"]
+  DR -->|"wire protocol, non-blocking"| PG[(PostgreSQL)]
+  FW["Flyway (JDBC DataSource, startup only)"] -->|"JDBC"| PG
+</pre>
+<table>
+<tr><th>Database</th><th>Driver artifact</th><th>URL</th></tr>
+<tr><td>PostgreSQL</td><td><code>org.postgresql:r2dbc-postgresql</code></td><td><code>r2dbc:postgresql://host:5432/db</code></td></tr>
+<tr><td>MySQL</td><td><code>io.asyncer:r2dbc-mysql</code></td><td><code>r2dbc:mysql://…</code></td></tr>
+<tr><td>MariaDB</td><td><code>org.mariadb:r2dbc-mariadb</code></td><td><code>r2dbc:mariadb://…</code></td></tr>
+<tr><td>SQL Server</td><td><code>io.r2dbc:r2dbc-mssql</code></td><td><code>r2dbc:mssql://…</code></td></tr>
+<tr><td>Oracle</td><td><code>com.oracle.database.r2dbc:oracle-r2dbc</code></td><td><code>r2dbc:oracle://…</code></td></tr>
+<tr><td>H2 (tests)</td><td><code>io.r2dbc:r2dbc-h2</code></td><td><code>r2dbc:h2:mem:///test</code></td></tr>
+</table>
+<pre><code class="language-yaml">spring:
+  r2dbc:
+    url: r2dbc:postgresql://localhost:5432/shop
+    username: shop
+    password: ${DB_PASSWORD}
+    pool:                     # r2dbc-pool is on the classpath via spring-boot-starter-data-r2dbc
+      initial-size: 5
+      max-size: 20            # default 10: much fewer than Hikari's usual, enough because connections are never held while waiting
+      max-idle-time: 30m
+      max-acquire-time: 3s    # fail fast instead of queueing forever
+      validation-query: SELECT 1</code></pre>
+<h3>Three levels of API</h3>
+<p><b>1. DatabaseClient</b>: plain SQL with named parameters. This is the R2DBC version of <code>JdbcClient</code>.</p>
+<pre><code class="language-java">Flux&lt;ProductRow&gt; cheap = db.sql("SELECT id, name, price FROM product WHERE price &lt; :max ORDER BY price")
+    .bind("max", new BigDecimal("10"))
+    .map((row, meta) -&gt; new ProductRow(row.get("id", Long.class), row.get("name", String.class),
+                                         row.get("price", BigDecimal.class)))
+    .all();                                                  // .one() / .first() for Mono
+
+Mono&lt;Long&gt; updated = db.sql("UPDATE product SET price = price * 1.1 WHERE category = :c")
+    .bind("c", "books").fetch().rowsUpdated();</code></pre>
+<p><b>2. R2dbcEntityTemplate</b>: mapped entities with a fluent criteria API.</p>
+<pre><code class="language-java">import static org.springframework.data.relational.core.query.Criteria.where;
+import static org.springframework.data.relational.core.query.Query.query;
+
+Flux&lt;Product&gt; books = template.select(Product.class)
+    .matching(query(where("category").is("books").and("price").lessThan(20)).limit(50))
+    .all();
+Mono&lt;Long&gt; n = template.update(Product.class)
+    .matching(query(where("id").is(42)))
+    .apply(Update.update("price", new BigDecimal("9.99")));</code></pre>
+<p><b>3. ReactiveCrudRepository</b>: derived queries like Spring Data JPA.</p>
+<pre><code class="language-java">@Table("product")
+record Product(@Id Long id, String name, String category, BigDecimal price, @Version Long version) {}
+
+interface ProductRepository extends ReactiveCrudRepository&lt;Product, Long&gt; {
+    Flux&lt;Product&gt; findByCategoryOrderByPriceAsc(String category, Pageable page);   // Pageable for limit/offset
+    Mono&lt;Boolean&gt; existsByName(String name);
+
+    @Query("SELECT * FROM product WHERE name ILIKE :q")
+    Flux&lt;Product&gt; search(String q);
+
+    @Modifying
+    @Query("UPDATE product SET price = :price WHERE id = :id")
+    Mono&lt;Integer&gt; updatePrice(long id, BigDecimal price);
+}</code></pre>
+<div class="callout warn"><b class="t">Insert or update? The id decides</b><code>save()</code> does an INSERT when the <code>@Id</code> is <code>null</code> (or the <code>@Version</code> is null), and an UPDATE otherwise. If you assign your own UUID before saving, Spring Data sends an UPDATE, which affects 0 rows and fails with a <code>TransientDataAccessResourceException</code> ("row does not exist"). Fix: implement <code>Persistable&lt;ID&gt;</code> with an <code>isNew()</code> method, use <code>template.insert(entity)</code>, or let the database generate the id.</div>
+
+<h2 id="relations">No JPA: relations, lazy loading and what to do instead <span class="lvl l2">How it works</span></h2>
+<p>Spring Data R2DBC is a <b>simple object mapper</b>, not an ORM (Object-Relational Mapper) like Hibernate. It maps one row to one object. That means no <code>@OneToMany</code>, no lazy loading, no dirty checking, no first-level cache and no cascade. Lazy loading would need a blocking call at the moment you touch a field, which reactive code cannot do. <a href="jpa-hibernate.html">jpa-hibernate.html</a> describes what you are giving up.</p>
+<pre class="mermaid">
+erDiagram
+  ORDERS ||--o{ ORDER_LINE : contains
+  ORDERS {
+    bigint id
+    bigint customer_id
+    timestamp created_at
+  }
+  ORDER_LINE {
+    bigint id
+    bigint order_id
+    text sku
+    int qty
+  }
+</pre>
+<pre><code class="language-java">// Option A: two queries, assembled in code (one round trip for the lines, not N)
+Mono&lt;OrderView&gt; order(long id) {
+    return Mono.zip(orders.findById(id), lines.findByOrderId(id).collectList())
+               .map(t -&gt; new OrderView(t.getT1(), t.getT2()));
+}
+
+// Option B: one JOIN, grouped in code (bufferUntilChanged groups consecutive rows with the same key)
+Flux&lt;OrderView&gt; withLines = db.sql("""
+        SELECT o.id, o.customer_id, l.sku, l.qty
+        FROM orders o JOIN order_line l ON l.order_id = o.id
+        WHERE o.customer_id = :c ORDER BY o.id""")
+    .bind("c", customerId)
+    .map((row, m) -&gt; new JoinRow(row.get("id", Long.class), row.get("sku", String.class), row.get("qty", Integer.class)))
+    .all()
+    .bufferUntilChanged(JoinRow::orderId)
+    .map(OrderView::fromRows);
+
+// Option C: let Postgres build JSON (json_agg) and map one column</code></pre>
+<p>Model <b>aggregates</b> (an order with its lines) as one unit you load and save together, the way DDD (Domain-Driven Design) describes them, and refer to other aggregates by id only. Auditing works (<code>@EnableR2dbcAuditing</code>, <code>@CreatedDate</code>). Optimistic locking works with <code>@Version</code>. Fetching an order and then its lines with <code>flatMap</code> per order is the N+1 problem in reactive form, so avoid it in lists.</p>
+
+<h2 id="tx">Transactions <span class="lvl l2">How it works</span></h2>
+<p>A reactive transaction is bound to the <b>subscription</b> (stored in the Reactor Context), not to a thread. Spring Boot auto-configures an <code>R2dbcTransactionManager</code>, which is a <code>ReactiveTransactionManager</code>. There are two ways to use it:</p>
+<div class="grid2">
+<div class="card"><h4>Declarative: @Transactional</h4>
+<pre><code class="language-java">@Service
+class TransferService {
+    @Transactional
+    public Mono&lt;Void&gt; transfer(long from, long to, BigDecimal amt) {
+        return accounts.debit(from, amt)
+            .then(accounts.credit(to, amt))
+            .then(journal.record(from, to, amt));
+    }   // commit on complete, rollback on error, rollback on cancel
+}</code></pre>
+<p>Works because the method <b>returns</b> the publisher. Spring wraps it and starts the transaction at subscription.</p></div>
+<div class="card"><h4>Programmatic: TransactionalOperator</h4>
+<pre><code class="language-java">private final TransactionalOperator tx;   // TransactionalOperator.create(rtm)
+
+Mono&lt;Void&gt; transfer(long from, long to, BigDecimal amt) {
+    return accounts.debit(from, amt)
+        .then(accounts.credit(to, amt))
+        .as(tx::transactional);           // only this chain is transactional
+}</code></pre>
+<p>Good for functional endpoints, for a part of a chain, or when you want to see the boundary in the code.</p></div>
+</div>
+<div class="callout bad"><b class="t">Ways to lose the transaction</b><ul>
+<li><code>subscribe()</code> inside the method: the inner chain runs outside the returned publisher, so outside the transaction (and possibly after the commit).</li>
+<li>Calling a blocking JPA/JDBC <code>@Transactional</code> method from a reactive one: they use different transaction managers. A JDBC transaction is bound to a ThreadLocal, so it does not follow the reactive chain.</li>
+<li>Self-invocation: <code>this.transfer()</code> bypasses the proxy, as in MVC (see <a href="spring-basics.html">spring-basics.html</a>).</li>
+<li>Long streams inside a transaction: a <code>Flux</code> that stays open for minutes keeps the connection and locks for minutes.</li>
+<li>With both JDBC (for example Flyway) and R2DBC present, there can be two transaction managers. Name the one you mean: <code>@Transactional(transactionManager = "connectionFactoryTransactionManager")</code>.</li>
+</ul></div>
+
+<h2 id="migrations">Migrations, other reactive stores and security <span class="lvl l2">How it works</span></h2>
+<h3>Flyway (or Liquibase) through JDBC</h3>
+<p>Flyway has no R2DBC support. Migrations run once at startup, so blocking there is fine: give Flyway its <b>own JDBC URL</b>. The app itself keeps using R2DBC.</p>
+<pre><code class="language-xml">&lt;dependency&gt;&lt;groupId&gt;org.flywaydb&lt;/groupId&gt;&lt;artifactId&gt;flyway-core&lt;/artifactId&gt;&lt;/dependency&gt;
+&lt;dependency&gt;&lt;groupId&gt;org.flywaydb&lt;/groupId&gt;&lt;artifactId&gt;flyway-database-postgresql&lt;/artifactId&gt;&lt;/dependency&gt;
+&lt;dependency&gt;&lt;groupId&gt;org.postgresql&lt;/groupId&gt;&lt;artifactId&gt;postgresql&lt;/artifactId&gt;&lt;scope&gt;runtime&lt;/scope&gt;&lt;/dependency&gt;
+&lt;!-- Boot 4: also spring-boot-flyway (Boot 4 split auto-configuration into modules) or the spring-boot-starter-flyway --&gt;</code></pre>
+<pre><code class="language-yaml">spring:
+  flyway:
+    url: jdbc:postgresql://localhost:5432/shop    # Flyway builds its own small DataSource from this
+    user: shop
+    password: ${DB_PASSWORD}
+    # scripts in src/main/resources/db/migration/V1__init.sql ...</code></pre>
+<p>Without Flyway, Boot can run <code>schema.sql</code>/<code>data.sql</code> over R2DBC (<code>spring.sql.init.mode=always</code>). That is fine for demos and tests, but it does no versioning.</p>
+<h3>Other reactive data stores</h3>
+<table>
+<tr><th>Store</th><th>Starter</th><th>Main API</th><th>Notes</th></tr>
+<tr><td>MongoDB</td><td><code>spring-boot-starter-data-mongodb-reactive</code></td><td><code>ReactiveMongoRepository</code>, <code>ReactiveMongoTemplate</code></td><td>tailable cursors and change streams give a natural <code>Flux</code>. Multi-document transactions need a replica set.</td></tr>
+<tr><td>Redis</td><td><code>spring-boot-starter-data-redis-reactive</code></td><td><code>ReactiveRedisTemplate</code>, <code>ReactiveStringRedisTemplate</code></td><td>Lettuce driver (Netty based). Pub/Sub as <code>Flux</code>. See <a href="redis.html">redis.html</a></td></tr>
+<tr><td>Cassandra, Elasticsearch</td><td><code>…-data-cassandra-reactive</code>, <code>…-data-elasticsearch</code></td><td>reactive repositories / templates</td><td></td></tr>
+<tr><td>Kafka</td><td><code>reactor-kafka</code></td><td><code>KafkaReceiver</code>, <code>KafkaSender</code></td><td>the Reactor team has announced the end of reactor-kafka, so prefer Spring Kafka listeners for new code. See <a href="kafka.html">kafka.html</a></td></tr>
+</table>
+<h3>Spring Security on WebFlux</h3>
+<p>The concepts are the same as in MVC (<a href="spring-security.html">spring-security.html</a>), but the types are reactive: a <code>SecurityWebFilterChain</code> built from <code>ServerHttpSecurity</code>, a <code>ReactiveUserDetailsService</code>, and <code>ReactiveSecurityContextHolder</code> (backed by the Reactor Context) instead of <code>SecurityContextHolder</code>.</p>
+<pre><code class="language-java">@Configuration
+@EnableWebFluxSecurity
+@EnableReactiveMethodSecurity                  // @PreAuthorize on methods returning Mono/Flux
+class SecurityConfig {
+    @Bean
+    SecurityWebFilterChain api(ServerHttpSecurity http) {
+        return http
+            .csrf(ServerHttpSecurity.CsrfSpec::disable)                   // stateless JWT API
+            .authorizeExchange(ex -&gt; ex
+                .pathMatchers("/actuator/health/**").permitAll()
+                .pathMatchers(HttpMethod.POST, "/api/**").hasAuthority("SCOPE_write")
+                .anyExchange().authenticated())
+            .oauth2ResourceServer(o -&gt; o.jwt(Customizer.withDefaults()))   // JWT = JSON Web Token
+            .build();
+    }
+}
+// In a handler: who is calling?
+Mono&lt;String&gt; me = ReactiveSecurityContextHolder.getContext().map(c -&gt; c.getAuthentication().getName());
+// or simply a controller parameter: Mono&lt;Principal&gt; principal / @AuthenticationPrincipal Jwt jwt</code></pre>
+
+<h2 id="stepverifier">Testing publishers with StepVerifier <span class="lvl l3">Deep dive</span></h2>
+<p><code>StepVerifier</code> (from <code>reactor-test</code>) is a script for what a publisher should do: "first emit 2, then 4, then complete". It subscribes, checks each signal in order, and fails the test with a clear message at the first difference. Nothing runs until you call one of the <code>verify…()</code> methods.</p>
+<pre><code class="language-java">@Test void doublesEvenNumbers() {
+    StepVerifier.create(service.evensDoubled(Flux.range(1, 6)))
+        .expectNext(4)                                    // exact value
+        .expectNextMatches(v -&gt; v == 8)                   // predicate
+        .assertNext(v -&gt; assertThat(v).isEqualTo(12))     // AssertJ inside
+        .verifyComplete();                                // = expectComplete().verify()
+}
+
+@Test void unknownSkuFails() {
+    StepVerifier.create(pricing.price("nope"))
+        .expectErrorSatisfies(e -&gt; assertThat(e).isInstanceOf(UnknownSku.class).hasMessageContaining("nope"))
+        .verify(Duration.ofSeconds(2));                   // ALWAYS a timeout for real I/O, or a hang never fails
+    // shortcuts: .verifyError(UnknownSku.class), .verifyErrorMessage("...")
+}
+
+@Test void largeStream() {
+    StepVerifier.create(repo.findAll(), 10)              // initial request(10): test backpressure
+        .expectNextCount(10)
+        .thenRequest(5).expectNextCount(5)
+        .thenCancel().verify();                          // for infinite or long streams
+}</code></pre>
+<h3>Virtual time: test hours of delays in milliseconds</h3>
+<p>Waiting for a real <code>Duration.ofHours(1)</code> in a test is not an option. <code>withVirtualTime</code> replaces the timer schedulers with a <code>VirtualTimeScheduler</code>, which is a fake clock you move forward with <code>thenAwait</code>.</p>
+<pre><code class="language-java">@Test void retriesWithBackoff() {
+    AtomicInteger calls = new AtomicInteger();
+    StepVerifier.withVirtualTime(() -&gt;                    // the publisher MUST be created INSIDE the supplier
+            Mono.defer(() -&gt; calls.incrementAndGet() &lt; 3 ? Mono.error(new IOException()) : Mono.just("ok"))
+                .retryWhen(Retry.backoff(3, Duration.ofSeconds(1)).jitter(0)))   // no jitter = predictable delays
+        .expectSubscription()
+        .expectNoEvent(Duration.ofMillis(999))            // nothing during the first backoff
+        .thenAwait(Duration.ofSeconds(10))                // fast-forward the clock
+        .expectNext("ok")
+        .verifyComplete();
+    assertThat(calls).hasValue(3);
+}
+
+@Test void heartbeatEvery15s() {
+    StepVerifier.withVirtualTime(() -&gt; Flux.interval(Duration.ofSeconds(15)).take(3))
+        .expectSubscription()
+        .thenAwait(Duration.ofSeconds(45))
+        .expectNext(0L, 1L, 2L)
+        .verifyComplete();
+}</code></pre>
+<div class="callout warn"><b class="t">Virtual time pitfalls</b><ul>
+<li>Create the Flux <b>inside</b> the supplier. A Flux created before the call has already captured the real <code>parallel()</code> scheduler.</li>
+<li><code>expectNoEvent</code> also counts the subscription as an event, so start with <code>expectSubscription()</code>.</li>
+<li>Virtual time does not speed up real I/O, or <code>Thread.sleep</code> inside a <code>fromCallable</code>.</li>
+</ul></div>
+<h3>Context, TestPublisher and PublisherProbe</h3>
+<pre><code class="language-java">// Supply a Reactor Context (e.g. a request id or security) to the code under test
+StepVerifier.create(greeter.greet(), StepVerifierOptions.create().withInitialContext(Context.of("user", "alex")))
+    .expectNext("Hello alex").verifyComplete();
+
+// TestPublisher: YOU drive the signals, to test an operator or a consumer
+TestPublisher&lt;Integer&gt; tp = TestPublisher.create();
+StepVerifier.create(consumer.sumEvery2(tp.flux()))
+    .then(() -&gt; tp.next(1, 2, 3, 4))
+    .expectNext(3, 7)
+    .then(tp::complete)
+    .verifyComplete();
+tp.assertWasRequested();          // also assertWasCancelled(), assertMinRequested(n)
+// TestPublisher.createNoncompliant(TestPublisher.Violation.REQUEST_OVERFLOW): misbehaving sources
+
+// PublisherProbe: was this branch actually subscribed?
+PublisherProbe&lt;Product&gt; fallback = PublisherProbe.of(Mono.just(defaultProduct));
+when(cache.get(1L)).thenReturn(fallback.mono());
+StepVerifier.create(service.find(1L)).expectNextCount(1).verifyComplete();
+fallback.assertWasSubscribed();</code></pre>
+
+<h2 id="webtest">WebTestClient, @WebFluxTest and @DataR2dbcTest <span class="lvl l3">Deep dive</span></h2>
+<p><code>WebTestClient</code> is WebClient with assertions. It can run against a test slice with no server (a mock exchange), against a single router function, or against a real running server.</p>
+<pre class="mermaid">
+flowchart LR
+  T[test] --> W[WebTestClient]
+  W -->|"@WebFluxTest: mock exchange, web beans only"| S1[controllers + advice + filters]
+  W -->|"bindToRouterFunction"| S2[one RouterFunction]
+  W -->|"@SpringBootTest RANDOM_PORT: real HTTP"| S3[whole app + Netty]
+</pre>
+<pre><code class="language-java">@WebFluxTest(ProductController.class)                 // Boot 4: module spring-boot-webflux-test
+class ProductControllerTest {
+    @Autowired WebTestClient client;
+    @MockitoBean ProductRepository repo;              // Boot 3.4+: replaces @MockBean
+
+    @Test void getsProduct() {
+        when(repo.findById(1L)).thenReturn(Mono.just(new Product(1L, "Book", "books", TEN, 0L)));
+        client.get().uri("/api/products/1").exchange()
+            .expectStatus().isOk()
+            .expectBody()
+              .jsonPath("$.name").isEqualTo("Book")
+              .jsonPath("$.price").isEqualTo(10);
+    }
+
+    @Test void rejectsInvalidBody() {
+        client.post().uri("/api/products").contentType(MediaType.APPLICATION_JSON)
+            .bodyValue(Map.of("name", ""))
+            .exchange()
+            .expectStatus().isBadRequest()
+            .expectHeader().contentType(MediaType.APPLICATION_PROBLEM_JSON);
+    }
+
+    @Test void streamsSse() {
+        when(repo.findAll()).thenReturn(Flux.just(p1, p2, p3));
+        Flux&lt;Product&gt; body = client.get().uri("/api/products/stream")
+            .accept(MediaType.TEXT_EVENT_STREAM).exchange()
+            .expectStatus().isOk()
+            .returnResult(Product.class).getResponseBody();   // a Flux: verify it with StepVerifier
+        StepVerifier.create(body).expectNextCount(3).verifyComplete();
+    }
+}
+
+// A functional router without any Spring context:
+WebTestClient client = WebTestClient.bindToRouterFunction(new ProductRoutes().productApi(handler)).build();</code></pre>
+<p>Under <code>@WebFluxTest</code>, Spring Security is also loaded if it is on the classpath. Use <code>@WithMockUser</code>, or <code>client.mutateWith(SecurityMockServerConfigurers.mockJwt())</code>, and <code>.mutateWith(csrf())</code> for POSTs. More slice patterns are in <a href="spring-testing.html">spring-testing.html</a>.</p>
+<h3>@DataR2dbcTest with Testcontainers</h3>
+<p>Testing repositories against H2 hides PostgreSQL-specific SQL (<code>ILIKE</code>, <code>jsonb</code>, <code>ON CONFLICT</code>). Testcontainers starts a real Postgres in Docker, and <code>@ServiceConnection</code> (Boot 3.1+) points both the R2DBC and the JDBC settings at it.</p>
+<pre><code class="language-java">@DataR2dbcTest                                         // Boot 4: module spring-boot-data-r2dbc-test
+@Testcontainers
+@ImportAutoConfiguration(FlywayAutoConfiguration.class)   // the slice does NOT include Flyway
+class ProductRepositoryTest {
+    @Container @ServiceConnection
+    static PostgreSQLContainer&lt;?&gt; pg = new PostgreSQLContainer&lt;&gt;("postgres:17-alpine");
+    // Testcontainers 2.x (used by Boot 4): org.testcontainers.postgresql.PostgreSQLContainer, no generic
+
+    @Autowired ProductRepository repo;
+
+    @Test void searchIsCaseInsensitive() {
+        Flux&lt;Product&gt; result = repo.deleteAll()
+            .thenMany(repo.saveAll(List.of(new Product(null, "Java Book", "books", TEN, null))))
+            .thenMany(repo.search("%java%"));
+        StepVerifier.create(result)
+            .assertNext(p -&gt; assertThat(p.name()).isEqualTo("Java Book"))
+            .verifyComplete();
+    }
+}</code></pre>
+<div class="callout"><b class="t">Things the R2DBC slice does differently from @DataJpaTest</b>There is no automatic rollback after each test: reactive tests are not wrapped in a test transaction. Clean up with <code>deleteAll()</code> first, as above, or wrap the chain in <code>TransactionalOperator</code> and call <code>tx.setRollbackOnly()</code> yourself. It also does not run Flyway. Import the Flyway auto-configuration as above (with <code>@ServiceConnection</code> it gets the JDBC details too), or provide a <code>schema.sql</code>. The import path of <code>FlywayAutoConfiguration</code> differs between Boot 3 and Boot 4 (Boot 4 moved it to the <code>spring-boot-flyway</code> module).</div>
+
+<h2 id="blockhound">BlockHound: catching hidden blocking calls <span class="lvl l3">Deep dive</span></h2>
+<p>Blocking calls hide in places you do not expect: a library logging synchronously to a file, <code>UUID.randomUUID()</code> on a starved entropy source, a JDBC driver someone added "just for one query". BlockHound is like a smoke detector. It instruments JDK blocking methods (<code>Thread.sleep</code>, socket and file I/O, <code>Object.wait</code>, …) and throws <code>BlockingOperationError</code> when one runs on a <b>non-blocking thread</b> (Netty loops, <code>parallel</code>, <code>single</code>).</p>
+<pre><code class="language-xml">&lt;dependency&gt;
+  &lt;groupId&gt;io.projectreactor.tools&lt;/groupId&gt;
+  &lt;artifactId&gt;blockhound-junit-platform&lt;/artifactId&gt;   &lt;!-- installs BlockHound automatically for every JUnit 5 test --&gt;
+  &lt;version&gt;1.0.13.RELEASE&lt;/version&gt;
+  &lt;scope&gt;test&lt;/scope&gt;
+&lt;/dependency&gt;</code></pre>
+<pre><code class="language-xml">&lt;!-- JDK 13+: BlockHound redefines JDK classes, which needs this JVM flag --&gt;
+&lt;plugin&gt;&lt;artifactId&gt;maven-surefire-plugin&lt;/artifactId&gt;
+  &lt;configuration&gt;&lt;argLine&gt;-XX:+AllowRedefinitionToAddDeleteMethods&lt;/argLine&gt;&lt;/configuration&gt;
+&lt;/plugin&gt;</code></pre>
+<pre><code class="language-java">@Test void detectsBlocking() {
+    Mono&lt;Long&gt; bad = Mono.delay(Duration.ofMillis(1))              // continues on parallel-1 (non-blocking)
+        .doOnNext(x -&gt; { try { Thread.sleep(10); } catch (InterruptedException e) { throw new RuntimeException(e); } });
+    StepVerifier.create(bad)
+        .expectErrorMatches(e -&gt; e instanceof BlockingOperationError)   // "Blocking call! java.lang.Thread.sleep"
+        .verify();
+}
+
+// Allow known-safe spots (e.g. a library's one-time init) instead of turning BlockHound off:
+BlockHound.builder()
+    .allowBlockingCallsInside("com.acme.LegacyConfig", "load")
+    .install();</code></pre>
+<p>Run it in integration tests (WebTestClient against the full app), not in production: the instrumentation has a cost. The error message names the blocking method and the stack trace points to your code. The fix is almost always <code>fromCallable(…).subscribeOn(boundedElastic())</code> (see <a href="reactive-reactor.html#blocking">wrapping blocking calls</a>) or replacing the library with a non-blocking one.</p>
+
+<h2 id="choose">WebFlux or Spring MVC with virtual threads? <span class="lvl l3">Deep dive</span></h2>
+<p>Since Java 21, the "blocking code doesn't scale" argument is mostly gone for request/response services: a blocked virtual thread costs almost nothing (see <a href="multithreading.html">multithreading.html</a>). WebFlux is still the better fit where its <b>stream model</b> itself is the feature. <a href="webflux.html#compare">webflux.html</a> compares the two stacks. This table is about the decision.</p>
+<table>
+<tr><th>Situation</th><th>Pick</th><th>Why</th></tr>
+<tr><td>CRUD / business app with JPA, many developers new to reactive</td><td><b>MVC + virtual threads</b></td><td>simple code, debuggable stack traces, JPA/Hibernate, ThreadLocal-based libraries just work</td></tr>
+<tr><td>Service that mostly waits on a DB and 1–3 downstream calls</td><td><b>MVC + virtual threads</b></td><td>similar throughput. Run the downstream calls in parallel with structured concurrency or <code>CompletableFuture</code>.</td></tr>
+<tr><td>API gateway, BFF (Backend For Frontend) with high fan-out, proxying</td><td><b>WebFlux</b></td><td>composing, timing out and cancelling many concurrent calls is natural (Spring Cloud Gateway is built on WebFlux)</td></tr>
+<tr><td>SSE / WebSocket / long-lived streaming to many clients</td><td><b>WebFlux</b></td><td>backpressure, cancellation on disconnect, operators like <code>window</code>/<code>sample</code>/<code>merge</code></td></tr>
+<tr><td>Event processing pipelines (Kafka → transform → DB → push)</td><td><b>WebFlux / Reactor</b></td><td>rate limiting, batching, ordered per-key processing come as operators</td></tr>
+<tr><td>Heavy CPU work per request</td><td>either (MVC simpler)</td><td>neither model makes CPU-bound work faster</td></tr>
+<tr><td>Must use a blocking-only SDK (Software Development Kit) for most calls</td><td><b>MVC + virtual threads</b></td><td>wrapping everything in <code>boundedElastic</code> removes the benefit of WebFlux</td></tr>
+<tr><td>Code that uses <code>synchronized</code> + I/O heavily, on Java 21–23</td><td>check pinning, or upgrade to Java 24+</td><td>virtual threads pinned the carrier before JEP 491</td></tr>
+</table>
+<pre class="mermaid">
+flowchart TD
+  A{"Streaming, SSE or WebSocket at scale, or a gateway?"} -- yes --> W[WebFlux]
+  A -- no --> B{"JPA or blocking SDKs at the core?"}
+  B -- yes --> V["Spring MVC + virtual threads (Java 21+)"]
+  B -- no --> C{"Team fluent in Reactor, whole stack reactive (R2DBC, WebClient)?"}
+  C -- yes --> W
+  C -- no --> V
+</pre>
+<div class="callout ok"><b class="t">Mixing is allowed at the edges</b>An MVC app can use <code>WebClient</code> and even return <code>Mono</code>/<code>Flux</code> from controllers: MVC adapts them to async servlet responses. What you cannot do is run both web stacks in one app. With both starters present, Boot picks MVC.</div>
+
+<h2 id="qa">Interview questions <span class="lvl l3">Deep dive</span></h2>
+<details class="qa"><summary><span class="qn">Q1</span>Annotated controllers vs functional endpoints in WebFlux?</summary><div class="ans">Both run on the same <code>DispatcherHandler</code>. Annotated controllers use <code>@GetMapping</code> etc. and return <code>Mono</code>/<code>Flux</code>, with automatic validation and <code>@ExceptionHandler</code>. Functional endpoints declare <code>RouterFunction</code> beans that map requests to <code>HandlerFunction</code>s (<code>ServerRequest → Mono&lt;ServerResponse&gt;</code>). They are explicit, composable and need no reflection, but you handle validation and errors yourself. The choice is mostly about team style.</div></details>
+<details class="qa"><summary><span class="qn">Q2</span>retrieve() vs exchangeToMono()?</summary><div class="ans"><code>retrieve()</code> is the simple path: it turns 4xx/5xx into <code>WebClientResponseException</code> (customise with <code>onStatus</code>) and reads the body with <code>bodyToMono</code>/<code>toEntity</code>. <code>exchangeToMono</code> gives you the raw <code>ClientResponse</code> so you can branch on status and headers, but you must consume or release the body inside the lambda. The old <code>exchange()</code> was removed because it leaked connections.</div></details>
+<details class="qa"><summary><span class="qn">Q3</span>Which timeouts would you configure on a WebClient?</summary><div class="ans">The connect timeout (<code>ChannelOption.CONNECT_TIMEOUT_MILLIS</code>), the <code>responseTimeout</code> on <code>HttpClient</code>, and the pool's <code>pendingAcquireTimeout</code> (the default is 45 s). Set <code>maxIdleTime</code> below the server's keep-alive timeout to avoid <code>PrematureCloseException</code>. Add a Reactor <code>timeout()</code> over the whole operation including retries. Size <code>maxConnections</code> and limit <code>flatMap</code> concurrency to match.</div></details>
+<details class="qa"><summary><span class="qn">Q4</span>What is R2DBC, and how does Spring Data R2DBC differ from JPA?</summary><div class="ans">R2DBC is a specification with its own non-blocking drivers for SQL databases. Queries return <code>Publisher</code>s. Spring Data R2DBC maps rows to simple objects: there are no entity relationships, lazy loading, dirty checking, persistence context or cascades. You load aggregates with explicit queries (two queries + <code>zip</code>, or a JOIN grouped with <code>bufferUntilChanged</code>). <code>save()</code> decides insert vs update by a null id or version, or by <code>Persistable.isNew()</code>.</div></details>
+<details class="qa"><summary><span class="qn">Q5</span>How do transactions work with R2DBC?</summary><div class="ans"><code>R2dbcTransactionManager</code> (a <code>ReactiveTransactionManager</code>) binds the connection and transaction to the Reactor Context of the subscription. Use <code>@Transactional</code> on methods that <i>return</i> the publisher, or <code>TransactionalOperator.transactional(mono)</code>. The transaction commits on complete and rolls back on error or cancel. It is lost if you <code>subscribe()</code> inside, call blocking JDBC code, or self-invoke.</div></details>
+<details class="qa"><summary><span class="qn">Q6</span>How do you run Flyway migrations in an R2DBC app?</summary><div class="ans">Flyway only speaks JDBC. Add <code>flyway-core</code> (plus the database module, such as <code>flyway-database-postgresql</code>) and the JDBC driver, and set <code>spring.flyway.url</code>/<code>user</code>/<code>password</code>. Flyway creates its own DataSource for the migration at startup, and the application keeps using R2DBC. Blocking at startup is harmless.</div></details>
+<details class="qa"><summary><span class="qn">Q7</span>How do you test code with a one-hour delay?</summary><div class="ans"><code>StepVerifier.withVirtualTime(() -&gt; publisher)</code> with the publisher created inside the supplier, then <code>expectSubscription()</code>, <code>expectNoEvent(…)</code> and <code>thenAwait(Duration.ofHours(1))</code>, then the expectations. Time operators use the virtual clock, so the test takes milliseconds. Remove randomness (<code>jitter(0)</code>) so the delays are predictable.</div></details>
+<details class="qa"><summary><span class="qn">Q8</span>What is BlockHound for?</summary><div class="ans">It is a Java agent that instruments blocking JDK methods and throws <code>BlockingOperationError</code> when they are called on threads marked non-blocking (Netty event loops, <code>parallel</code>). You add it to tests (<code>blockhound-junit-platform</code>, plus <code>-XX:+AllowRedefinitionToAddDeleteMethods</code> on JDK 13+) to find accidental blocking calls before they freeze production event loops.</div></details>
+<details class="qa"><summary><span class="qn">Q9</span>Your @DataR2dbcTest leaves data behind between tests. Why?</summary><div class="ans">Unlike <code>@DataJpaTest</code>, reactive slice tests are not wrapped in a rolled-back test transaction, because a reactive transaction is bound to a subscription, not to the test thread. Clean up explicitly (<code>deleteAll()</code> at the start), or use <code>TransactionalOperator</code> with <code>setRollbackOnly()</code> inside the chain, or give each test a fresh container or schema.</div></details>
+<details class="qa"><summary><span class="qn">Q10</span>When would you not choose WebFlux today?</summary><div class="ans">For a typical CRUD or business service on Java 21+, especially one that uses JPA, blocking SDKs or ThreadLocal-based libraries, or a team new to Reactor. Spring MVC with <code>spring.threads.virtual.enabled=true</code> gives similar I/O scalability with simpler code and debugging. Choose WebFlux for streaming, gateways, high fan-out composition and backpressure-sensitive pipelines.</div></details>
+
+<h2 id="sources">Sources and further reading</h2>
+<ul class="sources">
+<li><a href="https://docs.spring.io/spring-framework/reference/web/webflux.html">Spring Framework reference: Spring WebFlux</a> (functional endpoints, WebFilter, error handling, codecs)</li>
+<li><a href="https://docs.spring.io/spring-framework/reference/web/webflux-webclient.html">Spring Framework reference: WebClient</a></li>
+<li><a href="https://docs.spring.io/projectreactor/reactor-netty/docs/current/api/reactor/netty/resources/ConnectionProvider.html">Reactor Netty ConnectionProvider Javadoc</a> (pool defaults)</li>
+<li><a href="https://projectreactor.io/docs/netty/release/reference/">Reactor Netty reference</a> (HTTP client timeouts, connection pool)</li>
+<li><a href="https://docs.spring.io/spring-data/relational/reference/r2dbc.html">Spring Data R2DBC reference</a></li>
+<li><a href="https://r2dbc.io/">r2dbc.io</a> (specification and driver list)</li>
+<li><a href="https://docs.spring.io/spring-framework/reference/data-access/transaction/programmatic.html">Spring Framework: programmatic transactions (TransactionalOperator)</a></li>
+<li><a href="https://docs.spring.io/spring-boot/reference/data/sql.html">Spring Boot reference: SQL databases (R2DBC, Flyway)</a></li>
+<li><a href="https://docs.spring.io/spring-boot/4.0/appendix/test-auto-configuration/slices.html">Spring Boot 4.0: test slices</a>, <a href="https://docs.spring.io/spring-boot/4.0/reference/testing/test-modules.html">Spring Boot 4.0: test modules</a></li>
+<li><a href="https://projectreactor.io/docs/core/release/reference/testing.html">Reactor reference: Testing (StepVerifier, TestPublisher, PublisherProbe)</a></li>
+<li><a href="https://github.com/reactor/BlockHound">BlockHound on GitHub</a></li>
+<li><a href="https://docs.spring.io/spring-security/reference/reactive/index.html">Spring Security: Reactive applications</a></li>
+<li><a href="https://www.baeldung.com/spring-webflux-timeout">Baeldung: Spring WebFlux timeouts</a>, <a href="https://www.baeldung.com/spring-data-r2dbc">Baeldung: Spring Data R2DBC</a></li>
+</ul>
+</main>
+</body>
+</html>

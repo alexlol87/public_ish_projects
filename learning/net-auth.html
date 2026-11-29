@@ -1,0 +1,428 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Authentication and Authorization</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"></script>
+<script src="assets/site.js"></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs></svg>
+<main>
+<h1>Authentication and authorization</h1>
+<p class="lead">Who are you, and what may you do? This page goes from sessions, cookies and API keys to OAuth 2.0/2.1 flows, OpenID Connect, SSO, access-control models, service-to-service identity in microservices, passkeys, and the vulnerabilities that break all of it. It stays at protocol level; the Spring configuration lives in <a href="spring-security.html">Spring Security</a>.</p>
+<div class="tldr"><b>In 30 seconds</b><ul>
+<li><b>Authentication</b> (AuthN) = proving who you are. <b>Authorization</b> (AuthZ) = deciding what you may do. 401 vs 403.</li>
+<li>Browsers: a <b>session cookie</b> (HttpOnly, Secure, SameSite) is still the safest default. APIs: <b>bearer tokens</b> (usually JWTs) in the <code>Authorization</code> header.</li>
+<li><b>OAuth 2.0</b> is about <i>delegated access</i> (an app gets a token to call an API). <b>OpenID Connect</b> adds <i>login</i> (an ID token saying who the user is).</li>
+<li>Use <b>authorization code + PKCE</b> for any app with a user, <b>client credentials</b> for service-to-service, <b>device code</b> for TVs/CLIs. Implicit and password grants are gone in OAuth 2.1.</li>
+<li>Scopes limit what an <i>app</i> may do; roles/permissions limit what a <i>user</i> may do. Check authorization on every object (IDOR).</li>
+<li>Phishing-resistant login = <b>passkeys</b> (WebAuthn). Biggest real-world bug class = <b>broken access control</b>.</li>
+</ul></div>
+
+<h2 id="authn-authz">Authentication vs authorization <span class="lvl l1">Basics</span></h2>
+<p>At an airport, showing your passport is <b>authentication</b>: you prove you are Alex. Your boarding pass for seat 14C on one flight is <b>authorization</b>: it says what Alex may do. A valid passport does not let you board every plane.</p>
+<div class="grid2">
+<div class="card"><h4>Authentication (AuthN)</h4><ul>
+<li>Question: who is this?</li>
+<li>Factors: something you <b>know</b> (password), <b>have</b> (phone, security key), <b>are</b> (fingerprint).</li>
+<li>Result: an identity (a principal) and often a session or token.</li>
+<li>Failure: <b>401 Unauthorized</b> (badly named: means "unauthenticated").</li></ul></div>
+<div class="card"><h4>Authorization (AuthZ)</h4><ul>
+<li>Question: may this identity do this action on this resource?</li>
+<li>Inputs: roles, permissions, scopes, ownership, attributes.</li>
+<li>Happens on every request, ideally close to the data.</li>
+<li>Failure: <b>403 Forbidden</b> (or 404 to hide that the resource exists).</li></ul></div>
+</div>
+<pre class="mermaid">
+flowchart LR
+  R[Request] --> A{"Authenticated? (cookie, token, cert)"}
+  A -->|no| E401[401 + WWW-Authenticate]
+  A -->|yes| P["Principal: user-42, roles, scopes"]
+  P --> Z{"Allowed? (endpoint rule + object check)"}
+  Z -->|no| E403[403]
+  Z -->|yes| H[Handler runs]
+</pre>
+<p>Related words: <b>identity provider</b> (IdP: the system that authenticates users, e.g. Keycloak, Entra ID, Okta, Google), <b>principal</b> (the authenticated entity: user or service), <b>credential</b> (what proves it: password, key, certificate), <b>IAM</b> (Identity and Access Management: the whole discipline/product).</p>
+
+<h2 id="sessions-tokens">Sessions + cookies vs tokens <span class="lvl l1">Basics</span></h2>
+<p>A session is a coat-check ticket: the server keeps your coat (session data) and gives you a meaningless number. A self-contained token (JWT) is a signed letter that carries the facts itself, so any server can read it without looking anything up.</p>
+<pre class="mermaid">
+sequenceDiagram
+  participant B as Browser
+  participant S as Server
+  participant St as Session store (memory, Redis)
+  B->>S: POST /login (username, password)
+  S->>S: verify password hash
+  S->>St: save session id=7f3a, user=42
+  S-->>B: Set-Cookie SESSION=7f3a (HttpOnly, Secure, SameSite=Lax)
+  B->>S: GET /orders (Cookie SESSION=7f3a)
+  S->>St: lookup 7f3a
+  St-->>S: user 42
+  S-->>B: 200 orders of user 42
+</pre>
+<table>
+<tr><th></th><th>Server session + cookie</th><th>Bearer token (JWT) in header</th></tr>
+<tr><td>State</td><td>stateful: server stores session (sticky sessions or shared store like Spring Session + Redis)</td><td>stateless: everything is in the token</td></tr>
+<tr><td>Sent by</td><td>browser automatically on every request to the domain</td><td>client code adds <code>Authorization: Bearer ...</code></td></tr>
+<tr><td>Logout / revoke</td><td>delete the session: immediate</td><td>hard until <code>exp</code>; needs short lifetimes or deny-lists</td></tr>
+<tr><td>XSS (Cross-Site Scripting)</td><td>HttpOnly cookie can't be read by JS</td><td>token in <code>localStorage</code> can be stolen by any injected script</td></tr>
+<tr><td>CSRF (Cross-Site Request Forgery)</td><td>vulnerable because the browser attaches it; mitigate with SameSite + CSRF tokens</td><td>not vulnerable (browser does not attach headers automatically)</td></tr>
+<tr><td>Best for</td><td>browser web apps, BFF (Backend For Frontend)</td><td>APIs, mobile apps, service-to-service</td></tr>
+</table>
+<div class="callout ok"><b class="t">For SPAs: the BFF pattern</b>A single-page app (React, Angular) should not hold OAuth tokens in JavaScript if you can avoid it. A small backend (the BFF) does the OAuth flow as a confidential client, keeps tokens server-side, and gives the browser only an HttpOnly session cookie. The IETF draft "OAuth 2.0 for Browser-Based Applications" recommends this as the most secure option. Spring Cloud Gateway with <code>TokenRelay</code> is a common BFF implementation.</div>
+
+<h2 id="basic-apikeys">Basic auth and API keys <span class="lvl l1">Basics</span></h2>
+<h3>HTTP Basic authentication</h3>
+<pre><code class="language-http">GET /actuator/prometheus HTTP/1.1
+Authorization: Basic bW9uaXRvcjpzM2NyM3Q=        # base64("monitor:s3cr3t"), NOT encrypted</code></pre>
+<p>Username and password on every request, only base64-encoded. Acceptable over TLS for simple machine-to-machine cases (a metrics scraper, an internal tool), never for end users: no logout, no MFA, the password travels constantly, and the server must run a slow password hash on every call (cache or use tokens instead).</p>
+<h3>API keys</h3>
+<ul>
+<li>A long random string identifying a <b>calling application</b> (not a user), typically in a header (<code>X-API-Key</code>) or <code>Authorization</code>. Never in the URL query (it ends up in logs and browser history).</li>
+<li>Generate with <code>SecureRandom</code> (≥ 128 bits, 256 preferred), show once, <b>store only a hash</b> (SHA-256 is fine here because the key is high-entropy random, unlike a password). Add a prefix (<code>sk_live_</code>) so secret scanners can find leaked keys.</li>
+<li>Give each key scopes, an owner, an expiry, and support rotation (two active keys at once).</li>
+<li>Good for: rate limiting and identifying B2B (business-to-business) partners, developer APIs. Weak for: anything where the key lives in a browser or mobile app (it is public there).</li>
+</ul>
+
+<h2 id="oauth-roles">OAuth 2.0: roles and big picture <span class="lvl l2">How it works</span></h2>
+<p>OAuth is a valet key. You (the resource owner) give the parking valet (the client app) a special key (the access token) that can start the car but not open the trunk (scopes), and it stops working after a while. You never hand over your real key (password).</p>
+<table>
+<tr><th>Role (RFC 6749)</th><th>Who</th><th>Example</th></tr>
+<tr><td><b>Resource owner</b></td><td>the user who owns the data</td><td>Alex</td></tr>
+<tr><td><b>Client</b></td><td>the application wanting access. <i>Confidential</i> (can keep a secret: a backend) or <i>public</i> (cannot: SPA, mobile, CLI)</td><td>the shop web app</td></tr>
+<tr><td><b>Authorization server</b> (AS)</td><td>authenticates the user, asks consent, issues tokens</td><td>Keycloak, Entra ID, Okta, Spring Authorization Server</td></tr>
+<tr><td><b>Resource server</b> (RS)</td><td>the API that accepts access tokens</td><td>orders-api (your Spring Boot service)</td></tr>
+</table>
+<p>Tokens: <b>access token</b> (short-lived, sent to APIs, audience = the API), <b>refresh token</b> (long-lived, only sent to the AS to get new access tokens), and with OIDC an <b>ID token</b> (for the client, says who logged in). Endpoints on the AS: <code>/authorize</code> (browser), <code>/token</code> (back channel), plus JWKS, introspection, revocation, userinfo.</p>
+<p><b>OAuth 2.1</b> (IETF draft <code>draft-ietf-oauth-v2-1</code>, version 17 from October 2026, still a draft) consolidates OAuth 2.0 with a decade of security fixes, mostly those in the OAuth 2.0 Security Best Current Practice (RFC 9700, January 2025):</p>
+<ul>
+<li>PKCE <b>required</b> for the authorization code flow (all clients).</li>
+<li><b>Implicit grant</b> and <b>Resource Owner Password Credentials grant</b> removed.</li>
+<li>Redirect URIs must match <b>exactly</b> (no wildcards; only the port of loopback URIs may vary).</li>
+<li>No bearer tokens in URL query strings.</li>
+<li>Refresh tokens for public clients must be sender-constrained or rotated (one-time use).</li>
+</ul>
+
+<h2 id="authcode">Authorization code flow with PKCE <span class="lvl l2">How it works</span></h2>
+<p>The browser is only used to carry a short-lived, one-time <b>code</b>; the actual tokens are fetched over a direct back-channel call. <b>PKCE</b> (Proof Key for Code Exchange, RFC 7636, "pixie") makes sure only the app that started the flow can redeem the code.</p>
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant U as User browser
+  participant C as Client app
+  participant AS as Authorization server
+  participant API as Resource server
+  C->>C: code_verifier = random 43-128 chars, code_challenge = BASE64URL(SHA256(verifier))
+  C->>U: redirect to AS /authorize
+  U->>AS: GET /authorize?response_type=code, client_id, redirect_uri, scope, state, code_challenge, method S256
+  AS->>U: login page (+ MFA, consent)
+  U->>AS: credentials
+  AS-->>U: 302 to redirect_uri?code=abc and state
+  U->>C: GET /callback?code=abc and state
+  C->>C: check state matches
+  C->>AS: POST /token (grant_type=authorization_code, code, redirect_uri, code_verifier, client auth)
+  AS->>AS: SHA256(verifier) equals stored challenge
+  AS-->>C: access_token, refresh_token, id_token, expires_in
+  C->>API: GET /orders (Authorization Bearer access_token)
+  API-->>C: 200
+</pre>
+<ul>
+<li><b><code>state</code></b>: random value bound to the user's session; prevents CSRF on the callback (an attacker logging you into <i>their</i> account). OIDC's <code>nonce</code> does the same for the ID token.</li>
+<li><b>PKCE</b> protects against <b>authorization code interception</b>: a malicious app registered for the same custom URL scheme on a phone, or a code leaked through logs/Referer, is useless without the <code>code_verifier</code>, which never left the real client. Always use method <code>S256</code>, never <code>plain</code>.</li>
+<li>Confidential clients additionally authenticate at <code>/token</code> (client secret, <code>private_key_jwt</code>, or mTLS). Public clients cannot, so PKCE is their only proof.</li>
+</ul>
+<h3>Why implicit and password grants were deprecated</h3>
+<div class="grid2">
+<div class="card"><h4>Implicit grant (<code>response_type=token</code>)</h4><p>Returned the access token directly in the redirect URL fragment. Tokens leaked via browser history, Referer headers, malicious scripts, and could be injected; no refresh tokens, no sender binding. It existed because browsers could not do cross-origin POSTs in 2012; CORS fixed that, so SPAs now use code + PKCE.</p></div>
+<div class="card"><h4>Password grant (ROPC)</h4><p>The app collects the user's username and password and sends them to the AS. That trains users to type passwords into third-party apps, exposes credentials to the client, and breaks MFA, passkeys and federated login. For your own first-party app, use code + PKCE with the AS's login page instead.</p></div>
+</div>
+
+<h2 id="other-flows">Client credentials, device code, refresh tokens <span class="lvl l2">How it works</span></h2>
+<h3>Client credentials: service to service</h3>
+<p>No user involved: the service <i>is</i> the resource owner. It authenticates as itself and gets a token.</p>
+<pre class="mermaid">
+sequenceDiagram
+  participant S as billing-service
+  participant AS as Authorization server
+  participant API as orders-api
+  S->>AS: POST /token (grant_type=client_credentials, scope=orders.read, client auth)
+  AS-->>S: access_token (sub = billing-service client, exp 5 min)
+  S->>S: cache token until shortly before exp
+  S->>API: GET /orders (Bearer token)
+  API->>API: validate iss, aud, scope
+  API-->>S: 200
+</pre>
+<p>Prefer strong client authentication over a shared secret: <code>private_key_jwt</code> (the client signs a JWT assertion with its private key, RFC 7523) or mTLS (RFC 8705). In Spring, <code>OAuth2AuthorizedClientManager</code> obtains and caches these tokens for <code>RestClient</code>/<code>WebClient</code>; see <a href="spring-security.html">Spring Security</a>.</p>
+
+<h3>Device authorization grant (RFC 8628)</h3>
+<p>For devices with no browser or keyboard: smart TVs, CLIs (<code>gcloud auth login --no-browser</code>, <code>gh auth login</code>), IoT.</p>
+<pre class="mermaid">
+sequenceDiagram
+  participant D as TV or CLI
+  participant AS as Authorization server
+  participant P as User phone browser
+  D->>AS: POST /device_authorization (client_id, scope)
+  AS-->>D: device_code, user_code WDJB-MJHT, verification_uri, interval 5
+  D->>D: show "go to example.com/device and enter WDJB-MJHT"
+  loop every 5 seconds
+    D->>AS: POST /token (device_code)
+    AS-->>D: authorization_pending
+  end
+  P->>AS: open verification_uri, log in, enter code, approve
+  D->>AS: POST /token (device_code)
+  AS-->>D: access_token, refresh_token
+</pre>
+<p>Risk: phishing ("enter this code to claim your prize"). Show clearly which device and app is asking on the approval page.</p>
+
+<h3>Refresh tokens</h3>
+<pre class="mermaid">
+sequenceDiagram
+  participant C as Client
+  participant AS as Authorization server
+  C->>AS: POST /token (grant_type=refresh_token, refresh_token=RT1)
+  AS-->>C: new access_token + RT2 (RT1 now invalid)
+  Note over C,AS: Rotation. If RT1 is ever used again, AS assumes theft and revokes the whole token family
+</pre>
+<ul>
+<li>Access tokens short (5–15 min), refresh tokens longer (hours to days), with an absolute maximum and idle timeout.</li>
+<li><b>Rotation</b> with reuse detection, or <b>sender-constraining</b> (DPoP or mTLS), is required for public clients in OAuth 2.1.</li>
+<li>Refresh tokens are only sent to the AS, never to APIs. Revoke them on logout (RFC 7009).</li>
+</ul>
+
+<h2 id="oidc">OpenID Connect, SSO and SAML <span class="lvl l2">How it works</span></h2>
+<p>OAuth answers "may this app call that API?", not "who is the user?". OIDC (OpenID Connect) is a thin identity layer on top of OAuth 2.0: add <code>scope=openid</code> to the authorization code flow and you additionally get an <b>ID token</b>.</p>
+<pre><code class="language-json">// ID token payload (a JWT signed by the IdP, meant for the CLIENT, not for APIs)
+{
+  "iss": "https://login.example.com",
+  "sub": "248289761001",          // stable user id at this issuer: use iss+sub as the key, not email
+  "aud": "shop-web",               // = the client_id
+  "exp": 1795862400, "iat": 1795858800,
+  "nonce": "n-0S6_WzA2Mj",         // must equal the nonce the client sent
+  "auth_time": 1795858790,
+  "amr": ["pwd", "otp"],           // authentication methods used
+  "acr": "urn:example:loa:2",      // assurance level
+  "email": "alex@example.com", "email_verified": true, "name": "Alex"
+}</code></pre>
+<table>
+<tr><th>Piece</th><th>What it is</th></tr>
+<tr><td><b>ID token</b></td><td>proof of authentication for the client. Validate signature, <code>iss</code>, <code>aud</code> = your client_id, <code>exp</code>, <code>nonce</code>. Do not send it to APIs as an access token.</td></tr>
+<tr><td><b>UserInfo endpoint</b></td><td>call with the access token to get more profile claims (<code>profile</code>, <code>email</code>, <code>address</code>, <code>phone</code> scopes).</td></tr>
+<tr><td><b>Discovery</b></td><td><code>{issuer}/.well-known/openid-configuration</code> lists every endpoint, <code>jwks_uri</code>, supported scopes and algorithms. Spring Boot needs only <code>issuer-uri</code> because it reads this document.</td></tr>
+<tr><td>Logout</td><td>RP-Initiated Logout (<code>end_session_endpoint</code>), Back-Channel Logout (IdP calls your app server-to-server).</td></tr>
+</table>
+<pre><code class="language-yaml"># Spring Boot: login with OIDC (client) and accept access tokens (resource server)
+spring:
+  security:
+    oauth2:
+      client:
+        registration:
+          keycloak:
+            client-id: shop-web
+            client-secret: ${OIDC_CLIENT_SECRET}
+            scope: openid,profile,email
+        provider:
+          keycloak:
+            issuer-uri: https://login.example.com/realms/shop
+      resourceserver:
+        jwt:
+          issuer-uri: https://login.example.com/realms/shop
+          audiences: orders-api</code></pre>
+
+<h3>SSO (Single Sign-On)</h3>
+<p>Log in once at the IdP, then every application trusts the IdP's session. When you open a second app, it redirects to the IdP, which sees its own session cookie and immediately redirects back with a code: no password prompt. SSO is a <i>result</i>, implemented with OIDC or SAML. Federation goes one step further: your IdP trusts another organization's IdP ("Log in with your company account").</p>
+<pre class="mermaid">
+flowchart LR
+  U[User] -->|1 visits| A1[App 1]
+  A1 -->|2 redirect| IDP[IdP: login once, sets IdP session cookie]
+  IDP -->|3 code| A1
+  U -->|4 visits| A2[App 2]
+  A2 -->|5 redirect| IDP
+  IDP -->|"6 already logged in, code immediately"| A2
+</pre>
+<h3>SAML 2.0 briefly</h3>
+<p>SAML (Security Assertion Markup Language) is the older, XML-based SSO standard (2005), still dominant in enterprise and government. The IdP sends a signed XML <b>assertion</b> to the SP (Service Provider), usually through the browser via an auto-submitted HTML form (HTTP-POST binding). Compared to OIDC: XML signatures (XML-DSig) are notoriously tricky to validate (signature-wrapping attacks; always use a maintained library), no native API/mobile story, but very mature enterprise support. Spring Security supports it as <code>saml2Login()</code>. For new systems prefer OIDC; integrate SAML when a customer's IdP requires it (often bridged through Keycloak).</p>
+
+<h2 id="models">Scopes, roles, permissions; RBAC, ABAC, ReBAC <span class="lvl l3">Deep dive</span></h2>
+<div class="grid2">
+<div class="card"><h4>Scopes</h4><p>What a <b>client app</b> is allowed to do on behalf of the user, agreed at consent time: <code>orders:read</code>. A scope limits the app; it does not give the user rights they don't have. Effective rights = user's permissions ∩ token's scopes.</p></div>
+<div class="card"><h4>Roles and permissions</h4><p>What a <b>user</b> may do. A <b>permission</b> is a fine-grained right (<code>order.refund</code>); a <b>role</b> is a named bundle of permissions (<code>SUPPORT_AGENT</code>). Code should check permissions; roles are an assignment convenience.</p></div>
+</div>
+<p>In Spring Security a JWT's <code>scope</code> claim becomes authorities <code>SCOPE_orders:read</code>; roles conventionally are <code>ROLE_ADMIN</code>. Mapping IdP-specific role claims (e.g. Keycloak's <code>realm_access.roles</code>) needs a custom converter (see <a href="spring-security.html">Spring Security</a>).</p>
+<table>
+<tr><th>Model</th><th>Decision based on</th><th>Example rule</th><th>Strengths / weaknesses</th></tr>
+<tr><td><b>RBAC</b> (Role-Based Access Control)</td><td>user's roles</td><td>"ADMIN may delete products"</td><td>simple, auditable; "role explosion" when rules depend on context</td></tr>
+<tr><td><b>ABAC</b> (Attribute-Based Access Control)</td><td>attributes of user, resource, action, environment</td><td>"a manager may approve expenses under 5,000 EUR in their own department during business hours"</td><td>very expressive; policies harder to reason about and audit. Tools: OPA (Open Policy Agent) with Rego, AWS Cedar, XACML</td></tr>
+<tr><td><b>ReBAC</b> (Relationship-Based Access Control)</td><td>relationships in a graph</td><td>"may edit a document if editor of it, or member of a team that owns its parent folder"</td><td>natural for sharing (Google Drive, GitHub); needs a dedicated service. Google Zanzibar paper; OpenFGA, SpiceDB</td></tr>
+</table>
+<pre class="mermaid">
+flowchart LR
+  U1[alex] -->|member| T[team: payments]
+  T -->|owner| F[folder: Q4]
+  F -->|parent| D[doc: budget.xlsx]
+  U2[sam] -->|viewer| D
+  Q{"can alex edit budget.xlsx?"} -.->|"alex member of team, team owns parent folder: yes"| D
+</pre>
+<div class="callout"><b class="t">Where to enforce</b>Coarse checks (is the token valid, does it have <code>orders:read</code>) fit the API gateway or a filter. Fine-grained checks (<b>is this order yours?</b>) must happen in the service that owns the data, because only it knows who owns order 42. Centralize the <i>policy</i> (a policy engine or a well-tested authorization service class), not necessarily the enforcement point.</div>
+
+<h2 id="microservices">Service-to-service auth and token propagation <span class="lvl l3">Deep dive</span></h2>
+<p>Inside a microservice system, two questions travel with each call: <b>which service is calling</b> (workload identity) and <b>on behalf of which user</b> (user context). Mixing them up leads either to services that trust anything inside the network, or to user tokens with god-like audiences forwarded everywhere.</p>
+<h3>Workload identity options</h3>
+<table>
+<tr><th>Mechanism</th><th>How</th><th>Notes</th></tr>
+<tr><td>Client credentials</td><td>each service has an OAuth client and gets tokens from the AS</td><td>portable, works across clouds; the secret must be managed (prefer private_key_jwt)</td></tr>
+<tr><td>mTLS</td><td>each service has a certificate; identity = SAN (often a SPIFFE ID)</td><td>usually via a service mesh; see <a href="net-http-tls.html#mtls">mTLS</a></td></tr>
+<tr><td>Cloud workload identity</td><td>the platform injects short-lived credentials tied to the pod's Kubernetes service account (GKE Workload Identity Federation, AWS IRSA / Pod Identity, Azure Workload Identity)</td><td>no secrets to store or rotate; ideal for calling cloud APIs. See <a href="gcp.html">GCP</a></td></tr>
+<tr><td>Signed service tokens</td><td>Kubernetes projected service account tokens (JWTs with an audience)</td><td>can be exchanged at an AS (workload identity federation)</td></tr>
+</table>
+
+<h3>Propagating the user</h3>
+<pre class="mermaid">
+sequenceDiagram
+  participant B as Browser (session cookie)
+  participant G as API gateway / BFF
+  participant O as orders-service
+  participant AS as Authorization server
+  participant P as payments-service
+  B->>G: GET /checkout (cookie)
+  G->>G: look up session, get user access token (aud orders)
+  G->>O: Bearer token aud=orders
+  O->>O: validate, authorize user for order
+  O->>AS: token exchange (subject_token = user token, audience=payments)
+  AS-->>O: new token aud=payments, sub=user, act=orders-service, narrower scope
+  O->>P: Bearer exchanged token
+  P->>P: validate aud=payments, sees user AND calling service
+</pre>
+<ul>
+<li><b>Pass-through</b> (forward the incoming user token): simple, but the token needs every downstream audience, and a compromised service can replay it anywhere. OK within one trust domain with a shared audience.</li>
+<li><b>Token exchange</b> (RFC 8693): trade the incoming token for one scoped to the next service, optionally with an <code>act</code> (actor) claim recording the delegation chain. Least privilege per hop.</li>
+<li><b>Internal token / phantom token</b>: the gateway turns an external opaque token into a short-lived internal JWT; services trust only the internal issuer.</li>
+<li>Never pass identity in a plain header like <code>X-User-Id</code> unless the network guarantees only the gateway can set it (mTLS-protected mesh, header stripped at the edge). Otherwise anyone who reaches the service is anyone they claim to be.</li>
+<li>For asynchronous messages (Kafka, RabbitMQ), tokens usually expire before the consumer runs; put the user ID in the message, authenticate the <i>producer</i> (broker ACLs, mTLS/SASL), and authorize in the consumer. See <a href="arch-messaging.html">Messaging</a>.</li>
+</ul>
+
+<h3>API gateway authentication</h3>
+<pre class="mermaid">
+flowchart LR
+  C[Clients] --> GW["API gateway: TLS, token validation, rate limit, scope check, strip spoofable headers"]
+  GW --> S1[orders]
+  GW --> S2[payments]
+  GW --> S3[catalog]
+  S1 -.->|"still validates token + object ownership"| S1
+</pre>
+<p>The gateway is the place for coarse, uniform checks (valid token, known client, quota, required scope per route). It is <b>defence in depth, not a replacement</b>: services must still validate tokens (zero trust: a pod might be reached from elsewhere inside the cluster) and do object-level authorization. See <a href="arch-microservices.html">Microservices</a> and <a href="api-design.html">API design</a>.</p>
+
+<h3>Sender-constrained tokens</h3>
+<p>A plain bearer token is like cash: whoever holds it can spend it. Sender-constrained tokens are bound to a key the client holds:</p>
+<ul>
+<li><b>mTLS-bound</b> (RFC 8705): the token contains <code>cnf.x5t#S256</code>, the hash of the client certificate; the API checks the TLS client cert matches.</li>
+<li><b>DPoP</b> (Demonstrating Proof of Possession, RFC 9449): the client signs a small JWT per request (<code>DPoP</code> header with method, URL, timestamp); the token contains <code>cnf.jkt</code>, the thumbprint of that public key. Works for SPAs and mobile apps without client certificates. Spring Security supports DPoP-bound access tokens on the resource server since 6.5.</li>
+</ul>
+
+<h2 id="mfa">MFA, passkeys and WebAuthn <span class="lvl l3">Deep dive</span></h2>
+<p><b>MFA</b> (Multi-Factor Authentication) combines factors of different kinds. Not all second factors are equal:</p>
+<table>
+<tr><th>Method</th><th>Phishing-resistant?</th><th>Notes</th></tr>
+<tr><td>SMS one-time code</td><td>no</td><td>SIM swapping, interception; better than nothing</td></tr>
+<tr><td>TOTP (Time-based One-Time Password, RFC 6238) app</td><td>no</td><td>code can be typed into a fake site and relayed in real time</td></tr>
+<tr><td>Push approval</td><td>no</td><td>"MFA fatigue" spam; number matching helps</td></tr>
+<tr><td><b>Passkeys / FIDO2 security keys</b> (WebAuthn)</td><td><b>yes</b></td><td>the browser binds the signature to the real origin, so a look-alike domain gets nothing usable</td></tr>
+</table>
+<p><b>WebAuthn</b> (W3C Web Authentication API) + <b>CTAP</b> (Client to Authenticator Protocol) form <b>FIDO2</b>. A <b>passkey</b> is a WebAuthn credential: a key pair created per site, private key kept in the device's secure hardware or synced by the platform (iCloud Keychain, Google Password Manager, password managers), unlocked with fingerprint, face or PIN.</p>
+<pre class="mermaid">
+sequenceDiagram
+  participant U as User + authenticator
+  participant B as Browser
+  participant S as Server (relying party)
+  Note over U,S: Registration (once)
+  S->>B: challenge, rp id example.com, user id
+  B->>U: create key pair for example.com (biometric or PIN)
+  U-->>B: public key + credential id + attestation
+  B->>S: store public key for user
+  Note over U,S: Login
+  S->>B: new random challenge
+  B->>U: sign challenge + origin (only if origin matches rp id)
+  U-->>B: assertion signature
+  B->>S: assertion
+  S->>S: verify with stored public key, check challenge, origin, sign counter
+</pre>
+<p>No shared secret is stored on the server (a database leak reveals only public keys), nothing to phish, nothing to reuse across sites. Spring Security 6.4+ supports passkeys (<code>http.webAuthn(...)</code>). Keep account recovery as strong as login, or attackers will attack recovery instead.</p>
+
+<h2 id="vulns">Common vulnerabilities and mitigations <span class="lvl l3">Deep dive</span></h2>
+<p>Broken Access Control is number one in the OWASP (Open Worldwide Application Security Project) Top 10. Most of these bugs are not exotic crypto failures but a missing check.</p>
+<h3>CSRF (Cross-Site Request Forgery)</h3>
+<pre class="mermaid">
+sequenceDiagram
+  participant V as Victim browser (logged in to bank)
+  participant E as evil.example
+  participant Bk as bank.example
+  V->>E: visits page
+  E-->>V: hidden form auto-submits POST bank.example/transfer
+  V->>Bk: POST /transfer (browser attaches bank session cookie)
+  Bk-->>V: 200 transfer done, unless CSRF protection
+</pre>
+<p>The browser attaches cookies to requests to a site no matter which site triggered them. Mitigations: <b>SameSite=Lax/Strict</b> cookies, a <b>synchronizer CSRF token</b> (random value in the form or a header that evil.example cannot read), checking <code>Origin</code>/<code>Sec-Fetch-Site</code> headers, never changing state on GET. Spring Security enables CSRF protection by default for session-based apps; stateless APIs using only bearer headers can disable it.</p>
+<h3>XSS stealing tokens</h3>
+<p>If an attacker can run JavaScript on your origin (unescaped user input, vulnerable npm package), it can read <code>localStorage</code>, in-memory tokens, and make requests as the user. Mitigations: output encoding (template engines escape by default), <b>CSP</b> (Content Security Policy) without <code>unsafe-inline</code>, HttpOnly cookies (script can't read them, although it can still <i>use</i> the session while the page is open), keeping tokens out of the browser (BFF), short-lived and sender-constrained tokens.</p>
+<h3>Session fixation</h3>
+<p>The attacker gets a session ID, plants it in the victim's browser (link, subdomain cookie), the victim logs in, and the attacker's ID is now authenticated. Mitigation: <b>issue a new session ID at login</b> (Spring Security does this by default with <code>changeSessionId</code>) and at every privilege change, use <code>__Host-</code> cookies, never accept session IDs from URLs.</p>
+<h3>IDOR (Insecure Direct Object Reference) and broken access control</h3>
+<div class="grid2">
+<div class="card"><h4>Vulnerable</h4><pre><code class="language-java">@GetMapping("/orders/{id}")
+OrderDto get(@PathVariable long id) {
+    return repo.findById(id).map(OrderDto::of)
+               .orElseThrow();   // any logged-in user reads ANY order
+}</code></pre></div>
+<div class="card"><h4>Fixed</h4><pre><code class="language-java">@GetMapping("/orders/{id}")
+OrderDto get(@PathVariable long id, @AuthenticationPrincipal Jwt jwt) {
+    return repo.findByIdAndCustomerId(id, jwt.getSubject())
+               .map(OrderDto::of)
+               .orElseThrow(NotFoundException::new); // 404, not 403
+}</code></pre></div>
+</div>
+<p>Random UUIDs instead of sequential IDs make guessing harder but are <b>not</b> authorization. Other broken access control forms: missing checks on "admin" endpoints that are merely hidden in the UI, trusting a <code>role</code> field in the request body (mass assignment), privilege escalation via PATCH of <code>isAdmin</code>, path traversal, CORS allowing any origin with credentials, and forgetting method-level rules on a new endpoint (deny by default).</p>
+<h3>Token and OAuth specific</h3>
+<table>
+<tr><th>Attack</th><th>Mitigation</th></tr>
+<tr><td>Open redirect / redirect URI manipulation steals codes</td><td>exact redirect URI matching, PKCE</td></tr>
+<tr><td>Token for service A replayed against service B</td><td>validate <code>aud</code></td></tr>
+<tr><td>ID token used as access token</td><td>check <code>typ</code>/<code>aud</code>; APIs accept only access tokens</td></tr>
+<tr><td>Forged JWTs (<code>alg: none</code>, confusion)</td><td>algorithm allow-list (see <a href="net-crypto-tokens.html#jose">JOSE</a>)</td></tr>
+<tr><td>Credential stuffing, brute force</td><td>rate limiting, breached-password checks, MFA, passkeys</td></tr>
+<tr><td>Long-lived leaked tokens</td><td>short access tokens, refresh rotation, revocation, sender constraints</td></tr>
+<tr><td>Login CSRF on OAuth callback</td><td><code>state</code> and <code>nonce</code></td></tr>
+</table>
+
+<h2 id="interview">Interview questions <span class="lvl l3">Deep dive</span></h2>
+<details class="qa"><summary><span class="qn">Q1</span>OAuth 2.0 vs OpenID Connect?</summary><div class="ans">OAuth 2.0 is an authorization framework: a client obtains an access token to call an API on behalf of a user. It does not define how to learn who the user is. OIDC adds authentication on top: the <code>openid</code> scope, the ID token (a signed JWT about the login), the UserInfo endpoint, and discovery.</div></details>
+<details class="qa"><summary><span class="qn">Q2</span>Walk through authorization code + PKCE. What does PKCE protect against?</summary><div class="ans">Client creates a verifier and sends its SHA-256 challenge with the /authorize redirect; user logs in; AS redirects back with a code; client redeems code + verifier at /token over the back channel. PKCE stops a stolen or intercepted code from being redeemed by anyone except the instance that started the flow; it also prevents code injection.</div></details>
+<details class="qa"><summary><span class="qn">Q3</span>Which grant for which client?</summary><div class="ans">Any app with a user (web backend, SPA via BFF, mobile, desktop): authorization code + PKCE. Service-to-service without a user: client credentials (or workload identity/mTLS). Input-constrained devices and CLIs: device code. Renewal: refresh token. Never implicit or password grant.</div></details>
+<details class="qa"><summary><span class="qn">Q4</span>Where should a SPA keep its tokens?</summary><div class="ans">Ideally nowhere: use a BFF that holds tokens server-side and gives the browser an HttpOnly, Secure, SameSite session cookie. If tokens must live in the browser, keep them in memory (not localStorage), short-lived, with refresh token rotation or DPoP, and a strict CSP.</div></details>
+<details class="qa"><summary><span class="qn">Q5</span>Scopes vs roles?</summary><div class="ans">Scopes restrict what a client application may do with the user's delegated authority (consented per app). Roles and permissions describe what the user may do at all. The effective permission is the intersection; a scope never grants the user something their role does not.</div></details>
+<details class="qa"><summary><span class="qn">Q6</span>RBAC vs ABAC vs ReBAC?</summary><div class="ans">RBAC: rights via roles, simple. ABAC: policies over attributes of user, resource, action and context, expressive (OPA, Cedar). ReBAC: rights derived from relationships in a graph (owner, member, parent folder), ideal for sharing models (Zanzibar, OpenFGA). Real systems combine them: roles for coarse access, ownership/relationships for objects.</div></details>
+<details class="qa"><summary><span class="qn">Q7</span>How do microservices pass the user's identity downstream securely?</summary><div class="ans">Validate the token at every service. Either forward the user token within one trust domain, or better use token exchange (RFC 8693) for a downstream-audience token with narrower scope and an actor claim. Authenticate the calling service too (mTLS, client credentials, workload identity). Never trust bare identity headers unless only the gateway can set them.</div></details>
+<details class="qa"><summary><span class="qn">Q8</span>What is CSRF and why are bearer-token APIs not affected?</summary><div class="ans">The browser automatically attaches cookies to cross-site requests, so another site can trigger authenticated state changes. Bearer tokens in the Authorization header are only added by your own JavaScript, so a foreign site cannot make the browser send them. Cookie-based apps need SameSite cookies and CSRF tokens.</div></details>
+<details class="qa"><summary><span class="qn">Q9</span>What is IDOR and how do you prevent it in Spring?</summary><div class="ans">Accessing another user's object by changing an ID. Always scope queries by the authenticated principal (<code>findByIdAndOwnerId</code>) or check ownership via <code>@PreAuthorize</code> with a bean method / <code>@PostAuthorize</code>; deny by default; test it with a second user in integration tests.</div></details>
+<details class="qa"><summary><span class="qn">Q10</span>Why are passkeys phishing-resistant while TOTP is not?</summary><div class="ans">A TOTP code is just a number the user can type into a fake site that relays it. A WebAuthn signature covers the challenge and the origin, and the authenticator only uses the credential for the registered relying party ID, so a look-alike domain cannot obtain a valid assertion. The server stores only public keys.</div></details>
+<details class="qa"><summary><span class="qn">Q11</span>JWT vs session: how do you log a user out with JWTs?</summary><div class="ans">You can't make an issued JWT invalid without state. Use short-lived access tokens, revoke the refresh token at the AS, optionally keep a deny-list of <code>jti</code> or a per-user "tokens issued after" timestamp, and end the IdP session (RP-initiated or back-channel logout).</div></details>
+
+<h2 id="sources">Sources and further reading</h2>
+<ul class="sources">
+<li><a href="https://www.rfc-editor.org/rfc/rfc6749">RFC 6749: The OAuth 2.0 Authorization Framework</a></li>
+<li><a href="https://datatracker.ietf.org/doc/html/draft-ietf-oauth-v2-1">The OAuth 2.1 Authorization Framework (draft-ietf-oauth-v2-1-17, Oct 2026)</a></li>
+<li><a href="https://www.rfc-editor.org/rfc/rfc9700">RFC 9700: OAuth 2.0 Security Best Current Practice</a></li>
+<li><a href="https://www.rfc-editor.org/rfc/rfc7636">RFC 7636: PKCE</a>, <a href="https://www.rfc-editor.org/rfc/rfc8628">RFC 8628: Device Authorization Grant</a>, <a href="https://www.rfc-editor.org/rfc/rfc8693">RFC 8693: Token Exchange</a>, <a href="https://www.rfc-editor.org/rfc/rfc9449">RFC 9449: DPoP</a>, <a href="https://www.rfc-editor.org/rfc/rfc8705">RFC 8705: OAuth mTLS</a>, <a href="https://www.rfc-editor.org/rfc/rfc7662">RFC 7662: Token Introspection</a></li>
+<li><a href="https://openid.net/specs/openid-connect-core-1_0.html">OpenID Connect Core 1.0</a>, <a href="https://openid.net/specs/openid-connect-discovery-1_0.html">OpenID Connect Discovery 1.0</a></li>
+<li><a href="https://datatracker.ietf.org/doc/draft-ietf-oauth-browser-based-apps/">IETF draft: OAuth 2.0 for Browser-Based Applications</a></li>
+<li><a href="https://www.w3.org/TR/webauthn-3/">W3C Web Authentication Level 3</a>, <a href="https://fidoalliance.org/passkeys/">FIDO Alliance: Passkeys</a></li>
+<li><a href="https://owasp.org/Top10/A01_2021-Broken_Access_Control/">OWASP Top 10: Broken Access Control</a>, <a href="https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html">CSRF Prevention Cheat Sheet</a>, <a href="https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html">Session Management Cheat Sheet</a>, <a href="https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html">Authorization Cheat Sheet</a>, <a href="https://cheatsheetseries.owasp.org/cheatsheets/OAuth2_Cheat_Sheet.html">OAuth 2.0 Cheat Sheet</a></li>
+<li><a href="https://docs.spring.io/spring-security/reference/">Spring Security reference</a></li>
+<li><a href="https://cloud.google.com/kubernetes-engine/docs/concepts/workload-identity">GKE Workload Identity Federation</a></li>
+<li><a href="https://www.baeldung.com/spring-security-oauth-auth-server">Baeldung: Spring Security OAuth Authorization Server</a></li>
+</ul>
+</main>
+</body>
+</html>

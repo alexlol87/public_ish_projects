@@ -211,7 +211,7 @@ Content-Type: application/problem+json
 <tr><td><code>instance</code></td><td>URI for this specific occurrence.</td></tr>
 <tr><td>extensions</td><td>Any extra members (<code>errors</code>, <code>traceId</code>, <code>balance</code>...). RFC 9457 shows a validation-errors example using JSON Pointer to the bad field.</td></tr>
 </table>
-<p>Spring has built-in support since Framework 6: <code>ProblemDetail</code>, <code>ErrorResponse</code>, <code>ErrorResponseException</code> and <code>ResponseEntityExceptionHandler</code>. In Boot, set <code>spring.mvc.problemdetails.enabled=true</code> so Spring's own exceptions (404, 405, validation) are rendered as Problem Details.</p>
+<p>Spring has built-in support since Framework 6: <code>ProblemDetail</code>, <code>ErrorResponse</code>, <code>ErrorResponseException</code> and <code>ResponseEntityExceptionHandler</code>. In Boot, set <code>spring.mvc.problemdetails.enabled=true</code> (WebFlux: <code>spring.webflux.problemdetails.enabled</code>; both default to <code>false</code>) so Spring's own exceptions (404, 405, validation) are rendered as Problem Details.</p>
 <pre><code class="language-java">@RestControllerAdvice
 class ApiExceptionHandler extends ResponseEntityExceptionHandler {
 
@@ -307,7 +307,7 @@ class AccountController {
     AccountV2 getV2(@PathVariable String id) { ... }
 }</code></pre>
 <p>Spring Boot 4 offers the same via properties: <code>spring.mvc.apiversion.use.header=API-Version</code>, <code>spring.mvc.apiversion.supported=1.0,1.1,2.0</code>, <code>spring.mvc.apiversion.default=1.0</code>.</p>
-<p>Unsupported versions are rejected with a <code>400</code>. A <b>deprecation handler</b> (<code>StandardApiVersionDeprecationHandler</code>) can add the <code>Deprecation</code> (RFC 9745), <code>Sunset</code> (RFC 8594) and <code>Link</code> headers for old versions, so clients get warned before you remove them. On the client side:</p>
+<p>Unsupported versions (<code>InvalidApiVersionException</code>) are rejected with <code>400</code>; so is a missing version, because once versioning is on a version is required unless you set a default or make it optional. A <b>deprecation handler</b> (<code>StandardApiVersionDeprecationHandler</code>) can add the <code>Deprecation</code> (RFC 9745), <code>Sunset</code> (RFC 8594) and <code>Link</code> headers for old versions, so clients get warned before you remove them. On the client side:</p>
 <pre><code class="language-java">RestClient client = RestClient.builder()
         .baseUrl("https://accounts.internal")
         .apiVersionInserter(ApiVersionInserter.useHeader("API-Version"))
@@ -343,7 +343,7 @@ the version must be a URI variable such as <code>/api/{version}/...</code>; Spri
 <p>Lifecycle of a breaking change: ship v2 next to v1, mark v1 deprecated (headers + docs), watch v1 traffic per client, contact stragglers, and after the sunset date return <code>410 Gone</code>.</p>
 
 <h2 id="idempotency">Idempotency keys <span class="lvl l2">How it works</span></h2>
-<p>Scenario: the client POSTs a payment, the network times out. Did it go through? If the client retries, the customer may pay twice. An <b>idempotency key</b> is like a numbered ticket: the client generates a unique key per logical operation and sends it on every retry; the server remembers the result for that key and replays it instead of doing the work again. Stripe made this popular; an IETF draft standardises the <code>Idempotency-Key</code> header.</p>
+<p>Scenario: the client POSTs a payment, the network times out. Did it go through? If the client retries, the customer may pay twice. An <b>idempotency key</b> is like a numbered ticket: the client generates a unique key per logical operation and sends it on every retry; the server remembers the result for that key and replays it instead of doing the work again. Stripe made this popular; the IETF httpapi working group is standardising the <code>Idempotency-Key</code> header (still an Internet-Draft, revision -09 as of Nov 2026, not yet an RFC).</p>
 <pre class="mermaid">
 sequenceDiagram
   participant C as Client
@@ -528,7 +528,7 @@ Content-Type: application/problem+json
 <tr><th>Header</th><th>Status</th></tr>
 <tr><td><code>Retry-After</code></td><td>Standard (RFC 9110): seconds or HTTP date. Use on 429 and 503.</td></tr>
 <tr><td><code>X-RateLimit-Limit</code> / <code>-Remaining</code> / <code>-Reset</code></td><td>De-facto convention (GitHub and others), not standardised.</td></tr>
-<tr><td><code>RateLimit-Policy</code> / <code>RateLimit</code></td><td>IETF httpapi working-group draft ("RateLimit header fields for HTTP"), still a draft; syntax changed between revisions, so check before adopting.</td></tr>
+<tr><td><code>RateLimit-Policy</code> / <code>RateLimit</code></td><td>IETF httpapi working-group draft ("RateLimit header fields for HTTP", revision -12 as of Nov 2026, not yet an RFC; also defines <code>RateLimit-Partition</code>). The syntax changed between revisions, so check the current one before adopting.</td></tr>
 </table>
 <p>Implement limits at the gateway (Spring Cloud Gateway <code>RequestRateLimiter</code> with Redis, Kong, Apigee) or in-app with Bucket4j / Resilience4j <code>RateLimiter</code>. Algorithms (token bucket, sliding window) are on <a href="resilience.html">resilience.html</a> and <a href="redis.html">redis.html</a>.</p>
 
@@ -554,16 +554,18 @@ sequenceDiagram
 <pre><code class="language-java">// Receiver side: verify the signature (Java standard library only)
 static boolean verify(String secret, String id, String ts, byte[] body, String sigHeader) throws Exception {
     Mac mac = Mac.getInstance("HmacSHA256");
-    mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+    // Standard Webhooks secrets look like "whsec_&lt;base64&gt;": the key is the base64-decoded part after the prefix
+    byte[] key = Base64.getDecoder().decode(secret.replaceFirst("^whsec_", ""));
+    mac.init(new SecretKeySpec(key, "HmacSHA256"));
     mac.update((id + "." + ts + ".").getBytes(StandardCharsets.UTF_8));
     byte[] expected = mac.doFinal(body);
-    byte[] given = Base64.getDecoder().decode(sigHeader.replaceFirst("^v1,", ""));
+    byte[] given = Base64.getDecoder().decode(sigHeader.replaceFirst("^v1,", "")); // header may hold several space-separated sigs: check each
     return MessageDigest.isEqual(expected, given);    // constant-time compare
 }</code></pre>
 
 <h2 id="grpc">gRPC <span class="lvl l3">Deep dive</span></h2>
 <p><b>gRPC</b> (a Google-originated RPC, Remote Procedure Call, framework, now a CNCF project) feels like calling a method on a local object, but the object lives in another service. You describe services in <b>Protocol Buffers</b> (protobuf, a compact binary format), generate code for both sides, and talk over <b>HTTP/2</b> (one connection, many parallel streams, binary framing, header compression).</p>
-<pre><code class="language-protobuf">syntax = "proto3";
+<pre><code class="language-plaintext">syntax = "proto3";
 package orders.v1;
 option java_multiple_files = true;
 option java_package = "com.example.orders.v1";

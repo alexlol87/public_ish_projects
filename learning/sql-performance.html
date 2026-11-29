@@ -357,7 +357,9 @@ REFRESH MATERIALIZED VIEW CONCURRENTLY daily_revenue;  -- readers are not blocke
 <p>Opening a database connection takes a TCP (Transmission Control Protocol) handshake, TLS (Transport Layer Security), authentication, and in PostgreSQL a whole new server process. A pool keeps a few connections open and lends them out per transaction, like a taxi rank instead of buying a car for every trip.</p>
 <pre class="mermaid">flowchart LR
   subgraph App["Spring Boot app (200 request threads)"]
-    T1["thread"] & T2["thread"] & T3["thread ..."]
+    T1["thread"]
+    T2["thread"]
+    T3["thread ..."]
   end
   T1 --> H["HikariCP pool<br/>10 connections"]
   T2 --> H

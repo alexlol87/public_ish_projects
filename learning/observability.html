@@ -157,7 +157,7 @@ class OrderService {
 <pre><code class="language-yaml">logging:
   structured:
     format:
-      console: ecs        # ecs (Elastic Common Schema), gelf (Graylog), or logstash
+      console: ecs        # ecs (Elastic Common Schema), gelf (Graylog Extended Log Format, since 3.5), or logstash
     ecs:
       service:
         name: order-service
@@ -587,7 +587,7 @@ management:
         url: http://otel-collector:4318/v1/metrics
         step: 30s</code></pre>
 <p>Log export over OTLP needs one more piece, because Boot configures the SDK but does not install a log appender: add <code>io.opentelemetry.instrumentation:opentelemetry-logback-appender-1.0</code> (alpha versioned), declare <code>OpenTelemetryAppender</code> in <code>logback-spring.xml</code>, and call <code>OpenTelemetryAppender.install(openTelemetry)</code> from a bean at startup. Many teams skip this and keep "JSON to stdout + node agent".</p>
-<p>In <b>Boot 3.x</b> the equivalent is <code>micrometer-tracing-bridge-otel</code> + <code>opentelemetry-exporter-otlp</code> by hand, with properties under <code>management.otlp.tracing.endpoint</code>. Boot 4 also offers <code>spring-boot-starter-zipkin</code> for Brave + Zipkin.</p>
+<p>In <b>Boot 3.x</b> the equivalent is <code>micrometer-tracing-bridge-otel</code> + <code>opentelemetry-exporter-otlp</code> by hand, with properties under <code>management.otlp.tracing.*</code> (e.g. <code>management.otlp.tracing.endpoint</code>; logs: <code>management.otlp.logging.endpoint</code>). Boot 4 moved these to <code>management.opentelemetry.tracing.export.otlp.*</code> and <code>management.opentelemetry.logging.export.otlp.*</code>; the metrics properties stay under <code>management.otlp.metrics.export.*</code>. Boot 4 also offers <code>spring-boot-starter-zipkin</code> for Brave + Zipkin.</p>
 <div class="callout"><b class="t">Environment variables still work</b><code>OTEL_SERVICE_NAME</code> and <code>OTEL_RESOURCE_ATTRIBUTES</code> are merged with Boot's resource attributes (the property wins). If you define your own <code>OpenTelemetry</code> bean, Boot's auto-configuration backs off entirely.</div>
 
 <h3>Java agent vs SDK vs starter</h3>
@@ -613,7 +613,7 @@ management:
 </pre>
 <pre><code class="language-yaml">spring:
   reactor:
-    context-propagation: auto   # restore ThreadLocals (MDC, span) in every operator; off by default</code></pre>
+    context-propagation: auto   # restore ThreadLocals (MDC, span) in every operator; default is "limited" (only tap/handle)</code></pre>
 <pre><code class="language-java">// Executors and @Async: copy context into the task
 @Bean
 ContextPropagatingTaskDecorator contextPropagatingTaskDecorator() {
@@ -704,7 +704,7 @@ jfr summary app.jfr</code></pre>
 <h2 id="sources">Sources and further reading</h2>
 <ul class="sources">
 <li><a href="https://docs.spring.io/spring-boot/4.0/reference/actuator/observability.html">Spring Boot 4.0 reference: Observability</a></li>
-<li><a href="https://docs.spring.io/spring-boot/4.2/reference/actuator/tracing.html">Spring Boot reference: Tracing</a></li>
+<li><a href="https://docs.spring.io/spring-boot/reference/actuator/tracing.html">Spring Boot reference: Tracing</a></li>
 <li><a href="https://docs.spring.io/spring-boot/reference/actuator/endpoints.html">Spring Boot reference: Actuator endpoints and health</a></li>
 <li><a href="https://docs.spring.io/spring-boot/reference/features/logging.html">Spring Boot reference: Logging (structured logging)</a></li>
 <li><a href="https://spring.io/blog/2025/11/18/opentelemetry-with-spring-boot/">spring.io blog: OpenTelemetry with Spring Boot (Nov 2025)</a></li>

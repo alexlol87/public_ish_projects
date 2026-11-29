@@ -1,0 +1,507 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PostgreSQL in depth</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"></script>
+<script src="assets/site.js"></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs></svg>
+<main>
+<h1>PostgreSQL in depth</h1>
+<p class="lead">What happens inside PostgreSQL (processes, memory, WAL, MVCC and VACUUM), the features that make it more than "just SQL" (JSONB, arrays, partitioning, extensions, full-text search), how to run it (tuning, PgBouncer, backups), what changed in versions 17, 18 and 19, and how to use it from Spring. Examples use the shop schema from <a href="sql-basics.html#schema">SQL basics</a>.</p>
+<div class="tldr"><b>In 30 seconds</b><ul>
+<li>One OS process per connection, all sharing a memory area called shared buffers. That is why connections are expensive and pools (HikariCP, PgBouncer) matter.</li>
+<li>Every change is first written to the WAL (Write-Ahead Log). The WAL gives crash safety, replication and point-in-time recovery.</li>
+<li>An UPDATE writes a new row version instead of overwriting (MVCC, Multi-Version Concurrency Control). Readers never block writers, but old versions pile up and VACUUM must clean them.</li>
+<li>Beyond plain tables: JSONB with GIN indexes, arrays, generated and identity columns, declarative partitioning, and extensions like pg_stat_statements and pgvector.</li>
+<li>Version 18 (Sep 2025) brought asynchronous I/O, <code>uuidv7()</code>, virtual generated columns and B-tree skip scan; version 19 (Nov 2026) adds <code>REPACK</code> and parallel autovacuum.</li>
+</ul></div>
+<p>Related: <a href="sql-performance.html">indexes and EXPLAIN</a>, <a href="jpa-hibernate.html">JPA and Hibernate</a>, interview answers on Oracle vs PostgreSQL in <a href="q-nosql-sql.html#q77">Q77</a>.</p>
+
+<h2 id="arch">Architecture <span class="lvl l1">Basics</span></h2>
+<p>PostgreSQL is a family of cooperating processes around a shared memory area. A front door (the postmaster) greets each new connection and hands it a dedicated worker process; helpers in the background write data to disk and clean up.</p>
+<pre class="mermaid">flowchart LR
+  C1["client (JDBC)"] --> PM["postmaster<br/>listens on 5432,<br/>forks backends"]
+  PM -.->|fork| B1["backend<br/>process 1"]
+  PM -.->|fork| B2["backend<br/>process 2"]
+  C1 --- B1
+  subgraph SHM["shared memory"]
+    SB["shared buffers<br/>(cached 8 KB pages)"]
+    WB["WAL buffers"]
+  end
+  B1 --> SB
+  B2 --> SB
+  B1 --> WB
+  WB --> WW["WAL writer"] --> WAL[("pg_wal files")]
+  SB --> BG["background writer<br/>+ checkpointer"] --> DF[("data files")]
+  AV["autovacuum launcher<br/>+ workers"] --> SB
+  WAL --> WS["WAL sender"] --> R["replica"]
+</pre>
+<table>
+<tr><th>Process / area</th><th>Job</th></tr>
+<tr><td><b>postmaster</b></td><td>the parent process: listens for connections, forks a backend for each, restarts children after crashes</td></tr>
+<tr><td><b>backend</b></td><td>one per client connection. Parses, plans and executes that client's queries. Has private memory (<code>work_mem</code> for sorts and hashes)</td></tr>
+<tr><td><b>shared buffers</b></td><td>cache of 8 KB data pages shared by all backends. Changed ("dirty") pages are written to disk later, not at commit</td></tr>
+<tr><td><b>WAL writer</b></td><td>flushes WAL buffers to the WAL files on disk</td></tr>
+<tr><td><b>checkpointer</b></td><td>periodically writes all dirty pages and marks a checkpoint: crash recovery only needs to replay WAL from there</td></tr>
+<tr><td><b>background writer</b></td><td>trickles dirty pages to disk so backends rarely have to write themselves</td></tr>
+<tr><td><b>autovacuum</b></td><td>launcher plus workers that run VACUUM and ANALYZE on tables that changed enough</td></tr>
+<tr><td><b>WAL sender / receiver</b></td><td>stream WAL to replicas</td></tr>
+<tr><td><b>I/O workers</b> (PG 18+)</td><td>perform asynchronous reads when <code>io_method = worker</code> (the default)</td></tr>
+</table>
+<div class="callout warn"><b class="t">Process per connection</b>Each connection is a full OS process with a few MB of memory and its own caches. Hundreds are fine, thousands are not. Keep app pools small (<a href="sql-performance.html#pool">HikariCP sizing</a>) and use <a href="#pgbouncer">PgBouncer</a> when many app instances connect.</div>
+<p>Vocabulary: a <b>cluster</b> is one server instance with one data directory (<code>PGDATA</code>), holding several <b>databases</b>; each database has <b>schemas</b> (namespaces, default <code>public</code>) holding tables. A table's rows live in the <b>heap</b>, a file of 8 KB pages.</p>
+
+<h2 id="types">Types you should know <span class="lvl l1">Basics</span></h2>
+<p>PostgreSQL has a rich type system. Picking the right type is the cheapest constraint you get. General advice is in <a href="sql-basics.html#types">choosing data types</a>; here are the PostgreSQL-specific ones.</p>
+<h3>Identity columns and sequences</h3>
+<pre><code class="language-sql">CREATE TABLE customers (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,   -- SQL standard, PG 10+
+  ...
+);
+-- ALWAYS rejects manual ids (use OVERRIDING SYSTEM VALUE to force);
+-- BY DEFAULT allows them. Prefer identity over the old serial/bigserial.
+
+CREATE SEQUENCE order_no_seq START 1000 INCREMENT 50;    -- standalone sequence
+SELECT nextval('order_no_seq');</code></pre>
+<p>Sequences are not transactional: a rolled-back insert still consumes its number, so gaps are normal. Never rely on ids being gapless. Hibernate with <code>GenerationType.SEQUENCE</code> and <code>allocationSize = 50</code> fetches 50 ids per round trip (the sequence must have <code>INCREMENT 50</code>); with <code>IDENTITY</code>, Hibernate cannot batch inserts.</p>
+<h3>Enums, arrays, ranges, uuid</h3>
+<pre><code class="language-sql">CREATE TYPE order_status AS ENUM ('NEW', 'PAID', 'SHIPPED', 'CANCELLED');
+ALTER TYPE order_status ADD VALUE 'REFUNDED' AFTER 'SHIPPED';  -- adding is easy, removing is not
+
+ALTER TABLE products ADD COLUMN tags text[] NOT NULL DEFAULT '{}';
+SELECT * FROM products WHERE tags @&gt; ARRAY['eco'];           -- contains (GIN-indexable)
+SELECT * FROM products WHERE 'eco' = ANY(tags);
+SELECT id, unnest(tags) AS tag FROM products;                -- one row per element
+
+SELECT * FROM promotions WHERE valid_during @&gt; now();       -- tstzrange contains a point</code></pre>
+<div class="grid2">
+<div class="card"><h4>Enum</h4><p>4 bytes, sorted by declaration order, type-safe. Removing or renaming values needs care. Good for stable sets.</p></div>
+<div class="card"><h4>text + CHECK or lookup table</h4><p>Easy to change in a migration; lookup table can hold extra data (label, sort order). Good when the set evolves.</p></div>
+</div>
+<p>Arrays are handy for small lists of tags, but anything you join on, reference with a foreign key, or update element by element belongs in a separate table (<a href="sql-basics.html#normalization">1NF</a>).</p>
+<h3>Generated columns</h3>
+<pre><code class="language-sql">ALTER TABLE order_items
+  ADD COLUMN line_total numeric(12,2)
+  GENERATED ALWAYS AS (quantity * unit_price) STORED;   -- computed on write, stored on disk
+
+ALTER TABLE customers
+  ADD COLUMN email_domain text
+  GENERATED ALWAYS AS (split_part(email, '@', 2));       -- PG 18: VIRTUAL by default, computed on read</code></pre>
+<p>Stored generated columns arrived in PostgreSQL 12. PostgreSQL 18 added <b>virtual</b> generated columns and made them the default when you write neither <code>STORED</code> nor <code>VIRTUAL</code>: no disk space, computed when read, but they cannot be indexed (use <code>STORED</code> or an expression index for that).</p>
+
+<h2 id="jsonb">JSONB and GIN <span class="lvl l1">Basics</span></h2>
+<p>JSONB is JSON stored in a parsed binary form: keys are deduplicated and sorted, so it is fast to query and can be indexed. Use it for attributes that really vary (product specs per category), not as a way to avoid designing tables.</p>
+<pre><code class="language-sql">ALTER TABLE products ADD COLUMN attrs jsonb NOT NULL DEFAULT '{}';
+UPDATE products SET attrs = '{"color":"red","capacity_ml":80,"dishwasher":true}' WHERE sku = 'MUG-01';
+
+SELECT attrs -&gt; 'color'           AS as_json,   -- "red" (jsonb)
+       attrs -&gt;&gt; 'color'          AS as_text,   -- red   (text)
+       (attrs -&gt;&gt; 'capacity_ml')::int AS ml
+FROM products
+WHERE attrs @&gt; '{"dishwasher": true}'          -- containment: GIN-indexable
+  AND attrs ? 'color'                          -- key exists
+  AND attrs @? '$.capacity_ml ? (@ &gt; 50)';     -- SQL/JSON path
+
+UPDATE products SET attrs = jsonb_set(attrs, '{color}', '"blue"') WHERE sku = 'MUG-01';
+UPDATE products SET attrs = attrs - 'dishwasher';   -- remove a key</code></pre>
+<pre><code class="language-sql">CREATE INDEX products_attrs_gin ON products USING gin (attrs jsonb_path_ops);  -- smaller; supports @&gt; @? @@
+-- default jsonb_ops also supports key-exists ? ?| ?&amp;
+CREATE INDEX products_color_idx ON products ((attrs -&gt;&gt; 'color'));             -- B-tree on one key</code></pre>
+<figure><svg viewBox="0 0 720 170" role="img" aria-label="GIN inverted index mapping key value entries to row ids">
+<g font-size="13">
+<text x="10" y="20" font-weight="700">rows</text>
+<rect class="box" x="10" y="30" width="250" height="28" rx="4"/><text x="20" y="49">1: {"color":"red","dishwasher":true}</text>
+<rect class="box" x="10" y="64" width="250" height="28" rx="4"/><text x="20" y="83">2: {"color":"blue"}</text>
+<rect class="box" x="10" y="98" width="250" height="28" rx="4"/><text x="20" y="117">3: {"color":"red"}</text>
+<text x="420" y="20" font-weight="700">GIN: entry → posting list of rows</text>
+<rect class="box3" x="420" y="30" width="280" height="28" rx="4"/><text x="430" y="49">color = "red"  →  1, 3</text>
+<rect class="box3" x="420" y="64" width="280" height="28" rx="4"/><text x="430" y="83">color = "blue"  →  2</text>
+<rect class="box3" x="420" y="98" width="280" height="28" rx="4"/><text x="430" y="117">dishwasher = true  →  1</text>
+<path class="line" d="M265,44 L415,44" marker-end="url(#ah)"/><path class="line" d="M265,112 L415,50" marker-end="url(#ah)"/>
+<text x="10" y="155" class="muted">Like a book index: each word lists the pages it appears on. @&gt; looks up each entry and intersects the lists.</text>
+</g></svg><figcaption>GIN (Generalized Inverted Index) stores each element once, with the list of rows containing it. Fast reads, slower writes (PostgreSQL buffers new entries in a "pending list" with fastupdate).</figcaption></figure>
+<p>PostgreSQL 17 added <code>JSON_TABLE()</code>, which turns a JSON document into rows and columns inside <code>FROM</code>. From Java, Hibernate 6 maps a <code>jsonb</code> column with <code>@JdbcTypeCode(SqlTypes.JSON)</code> on a <code>Map</code> or record field.</p>
+
+<h2 id="mvcc">MVCC, VACUUM and bloat <span class="lvl l2">How it works</span></h2>
+<p>Instead of locking a row while it changes, PostgreSQL keeps several versions of it. Each transaction sees the versions that were committed when its snapshot was taken, like everyone reading their own printed copy of a document while the author edits the original.</p>
+<p>Every row version (a "tuple") carries two hidden fields: <code>xmin</code>, the id of the transaction that created it, and <code>xmax</code>, the id of the transaction that deleted or replaced it (0 while still current).</p>
+<figure><svg viewBox="0 0 740 210" role="img" aria-label="Row versions after an update: old tuple with xmax set, new tuple with new xmin">
+<g font-size="13">
+<text x="10" y="20" font-weight="700">heap page of products</text>
+<rect class="box4" x="10" y="35" width="330" height="56" rx="6"/>
+<text x="20" y="56">v1: id=7, price=9.90</text><text x="20" y="78" class="muted">xmin=100  xmax=205  (dead after 205 commits)</text>
+<rect class="box3" x="400" y="35" width="330" height="56" rx="6"/>
+<text x="410" y="56">v2: id=7, price=10.90</text><text x="410" y="78" class="muted">xmin=205  xmax=0  (current)</text>
+<path class="line" d="M340,63 L398,63" marker-end="url(#ah)"/><text x="345" y="55" font-size="11">ctid link</text>
+<text x="10" y="125">Tx 204 (snapshot before 205 committed) sees v1  ·  Tx 206 sees v2</text>
+<text x="10" y="150">UPDATE products SET price = 10.90 WHERE id = 7   -- run by Tx 205</text>
+<text x="10" y="180" class="muted">VACUUM later marks v1's space reusable once no running snapshot can still see it.</text>
+</g></svg><figcaption>An UPDATE is a DELETE (set xmax on the old version) plus an INSERT (new version). Nothing is overwritten in place.</figcaption></figure>
+<pre><code class="language-sql">SELECT xmin, xmax, ctid, id, price FROM products WHERE id = 7;   -- hidden columns are selectable</code></pre>
+<h3>Why VACUUM exists</h3>
+<ul>
+<li><b>Dead tuples</b>: old versions no snapshot can see any more still take space. VACUUM marks that space reusable (it does not normally shrink the file).</li>
+<li><b>Visibility map</b>: VACUUM records which pages are all-visible, which enables index-only scans.</li>
+<li><b>Transaction id wraparound</b>: transaction ids are 32-bit and wrap around after about 4 billion. VACUUM "freezes" old tuples so they stay visible forever. If freezing falls too far behind, PostgreSQL refuses new writes to protect data. Autovacuum normally handles this; never disable it.</li>
+<li><b>Statistics</b>: autovacuum also runs ANALYZE (see <a href="sql-performance.html#stats">statistics</a>).</li>
+</ul>
+<h3>Bloat</h3>
+<p>Bloat is space held by dead tuples (or reusable but empty space) in tables and indexes. It makes scans read more pages. Causes and fixes:</p>
+<table>
+<tr><th>Cause</th><th>Fix</th></tr>
+<tr><td>Long-running transaction or idle-in-transaction session holding an old snapshot; nothing newer can be cleaned</td><td>find it in <code>pg_stat_activity</code>; set <code>idle_in_transaction_session_timeout</code>; keep transactions short</td></tr>
+<tr><td>Abandoned replication slot or a replica with <code>hot_standby_feedback</code></td><td>monitor and drop unused slots (<code>pg_replication_slots</code>)</td></tr>
+<tr><td>Autovacuum too slow for a hot table</td><td>per-table settings: <code>ALTER TABLE orders SET (autovacuum_vacuum_scale_factor = 0.02)</code></td></tr>
+<tr><td>Already bloated table</td><td><code>VACUUM FULL</code> rewrites it but takes an ACCESS EXCLUSIVE lock; use the <code>pg_repack</code> extension, or in PostgreSQL 19 <code>REPACK (CONCURRENTLY)</code>; <code>REINDEX CONCURRENTLY</code> for indexes</td></tr>
+</table>
+<p>HOT (Heap-Only Tuple) updates reduce bloat in indexes: if no indexed column changes and the page has room, the new version goes on the same page and indexes are not touched. Leaving free space with <code>fillfactor = 90</code> on update-heavy tables helps.</p>
+
+<h2 id="wal">WAL and replication <span class="lvl l2">How it works</span></h2>
+<p>The WAL (Write-Ahead Log) is a diary written before the real change: "page 17 of products: row 7 price 10.90". At COMMIT only this small sequential diary must be on disk; the data pages can be written later. After a crash, PostgreSQL replays the diary from the last checkpoint.</p>
+<pre class="mermaid">sequenceDiagram
+  participant App
+  participant BE as backend
+  participant SB as shared buffers
+  participant WAL as WAL on disk
+  participant DF as data files
+  App->>BE: UPDATE ... COMMIT
+  BE->>SB: change page in memory
+  BE->>WAL: append WAL record, fsync at commit
+  BE-->>App: COMMIT ok
+  Note over SB,DF: later, checkpointer writes dirty pages
+  SB->>DF: write page 17
+</pre>
+<ul>
+<li><code>synchronous_commit = off</code> returns before the WAL flush: faster, may lose the last few hundred ms of commits on crash (never corrupts). Can be set per transaction for unimportant writes.</li>
+<li><code>wal_level</code>: <code>replica</code> (default, enough for physical replication and PITR, Point-In-Time Recovery) or <code>logical</code> (adds info needed for logical decoding). PostgreSQL 19 can enable logical replication without a restart when <code>wal_level = replica</code>.</li>
+</ul>
+<h3>Streaming (physical) vs logical replication</h3>
+<pre class="mermaid">flowchart LR
+  P[("primary")] -->|"WAL stream<br/>byte-for-byte"| S1[("hot standby<br/>read-only copy")]
+  P -->|"logical decoding<br/>row changes"| L[("subscriber<br/>other version / subset")]
+  P -->|"logical decoding<br/>via Debezium"| K["Kafka (CDC)"]
+</pre>
+<table>
+<tr><th></th><th>Streaming (physical)</th><th>Logical</th></tr>
+<tr><td>What is sent</td><td>WAL records: exact page changes</td><td>row-level changes (INSERT/UPDATE/DELETE) per table, via publications and subscriptions</td></tr>
+<tr><td>Replica</td><td>identical copy of the whole cluster, read-only (hot standby)</td><td>normal writable database; can have other tables and indexes</td></tr>
+<tr><td>Versions</td><td>same major version</td><td>across major versions: used for low-downtime upgrades</td></tr>
+<tr><td>Not replicated</td><td>nothing</td><td>DDL (schema changes); sequences until PostgreSQL 19</td></tr>
+<tr><td>Use for</td><td>high availability, failover, read scaling, backups</td><td>upgrades, partial sync, CDC (Change Data Capture) to Kafka</td></tr>
+</table>
+<p>Replication is asynchronous by default: a replica can lag, so a read right after a write may not see it. <code>synchronous_standby_names</code> makes commits wait for a standby. PostgreSQL 19 added a <code>WAIT</code> command for read-your-writes on standbys. Failover is not built in; tools such as Patroni or a managed service (Cloud SQL, <a href="gcp.html">GCP</a>) handle it. PostgreSQL 17 added failover of logical replication slots, so CDC survives a primary switch.</p>
+
+<h2 id="partitioning">Partitioning <span class="lvl l2">How it works</span></h2>
+<p>Partitioning splits one logical table into several physical child tables. The app still queries <code>orders</code>; PostgreSQL routes rows and prunes partitions that cannot match. Like filing invoices in one folder per month.</p>
+<pre><code class="language-sql">CREATE TABLE orders (
+  id          bigint GENERATED ALWAYS AS IDENTITY,
+  customer_id bigint,
+  status      text NOT NULL,
+  total       numeric(12,2) NOT NULL,
+  created_at  timestamptz NOT NULL,
+  PRIMARY KEY (id, created_at)              -- PK/UNIQUE must include the partition key
+) PARTITION BY RANGE (created_at);
+
+CREATE TABLE orders_2026_11 PARTITION OF orders
+  FOR VALUES FROM ('2026-11-01') TO ('2026-12-01');      -- upper bound exclusive
+CREATE TABLE orders_default PARTITION OF orders DEFAULT;  -- catches everything else
+
+-- list and hash
+CREATE TABLE customers_p (...) PARTITION BY LIST (country);
+CREATE TABLE customers_p_eu PARTITION OF customers_p FOR VALUES IN ('PT','DE','FR');
+CREATE TABLE events (...) PARTITION BY HASH (id);
+CREATE TABLE events_0 PARTITION OF events FOR VALUES WITH (MODULUS 4, REMAINDER 0);
+
+-- retention: instant, no vacuum debt
+ALTER TABLE orders DETACH PARTITION orders_2024_01 CONCURRENTLY;
+DROP TABLE orders_2024_01;</code></pre>
+<pre class="mermaid">flowchart TB
+  Q["SELECT ... FROM orders<br/>WHERE created_at in Nov 2026"] --> O["orders (partitioned parent, no data)"]
+  O --> P1["orders_2026_09<br/>pruned"]
+  O --> P2["orders_2026_10<br/>pruned"]
+  O --> P3["orders_2026_11<br/>scanned"]
+</pre>
+<ul>
+<li>Indexes created on the parent are created on every partition.</li>
+<li>Queries without the partition key scan all partitions: choose the key from your most common filter.</li>
+<li>Too many partitions (thousands) slow down planning. Create future partitions ahead of time (a scheduled job or the <code>pg_partman</code> extension).</li>
+<li>Don't partition small tables; an index is simpler. See <a href="sql-performance.html#schema">schema optimization</a>.</li>
+</ul>
+
+<h2 id="ext">Extensions <span class="lvl l2">How it works</span></h2>
+<p>Extensions are plug-ins that add types, functions, index methods or monitoring. They are one of the main reasons people choose PostgreSQL. Enable with <code>CREATE EXTENSION name;</code> (managed services allow a fixed list).</p>
+<table>
+<tr><th>Extension</th><th>What it adds</th></tr>
+<tr><td><b>pg_stat_statements</b></td><td>per-query statistics (normalized SQL, calls, total and mean time, rows, buffers). The first stop for "what is slow"</td></tr>
+<tr><td><b>pgcrypto</b></td><td>hashing (<code>crypt()</code> with bcrypt), encryption functions, <code>gen_random_bytes()</code>. (<code>gen_random_uuid()</code> is built in since PG 13)</td></tr>
+<tr><td><b>pg_trgm</b></td><td>trigram similarity; GIN/GiST indexes for <code>LIKE '%mug%'</code> and fuzzy search</td></tr>
+<tr><td><b>PostGIS</b></td><td>geographic types (point, polygon), spatial indexes and functions ("shops within 5 km")</td></tr>
+<tr><td><b>pgvector</b></td><td><code>vector</code> type and nearest-neighbour search with HNSW or IVFFlat indexes, for embeddings and RAG (Retrieval-Augmented Generation)</td></tr>
+<tr><td><b>btree_gist</b></td><td>B-tree operators in GiST, needed for exclusion constraints mixing <code>=</code> and range overlap</td></tr>
+<tr><td><b>postgres_fdw</b></td><td>query tables in another PostgreSQL server as if local (FDW = Foreign Data Wrapper)</td></tr>
+</table>
+<pre><code class="language-sql">-- needs shared_preload_libraries = 'pg_stat_statements' in postgresql.conf, then:
+CREATE EXTENSION pg_stat_statements;
+SELECT calls, round(total_exec_time) AS total_ms, round(mean_exec_time, 1) AS mean_ms, rows, query
+FROM pg_stat_statements ORDER BY total_exec_time DESC LIMIT 10;
+
+-- pgvector: 5 most similar products by embedding
+CREATE EXTENSION vector;
+ALTER TABLE products ADD COLUMN embedding vector(768);
+CREATE INDEX ON products USING hnsw (embedding vector_cosine_ops);
+SELECT id, name FROM products ORDER BY embedding &lt;=&gt; :query_embedding LIMIT 5;   -- &lt;=&gt; = cosine distance</code></pre>
+<p>Sort by <b>total</b> time, not mean: a 2 ms query called a million times hurts more than one 5 s report.</p>
+
+<h2 id="fts">Full-text search <span class="lvl l2">How it works</span></h2>
+<p>LIKE matches characters; full-text search matches <i>words</i>: it lowercases, removes stop words ("the", "a"), reduces words to their stem ("mugs" and "mug" match), and ranks results.</p>
+<pre><code class="language-sql">ALTER TABLE products ADD COLUMN search tsvector
+  GENERATED ALWAYS AS (
+    setweight(to_tsvector('english', coalesce(name, '')), 'A') ||
+    setweight(to_tsvector('english', coalesce(attrs -&gt;&gt; 'description', '')), 'B')
+  ) STORED;
+CREATE INDEX products_search_idx ON products USING gin (search);
+
+SELECT id, name, ts_rank(search, q) AS rank
+FROM products, websearch_to_tsquery('english', 'red espresso mugs -plastic') q
+WHERE search @@ q                                   -- @@ = "matches"
+ORDER BY rank DESC LIMIT 20;</code></pre>
+<ul>
+<li><code>tsvector</code>: the document as sorted stems with positions. <code>tsquery</code>: the search (<code>&amp;</code>, <code>|</code>, <code>!</code>, phrase <code>&lt;-&gt;</code>). <code>websearch_to_tsquery</code> accepts Google-like input safely.</li>
+<li>Good enough for product search in many apps. Elasticsearch/OpenSearch wins at large scale, typo tolerance, facets and relevance tuning (<a href="q-nosql-sql.html#q71">Q71</a>).</li>
+</ul>
+
+<h2 id="views">Useful system views <span class="lvl l2">How it works</span></h2>
+<p>PostgreSQL describes itself in tables you can query: the catalog (<code>pg_class</code>, <code>pg_index</code>…) and the statistics views (<code>pg_stat_*</code>). These are your dashboard when something is stuck.</p>
+<pre><code class="language-sql">-- what is running right now, longest first
+SELECT pid, usename, state, wait_event_type, wait_event,
+       now() - xact_start AS tx_age, left(query, 80) AS query
+FROM pg_stat_activity
+WHERE state &lt;&gt; 'idle' ORDER BY xact_start;
+
+-- who blocks whom
+SELECT pid, pg_blocking_pids(pid) AS blocked_by, left(query, 60)
+FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid)) &gt; 0;
+
+-- raw locks (granted = false means waiting)
+SELECT locktype, relation::regclass, mode, granted, pid FROM pg_locks WHERE NOT granted;
+
+-- stop a query / kill a session
+SELECT pg_cancel_backend(12345);     -- cancel current query
+SELECT pg_terminate_backend(12345);  -- close the connection
+
+-- tables needing attention
+SELECT relname, n_live_tup, n_dead_tup, last_autovacuum, seq_scan, idx_scan
+FROM pg_stat_user_tables ORDER BY n_dead_tup DESC LIMIT 10;
+
+-- biggest tables including indexes and TOAST
+SELECT relname, pg_size_pretty(pg_total_relation_size(relid))
+FROM pg_statio_user_tables ORDER BY pg_total_relation_size(relid) DESC LIMIT 10;</code></pre>
+<table>
+<tr><th>View</th><th>Answers</th></tr>
+<tr><td><code>pg_stat_activity</code></td><td>sessions, state (<code>active</code>, <code>idle in transaction</code>), current query, wait events</td></tr>
+<tr><td><code>pg_locks</code></td><td>held and awaited locks</td></tr>
+<tr><td><code>pg_stat_user_tables</code> / <code>_indexes</code></td><td>scans, dead tuples, vacuum times, unused indexes</td></tr>
+<tr><td><code>pg_stat_replication</code>, <code>pg_replication_slots</code></td><td>replica lag, slots retaining WAL</td></tr>
+<tr><td><code>pg_stat_io</code> (PG 16+), <code>pg_aios</code> (PG 18+)</td><td>I/O by backend type; in-flight async I/O</td></tr>
+<tr><td><code>pg_settings</code></td><td>current configuration and where each value came from</td></tr>
+</table>
+
+<h2 id="config">Configuration tuning basics <span class="lvl l3">Deep dive</span></h2>
+<p>The defaults are deliberately tiny so PostgreSQL starts on any machine. On a dedicated server a handful of settings matter most; the rest rarely need touching.</p>
+<table>
+<tr><th>Setting</th><th>What it controls</th><th>Starting point</th></tr>
+<tr><td><code>shared_buffers</code></td><td>PostgreSQL's own page cache</td><td>~25% of RAM (PostgreSQL also relies on the OS cache for the rest). Needs restart</td></tr>
+<tr><td><code>effective_cache_size</code></td><td>planner hint: how much of the data is likely cached (shared buffers + OS). Allocates nothing</td><td>50-75% of RAM</td></tr>
+<tr><td><code>work_mem</code></td><td>memory <i>per sort/hash node, per query</i> before spilling to disk</td><td>4 MB default; 16-64 MB typical. A complex query with many connections can use many multiples of it. Raise per session for reports: <code>SET work_mem = '256MB'</code></td></tr>
+<tr><td><code>maintenance_work_mem</code></td><td>VACUUM, CREATE INDEX</td><td>256 MB - 1 GB</td></tr>
+<tr><td><code>max_connections</code></td><td>backend limit</td><td>keep low (100-300) and pool</td></tr>
+<tr><td><code>random_page_cost</code></td><td>planner's cost of a random read vs sequential (default 4)</td><td>~1.1 on SSD</td></tr>
+<tr><td><code>max_wal_size</code>, <code>checkpoint_timeout</code></td><td>checkpoint frequency</td><td>raise max_wal_size (e.g. 4-16 GB) for write-heavy loads to avoid frequent checkpoints</td></tr>
+<tr><td><code>io_method</code> (PG 18+)</td><td>how async reads are done: <code>worker</code> (default), <code>io_uring</code> (Linux), <code>sync</code></td><td>keep default; test io_uring on Linux</td></tr>
+<tr><td><code>statement_timeout</code>, <code>idle_in_transaction_session_timeout</code>, <code>lock_timeout</code></td><td>safety nets</td><td>set per app role: <code>ALTER ROLE shop_app SET statement_timeout = '15s'</code></td></tr>
+</table>
+<p>Change with <code>ALTER SYSTEM SET work_mem = '32MB'; SELECT pg_reload_conf();</code> or in <code>postgresql.conf</code>. Check the value and whether a restart is pending in <code>pg_settings</code>. On managed services these are "database flags".</p>
+
+<h2 id="pgbouncer">PgBouncer <span class="lvl l3">Deep dive</span></h2>
+<p>PgBouncer is a lightweight connection pooler that sits between apps and PostgreSQL. Thousands of cheap client connections share a few dozen real server connections, so the database is not drowned in processes.</p>
+<pre class="mermaid">flowchart LR
+  A1["app pod 1<br/>Hikari 10"] --> PB["PgBouncer<br/>pool_mode = transaction"]
+  A2["app pod 2<br/>Hikari 10"] --> PB
+  A3["app pod ... 30<br/>Hikari 10"] --> PB
+  PB -->|"~40 server connections"| PG[("PostgreSQL")]
+</pre>
+<table>
+<tr><th>pool_mode</th><th>Server connection is returned…</th><th>Trade-off</th></tr>
+<tr><td><code>session</code></td><td>when the client disconnects</td><td>everything works; little gain with app-side pools</td></tr>
+<tr><td><code>transaction</code></td><td>after each transaction</td><td>best multiplexing; session state does not survive between transactions: no session-level <code>SET</code>, advisory locks, <code>LISTEN</code>, temp tables. Prepared statements work since PgBouncer 1.21 with <code>max_prepared_statements</code></td></tr>
+<tr><td><code>statement</code></td><td>after each statement</td><td>no multi-statement transactions; rarely used</td></tr>
+</table>
+<p>With PgBouncer you still keep a small HikariCP pool in each app (it saves the hop to PgBouncer). Cloud SQL offers Managed Connection Pooling; on Kubernetes PgBouncer often runs as a sidecar or a small deployment.</p>
+
+<h2 id="backup">Backups and PITR <span class="lvl l3">Deep dive</span></h2>
+<p>Two kinds of backup: a logical dump (SQL or archive you can restore anywhere) and a physical backup (a copy of the data directory plus WAL, restorable to any moment). Only a backup you have test-restored is a backup.</p>
+<pre><code class="language-bash"># logical: one database, consistent snapshot, portable across versions
+pg_dump -Fc -d shop -f shop.dump          # -Fc = custom format, compressed, selective restore
+pg_restore -d shop_copy -j 4 shop.dump    # -j = parallel jobs
+pg_dumpall --globals-only &gt; roles.sql     # roles and tablespaces are not in pg_dump
+
+# physical: whole cluster, base for replicas and PITR
+pg_basebackup -D /backups/base -X stream -P
+pg_basebackup -D /backups/incr --incremental=/backups/base/backup_manifest   # PG 17+
+pg_combinebackup /backups/base /backups/incr -o /backups/full                # PG 17+</code></pre>
+<pre class="mermaid">flowchart LR
+  BB["base backup<br/>Sunday 02:00"] --> W1["WAL archive<br/>Sun ... Wed"]
+  W1 --> T["restore target<br/>Wed 14:31:59<br/>(just before bad DELETE)"]
+</pre>
+<p><b>PITR</b> (Point-In-Time Recovery): restore the base backup, then replay archived WAL up to <code>recovery_target_time</code>. It needs <code>archive_mode = on</code> and an <code>archive_command</code> (or a tool) shipping every WAL segment to safe storage. In practice use pgBackRest or Barman, or the managed service's backups.</p>
+<table>
+<tr><th></th><th>pg_dump</th><th>Physical + WAL</th></tr>
+<tr><td>Granularity</td><td>database, schema, table</td><td>whole cluster</td></tr>
+<tr><td>Restore point</td><td>time of the dump</td><td>any second covered by WAL</td></tr>
+<tr><td>Speed on big data</td><td>slow restore (rebuilds indexes)</td><td>fast (file copy)</td></tr>
+<tr><td>Across major versions</td><td>yes</td><td>no</td></tr>
+</table>
+
+<h2 id="versions">What's new in PostgreSQL 17, 18 and 19 <span class="lvl l3">Deep dive</span></h2>
+<p>A major version comes out every year in autumn and is supported for five years. As of November 2026: 17 (Sep 2024), 18 (Sep 2025) and 19 (released 19 Nov 2026) are all supported.</p>
+<h3>PostgreSQL 17 (September 2024)</h3>
+<ul>
+<li>New VACUUM memory structure: much less memory, faster vacuums, no hidden 1 GB limit.</li>
+<li>SQL/JSON: <code>JSON_TABLE()</code> plus constructors and query functions (<code>JSON_EXISTS</code>, <code>JSON_QUERY</code>, <code>JSON_VALUE</code>).</li>
+<li>Streaming I/O for sequential reads (<code>io_combine_limit</code>), faster B-tree lookups for <code>IN (...)</code> lists.</li>
+<li><code>MERGE ... RETURNING</code> and <code>merge_action()</code>.</li>
+<li>Incremental backups: <code>pg_basebackup --incremental</code> and <code>pg_combinebackup</code>.</li>
+<li>Logical replication: failover slots, <code>pg_createsubscriber</code>, slots survive <code>pg_upgrade</code>.</li>
+<li><code>COPY ... ON_ERROR ignore</code> skips bad input rows; <code>sslnegotiation=direct</code> saves a round trip on TLS connect.</li>
+</ul>
+<h3>PostgreSQL 18 (September 2025)</h3>
+<ul>
+<li><b>Asynchronous I/O</b>: backends issue reads ahead without waiting (<code>io_method</code> = <code>worker</code>/<code>io_uring</code>/<code>sync</code>), speeding up sequential scans, bitmap heap scans and vacuum. New view <code>pg_aios</code>.</li>
+<li><b><code>uuidv7()</code></b>: built-in time-ordered UUIDs (and <code>uuidv4()</code> as an explicit alias of <code>gen_random_uuid()</code>). See <a href="sql-basics.html#keys">keys</a>.</li>
+<li><b>Virtual generated columns</b>, now the default kind of generated column.</li>
+<li><b>B-tree skip scan</b>: a multicolumn index can be used even without a condition on its leading column(s), when those have few distinct values.</li>
+<li><code>OLD</code> and <code>NEW</code> in <code>RETURNING</code> for INSERT/UPDATE/DELETE/MERGE.</li>
+<li>Temporal constraints: <code>WITHOUT OVERLAPS</code> on PRIMARY KEY/UNIQUE, <code>PERIOD</code> on foreign keys.</li>
+<li>OAuth authentication method in <code>pg_hba.conf</code>; MD5 passwords deprecated (use SCRAM-SHA-256).</li>
+<li><code>pg_upgrade</code> keeps planner statistics, so no slow period after an upgrade.</li>
+</ul>
+<h3>PostgreSQL 19 (November 2026)</h3>
+<ul>
+<li><code>REPACK</code> command, with <code>REPACK (CONCURRENTLY)</code> to remove bloat without blocking reads and writes.</li>
+<li><code>pg_plan_advice</code> / <code>pg_stash_advice</code> extensions to steer planner decisions.</li>
+<li>Parallel autovacuum of indexes and a scoring system to prioritize which tables autovacuum handles first.</li>
+<li>Logical replication of sequence values, and enabling logical replication without a restart.</li>
+<li><code>WAIT</code> command for read-your-writes on standbys; automatic scaling of I/O workers; faster foreign-key checks.</li>
+</ul>
+<div class="callout"><b class="t">Upgrading</b>Minor versions (18.6 → 18.7) are drop-in binary replacements: apply them. Major upgrades use <code>pg_upgrade</code> (minutes, in place) or logical replication to a new cluster (near-zero downtime). Check the release notes' "Migration" section for incompatibilities.</div>
+
+<h2 id="spring">Using PostgreSQL from Spring <span class="lvl l3">Deep dive</span></h2>
+<p>Spring Boot auto-configures a HikariCP <code>DataSource</code> from a few properties; Flyway applies versioned SQL scripts at startup so every environment has the same schema.</p>
+<pre><code class="language-xml">&lt;dependency&gt;
+  &lt;groupId&gt;org.postgresql&lt;/groupId&gt;
+  &lt;artifactId&gt;postgresql&lt;/artifactId&gt;
+  &lt;scope&gt;runtime&lt;/scope&gt;
+&lt;/dependency&gt;
+&lt;dependency&gt;   &lt;!-- Boot 4: the Flyway starter; Boot 3.x: org.flywaydb:flyway-core --&gt;
+  &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+  &lt;artifactId&gt;spring-boot-starter-flyway&lt;/artifactId&gt;
+&lt;/dependency&gt;
+&lt;dependency&gt;   &lt;!-- Flyway 10+: database support is a separate module --&gt;
+  &lt;groupId&gt;org.flywaydb&lt;/groupId&gt;
+  &lt;artifactId&gt;flyway-database-postgresql&lt;/artifactId&gt;
+&lt;/dependency&gt;</code></pre>
+<pre><code class="language-yaml">spring:
+  datasource:
+    url: jdbc:postgresql://localhost:5432/shop?ApplicationName=shop-api
+    username: shop_app
+    password: ${DB_PASSWORD}
+    hikari:
+      maximum-pool-size: 10
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate          # Flyway owns the schema, Hibernate only checks it
+  flyway:
+    locations: classpath:db/migration</code></pre>
+<pre><code class="language-sql">-- src/main/resources/db/migration/V1__create_customers.sql
+CREATE TABLE customers (
+  id    bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  email text NOT NULL UNIQUE,
+  name  text NOT NULL
+);
+-- V2__add_country.sql  (never edit an applied migration: Flyway checks checksums)
+ALTER TABLE customers ADD COLUMN country text NOT NULL DEFAULT 'PT';</code></pre>
+<pre class="mermaid">flowchart LR
+  S["app start"] --> F["Flyway reads<br/>flyway_schema_history"]
+  F --> D{"pending<br/>V-files?"}
+  D -->|yes| A["apply in version order,<br/>each in a transaction"]
+  D -->|no| J["JPA validates schema"]
+  A --> J
+</pre>
+<h3>Plain JDBC with JdbcClient</h3>
+<pre><code class="language-java">record CustomerRow(long id, String email, String name) {}
+
+@Repository
+class CustomerQueries {
+    private final JdbcClient jdbc;                // Spring Framework 6.1+
+    CustomerQueries(JdbcClient jdbc) { this.jdbc = jdbc; }
+
+    List&lt;CustomerRow&gt; byCountry(String country) {
+        return jdbc.sql("SELECT id, email, name FROM customers WHERE country = :c ORDER BY id")
+                   .param("c", country)
+                   .query(CustomerRow.class)
+                   .list();
+    }
+
+    long upsertProduct(String sku, String name, BigDecimal price, long categoryId) {
+        return jdbc.sql("""
+                INSERT INTO products (sku, name, price, category_id) VALUES (:sku, :name, :price, :cat)
+                ON CONFLICT (sku) DO UPDATE SET name = EXCLUDED.name, price = EXCLUDED.price
+                RETURNING id""")
+            .param("sku", sku).param("name", name).param("price", price).param("cat", categoryId)
+            .query(Long.class).single();
+    }
+}</code></pre>
+<div class="callout ok"><b class="t">Good habits</b>
+<ul>
+<li>Migrations that are safe on a live database: <code>CREATE INDEX CONCURRENTLY</code> (put it in its own migration and disable Flyway's transaction for it: <code>-- flyway:executeInTransaction=false</code>, or a <code>V3__x.sql.conf</code> file), add constraints <code>NOT VALID</code> then validate, set <code>lock_timeout</code>.</li>
+<li>Test against real PostgreSQL with Testcontainers and <code>@ServiceConnection</code>, not H2: types, <code>ON CONFLICT</code>, JSONB and locking behave differently (<a href="spring-testing.html">Spring testing</a>).</li>
+<li>Catch <code>DuplicateKeyException</code> (SQLSTATE 23505) and retry on <code>CannotAcquireLockException</code>/serialization failures (40001, 40P01).</li>
+<li>Use a dedicated app role with only the rights it needs; run migrations with a separate owner role if possible.</li>
+</ul></div>
+
+<h2 id="interview">Interview questions <span class="lvl l3">Deep dive</span></h2>
+<details class="qa"><summary><span class="qn">Q1</span>Why does PostgreSQL need VACUUM?</summary><div class="ans"><p>MVCC never overwrites rows: UPDATE and DELETE leave dead versions. VACUUM reclaims their space, updates the visibility map (for index-only scans), freezes old transaction ids to prevent wraparound, and (as autovacuum) refreshes statistics.</p></div></details>
+<details class="qa"><summary><span class="qn">Q2</span>What are xmin and xmax?</summary><div class="ans"><p>Hidden columns on every tuple: the transaction that created the version and the one that deleted or replaced it. A snapshot sees a version if xmin committed before the snapshot and xmax did not.</p></div></details>
+<details class="qa"><summary><span class="qn">Q3</span>What is the WAL and what is it used for?</summary><div class="ans"><p>An append-only log of every change, flushed at commit before data pages. Used for crash recovery, streaming replication, logical decoding/CDC, and point-in-time recovery with archived WAL.</p></div></details>
+<details class="qa"><summary><span class="qn">Q4</span>Streaming vs logical replication?</summary><div class="ans"><p>Streaming ships WAL bytes: an exact read-only copy of the whole cluster, same major version. Logical ships row changes per table via publications/subscriptions: writable target, works across versions, no DDL replication.</p></div></details>
+<details class="qa"><summary><span class="qn">Q5</span>jsonb vs json?</summary><div class="ans"><p><code>json</code> stores text as-is (keeps whitespace, key order, duplicates) and reparses each time. <code>jsonb</code> stores a parsed binary form: faster to query, GIN-indexable, supports containment <code>@&gt;</code>. Use jsonb unless you must keep the exact text.</p></div></details>
+<details class="qa"><summary><span class="qn">Q6</span>What causes table bloat and how do you fix it?</summary><div class="ans"><p>Dead tuples that vacuum cannot remove (long transactions, idle-in-transaction sessions, stale replication slots) or cannot keep up with. Fix the cause, tune per-table autovacuum, then compact with pg_repack or REPACK CONCURRENTLY (PG 19); VACUUM FULL locks the table.</p></div></details>
+<details class="qa"><summary><span class="qn">Q7</span>What does work_mem do and why is setting it high dangerous?</summary><div class="ans"><p>It is the memory per sort or hash operation before spilling to disk. One query can use several multiples, times every concurrent connection, so a large global value can exhaust RAM. Raise it per session or role for heavy reports.</p></div></details>
+<details class="qa"><summary><span class="qn">Q8</span>When would you use PgBouncer, and what breaks in transaction mode?</summary><div class="ans"><p>When many app instances would otherwise open too many connections. In transaction mode, session state is lost between transactions: session SET, advisory session locks, LISTEN/NOTIFY, temp tables; prepared statements need PgBouncer 1.21+ with max_prepared_statements.</p></div></details>
+<details class="qa"><summary><span class="qn">Q9</span>pg_dump or physical backups?</summary><div class="ans"><p>pg_dump for portable, per-database, cross-version copies. Physical base backup plus archived WAL for fast restore of large clusters and PITR to any second. Production usually needs the physical kind (pgBackRest or managed backups), plus regular test restores.</p></div></details>
+<details class="qa"><summary><span class="qn">Q10</span>Name three PostgreSQL 18 features.</summary><div class="ans"><p>Asynchronous I/O (io_method), <code>uuidv7()</code>, virtual generated columns as default, B-tree skip scan, OLD/NEW in RETURNING, temporal WITHOUT OVERLAPS constraints, OAuth authentication, statistics kept across pg_upgrade.</p></div></details>
+
+<h2 id="sources">Sources and further reading</h2>
+<ul class="sources">
+<li><a href="https://www.postgresql.org/docs/current/">PostgreSQL documentation (current)</a></li>
+<li><a href="https://www.postgresql.org/docs/current/mvcc.html">PostgreSQL docs: Concurrency control (MVCC)</a>, <a href="https://www.postgresql.org/docs/current/routine-vacuuming.html">Routine vacuuming</a></li>
+<li><a href="https://www.postgresql.org/docs/current/wal-intro.html">PostgreSQL docs: Write-Ahead Logging</a>, <a href="https://www.postgresql.org/docs/current/warm-standby.html">streaming replication</a>, <a href="https://www.postgresql.org/docs/current/logical-replication.html">logical replication</a></li>
+<li><a href="https://www.postgresql.org/docs/current/datatype-json.html">PostgreSQL docs: JSON types</a>, <a href="https://www.postgresql.org/docs/current/textsearch.html">Full text search</a></li>
+<li><a href="https://www.postgresql.org/docs/current/ddl-partitioning.html">PostgreSQL docs: Table partitioning</a>, <a href="https://www.postgresql.org/docs/current/ddl-generated-columns.html">Generated columns</a></li>
+<li><a href="https://www.postgresql.org/docs/current/monitoring-stats.html">PostgreSQL docs: The cumulative statistics system</a>, <a href="https://www.postgresql.org/docs/current/pgstatstatements.html">pg_stat_statements</a></li>
+<li><a href="https://www.postgresql.org/docs/current/runtime-config-resource.html">PostgreSQL docs: Resource consumption settings</a></li>
+<li><a href="https://www.postgresql.org/docs/current/continuous-archiving.html">PostgreSQL docs: Continuous archiving and PITR</a>, <a href="https://www.postgresql.org/docs/current/app-pgdump.html">pg_dump</a></li>
+<li><a href="https://www.postgresql.org/docs/release/17.0/">PostgreSQL 17 release notes</a>, <a href="https://www.postgresql.org/docs/release/18.0/">18 release notes</a>, <a href="https://www.postgresql.org/docs/release/19.0/">19 release notes</a>, <a href="https://www.postgresql.org/support/versioning/">versioning policy</a></li>
+<li><a href="https://www.pgbouncer.org/config.html">PgBouncer configuration</a>, <a href="https://github.com/pgvector/pgvector">pgvector</a></li>
+<li><a href="https://www.baeldung.com/spring-boot-flyway-repair">Baeldung: Flyway repair with Spring Boot</a>, <a href="https://www.baeldung.com/spring-boot-hikari">Configuring Hikari with Spring Boot</a></li>
+</ul>
+</main>
+</body>
+</html>

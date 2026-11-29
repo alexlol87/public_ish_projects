@@ -155,7 +155,7 @@ flowchart TD
 <li>Listen on <code>0.0.0.0</code> at the port in the <b><code>PORT</code> env var</b> (default 8080). Spring Boot: <code>server.port=${PORT:8080}</code> (8080 is already Boot's default, so it usually just works).</li>
 <li>Be <b>stateless</b>: the local filesystem is in-memory and counts against your memory limit; instances disappear any time.</li>
 <li>Start fast and pass the startup probe (TCP on the port by default; you can configure an HTTP probe on <code>/actuator/health/liveness</code>).</li>
-<li>On shutdown you get <b>SIGTERM</b> and 10 seconds before SIGKILL. Enable Boot graceful shutdown (default since Boot 2.3 for embedded servers, <code>server.shutdown=graceful</code>).</li>
+<li>On shutdown you get <b>SIGTERM</b> and 10 seconds before SIGKILL. Use Boot graceful shutdown (<code>server.shutdown=graceful</code>, available since Boot 2.3 and the default since Boot 3.4) and keep <code>spring.lifecycle.timeout-per-shutdown-phase</code> under 10 s.</li>
 <li>Log to stdout/stderr; JSON lines are parsed into structured Cloud Logging entries.</li>
 <li>Image must be for <code>linux/amd64</code> (build multi-arch or use <code>--platform</code> on an ARM Mac).</li>
 </ul>
@@ -173,7 +173,7 @@ flowchart LR
 <p>Every deploy creates an immutable <b>revision</b>. You can split traffic between revisions (canary, blue/green) and tag a revision with its own URL for testing (<code>--tag=candidate --no-traffic</code>).</p>
 <table>
 <tr><th>Setting</th><th>Default</th><th>What it means for a Spring Boot app</th></tr>
-<tr><td><b>Concurrency</b></td><td>80 (max 1000)</td><td>How many requests one instance handles at once. A servlet app with a Tomcat pool or virtual threads handles 80 easily if it is I/O-bound. Set to 1 only for code that is not thread-safe.</td></tr>
+<tr><td><b>Concurrency</b></td><td>80 (max 1000); <code>gcloud</code>/Terraform set 80 x vCPUs when creating a new service</td><td>How many requests one instance handles at once. A servlet app with a Tomcat pool or virtual threads handles 80 easily if it is I/O-bound. Set to 1 only for code that is not thread-safe.</td></tr>
 <tr><td><b>Min instances</b></td><td>0</td><td>Instances kept warm. 1+ avoids cold starts for user-facing APIs. Billed while idle (at a lower rate).</td></tr>
 <tr><td><b>Max instances</b></td><td>100</td><td>Cap scaling, mostly to protect the database. Max instances x Hikari pool size must stay below the DB connection limit.</td></tr>
 <tr><td><b>CPU / memory</b></td><td>1 vCPU, 512 MiB</td><td>Too small for most Boot apps. Use 1-2 vCPU and 1-2 GiB. The JVM sizes its heap from the container limit (<code>-XX:MaxRAMPercentage=75</code> is a good start).</td></tr>
@@ -271,7 +271,7 @@ flowchart LR
 <tr><td><b>BigQuery export</b></td><td>Writes messages straight into a BigQuery table (optionally using the topic schema).</td><td>Analytics ingestion with no code.</td></tr>
 <tr><td><b>Cloud Storage export</b></td><td>Batches messages into files in a bucket (by size/time).</td><td>Archiving, data lake.</td></tr>
 </table>
-<p>(There is also a Bigtable export subscription in preview.)</p>
+<p>(There is also a Bigtable export subscription.)</p>
 
 <h3>Ack deadline and redelivery</h3>
 <p>When a subscriber receives a message, a timer starts: the <b>ack deadline</b> (default 10 s, configurable 10-600 s). If the message is not acked in time it is redelivered, possibly to another consumer. The Java client automatically <b>extends</b> deadlines (lease management) while your callback is still working, up to a maximum extension period. A <b>nack</b> means "redeliver now (subject to retry policy)".</p>
@@ -300,9 +300,9 @@ sequenceDiagram
 <h3>Ordering, dead letters, retry, filtering</h3>
 <ul>
 <li><b>Ordering keys</b>: enable message ordering on the subscription and set an <code>orderingKey</code> (e.g. order ID) when publishing. Messages with the same key in the same region are delivered in publish order. Different keys are parallel. A failed publish for a key blocks that key until you call <code>resumePublish</code>. Order is per key, never global.</li>
-<li><b>Dead-letter topic</b>: after <i>max delivery attempts</i> (5-100) a message is forwarded to another topic instead of looping forever. The Pub/Sub service agent needs publisher rights on the DLT and subscriber rights on the source subscription. Always attach a subscription to the DLT, or messages there are lost.</li>
+<li><b>Dead-letter topic</b> (DLT): after <i>max delivery attempts</i> (5-100) a message is forwarded to another topic instead of looping forever. The Pub/Sub service agent needs publisher rights on the DLT and subscriber rights on the source subscription. Always attach a subscription to the DLT, or messages there are lost.</li>
 <li><b>Retry policy</b>: "retry immediately" (default) or <b>exponential backoff</b> between a min (default 10 s) and max (up to 600 s). Use backoff so a broken downstream is not hammered.</li>
-<li><b>Filtering</b>: a subscription can have a filter on <i>attributes</i> (not the body), e.g. <code>attributes.type = "OrderCreated"</code>. Non-matching messages are auto-acked and not billed for delivery. The filter cannot be changed after creation.</li>
+<li><b>Filtering</b>: a subscription can have a filter on <i>attributes</i> (not the body), e.g. <code>attributes.type = "OrderCreated"</code>. Non-matching messages are auto-acked; you skip the outbound data fees but still pay message delivery fees for them. The filter cannot be changed after creation.</li>
 <li><b>Schemas</b>: attach an Avro or Protocol Buffers schema to a topic so invalid messages are rejected at publish time.</li>
 </ul>
 <pre><code class="language-bash">gcloud pubsub topics create order-events
@@ -385,7 +385,7 @@ public class BillingListener {
 <tr><td>Backups</td><td>Automated daily backups + <b>PITR</b> (Point-In-Time Recovery) from write-ahead logs. Restore creates or overwrites an instance. Test restores.</td></tr>
 <tr><td>Private IP</td><td>Instance gets an IP inside your VPC via private services access (VPC peering) or Private Service Connect. No public exposure.</td></tr>
 <tr><td>IAM DB authentication</td><td>Log in as a service account instead of a password; the connector or proxy injects a short-lived OAuth token as password. No DB password to rotate.</td></tr>
-<tr><td>Managed connection pooling</td><td>Newer Enterprise Plus feature (built-in pooler) to protect the DB from serverless connection storms.</td></tr>
+<tr><td>Managed connection pooling</td><td>Enterprise Plus only (plus the new network architecture): a Google-run pooler between clients and the DB that absorbs serverless connection storms.</td></tr>
 </table>
 
 <h3>How Java connects</h3>
@@ -482,7 +482,7 @@ spring:
     &lt;extension&gt;
       &lt;groupId&gt;com.google.cloud.artifactregistry&lt;/groupId&gt;
       &lt;artifactId&gt;artifactregistry-maven-wagon&lt;/artifactId&gt;
-      &lt;version&gt;2.2.0&lt;/version&gt;
+      &lt;version&gt;2.2.5&lt;/version&gt;
     &lt;/extension&gt;
   &lt;/extensions&gt;
 &lt;/build&gt;
@@ -613,7 +613,7 @@ management:
     &lt;dependency&gt;
       &lt;groupId&gt;com.google.cloud&lt;/groupId&gt;
       &lt;artifactId&gt;spring-cloud-gcp-dependencies&lt;/artifactId&gt;
-      &lt;version&gt;7.5.2&lt;/version&gt;   &lt;!-- pick the line matching your Boot version --&gt;
+      &lt;version&gt;7.5.2&lt;/version&gt;   &lt;!-- Boot 3.5 line; use 8.x for Boot 4 --&gt;
       &lt;type&gt;pom&lt;/type&gt;
       &lt;scope&gt;import&lt;/scope&gt;
     &lt;/dependency&gt;
@@ -675,7 +675,7 @@ flowchart TB
 <li><b>Logging</b>: ingestion is charged beyond a free tier. Drop debug logs and health check noise with exclusion filters; do not log whole request bodies.</li>
 <li><b>Network</b>: egress to the internet and across regions costs money; keep chatty services and their DBs in one region. Cloud NAT and load balancers have hourly charges plus data processing.</li>
 <li><b>Storage</b>: lifecycle rules to Nearline/Coldline/Archive, and delete old image tags with Artifact Registry cleanup policies.</li>
-<li><b>Pub/Sub</b>: billed by throughput; filtering avoids delivering (and paying for) unneeded messages; batch small messages.</li>
+<li><b>Pub/Sub</b>: billed by throughput; filtering avoids sending unneeded messages to consumers (saves outbound data fees and consumer work); batch small messages.</li>
 <li>Use the <b>Recommender</b> (idle VM, right-sizing and IAM recommendations) and the pricing calculator before you build.</li>
 </ul>
 
