@@ -1,0 +1,1306 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Design patterns for code</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"></script>
+<script src="assets/site.js"></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs></svg>
+<main>
+<h1>Design patterns for code</h1>
+<p class="lead">The design principles (SOLID, DRY, KISS, YAGNI) and the 23 classic GoF (Gang of Four) patterns, each shown in modern Java 21+ and mapped to where you already use it in the JDK (Java Development Kit) and Spring. After this page you can recognise a pattern in a codebase, pick one for a problem, and, just as important, say when not to use one.</p>
+<div class="tldr"><b>In 30 seconds</b><ul>
+<li>A pattern is a <b>named, proven shape</b> for a recurring design problem. The name is half the value: "put a Decorator on it" is a whole sentence of design.</li>
+<li>Principles come first: small focused classes (SRP), depend on interfaces (DIP), prefer composition to inheritance. Most patterns are just these principles applied.</li>
+<li>Spring already implements many patterns for you: Singleton (bean scope), Factory (<code>BeanFactory</code>), Proxy (<code>@Transactional</code>), Template Method (<code>JdbcTemplate</code>), Observer (events), Chain of Responsibility (filters).</li>
+<li>Modern Java (lambdas, records, sealed types, pattern-matching <code>switch</code>) shrinks or replaces several patterns: Strategy and Command become a lambda, Visitor becomes a <code>switch</code>.</li>
+<li>Patterns cost indirection. Use one when the problem is real today, not because it might be one day (YAGNI).</li>
+</ul></div>
+
+<h2 id="what">What a design pattern is <span class="lvl l1">Basics</span></h2>
+<p>A design pattern is like a recipe name in a kitchen: "make a roux" tells another cook exactly what to do without listing every step. In code, a pattern is a reusable solution template for a problem that keeps coming back, described as roles (classes and interfaces) and how they talk to each other.</p>
+<p>The classic catalogue is the 1994 book <i>Design Patterns: Elements of Reusable Object-Oriented Software</i> by Gamma, Helm, Johnson and Vlissides, the <b>Gang of Four (GoF)</b>. It groups 23 patterns into three families:</p>
+<pre class="mermaid">
+flowchart LR
+  P[GoF patterns] --&gt; C["Creational: how objects are made"]
+  P --&gt; S["Structural: how objects are assembled"]
+  P --&gt; B["Behavioral: how objects talk and share work"]
+  C --&gt; C1[Singleton, Factory Method, Abstract Factory, Builder, Prototype]
+  S --&gt; S1[Adapter, Decorator, Proxy, Facade, Composite, Bridge, Flyweight]
+  B --&gt; B1[Strategy, Template Method, Observer, Chain, Command, State, Iterator, Mediator, Memento, Visitor, Interpreter]
+</pre>
+<div class="callout"><b class="t">How to read the diagrams on this page</b>
+They are UML (Unified Modeling Language) class diagrams. <code>A &lt;|-- B</code>: B extends A. <code>A &lt;|.. B</code>: B implements interface A. <code>A *-- B</code>: A owns B (composition). <code>A o-- B</code>: A holds B but does not own its lifecycle (aggregation). <code>A --&gt; B</code>: A uses/references B. <code>A ..&gt; B</code>: A depends on (creates or calls) B.</div>
+<div class="callout warn"><b class="t">Patterns are not goals</b>
+A codebase "with lots of patterns" is not a good codebase. Patterns trade simplicity for flexibility. If you never need the flexibility, you paid for nothing. Start with the plainest code, and refactor <i>towards</i> a pattern when a second or third use case shows up.</div>
+
+<h2 id="solid">SOLID principles <span class="lvl l1">Basics</span></h2>
+<p>SOLID is five rules of thumb (collected by Robert C. Martin) that keep classes small, replaceable and testable. Think of them as the grammar; patterns are the phrases built with it.</p>
+
+<h3>S: Single Responsibility Principle (SRP)</h3>
+<p>A class should have <b>one reason to change</b>, meaning one actor or stakeholder whose requests change it.</p>
+<div class="grid2"><div class="card"><h4>Bad: three reasons to change</h4>
+<pre><code class="language-java">class InvoiceService {
+    Invoice create(Order o) { /* pricing rules */ }
+    void save(Invoice i)    { /* SQL */ }
+    byte[] toPdf(Invoice i) { /* layout */ }
+}</code></pre></div>
+<div class="card"><h4>Good: one job each</h4>
+<pre><code class="language-java">class InvoiceCalculator { Invoice create(Order o) { ... } }
+interface InvoiceRepository { void save(Invoice i); }
+class InvoicePdfRenderer { byte[] render(Invoice i) { ... } }</code></pre></div></div>
+
+<h3>O: Open/Closed Principle (OCP)</h3>
+<p>Open for <b>extension</b>, closed for <b>modification</b>: add behaviour by adding code, not by editing a growing <code>if/else</code>.</p>
+<div class="grid2"><div class="card"><h4>Bad: edit this method for every new type</h4>
+<pre><code class="language-java">double discount(String type, double amount) {
+    if (type.equals("VIP")) return amount * 0.2;
+    else if (type.equals("STUDENT")) return amount * 0.1;
+    return 0;
+}</code></pre></div>
+<div class="card"><h4>Good: new type = new class</h4>
+<pre><code class="language-java">interface DiscountPolicy { double discount(double amount); }
+class VipDiscount implements DiscountPolicy {
+    public double discount(double a) { return a * 0.2; }
+}
+// adding StudentDiscount touches no existing code</code></pre></div></div>
+<p>Nuance: with a <b>sealed</b> hierarchy and an exhaustive <code>switch</code> (see <a href="#visitor">Visitor</a>), modifying the switch is fine because the compiler finds every place you forgot. OCP matters most at module boundaries where you cannot edit the code.</p>
+
+<h3>L: Liskov Substitution Principle (LSP)</h3>
+<p>A subtype must be usable wherever its parent is expected, without surprising the caller (no stronger preconditions, no weaker guarantees, no new exceptions).</p>
+<div class="grid2"><div class="card"><h4>Bad: Square breaks Rectangle's contract</h4>
+<pre><code class="language-java">class Rectangle { void setWidth(int w); void setHeight(int h); }
+class Square extends Rectangle {
+    @Override void setWidth(int w) { super.setWidth(w); super.setHeight(w); }
+}
+// r.setWidth(2); r.setHeight(5); r.area() == 10?  Not for a Square.</code></pre></div>
+<div class="card"><h4>Good: no false "is-a"</h4>
+<pre><code class="language-java">sealed interface Shape permits Rect, Square { int area(); }
+record Rect(int w, int h) implements Shape { public int area() { return w * h; } }
+record Square(int side) implements Shape { public int area() { return side * side; } }</code></pre></div></div>
+<p>JDK example of an LSP smell: <code>List.of(...)</code> returns a <code>List</code> whose <code>add</code> throws <code>UnsupportedOperationException</code>. It is documented as optional, but it still surprises people.</p>
+
+<h3>I: Interface Segregation Principle (ISP)</h3>
+<p>Clients should not depend on methods they do not use. Many small interfaces beat one fat one.</p>
+<div class="grid2"><div class="card"><h4>Bad</h4>
+<pre><code class="language-java">interface Worker { void work(); void eat(); void sleep(); }
+class Robot implements Worker {
+    public void eat()   { throw new UnsupportedOperationException(); }
+    ...
+}</code></pre></div>
+<div class="card"><h4>Good</h4>
+<pre><code class="language-java">interface Workable { void work(); }
+interface Feedable { void eat(); }
+class Robot implements Workable { public void work() { ... } }
+class Human implements Workable, Feedable { ... }</code></pre></div></div>
+<p>Spring Data does this well: <code>Repository</code> (marker), <code>CrudRepository</code>, <code>PagingAndSortingRepository</code>, <code>ListCrudRepository</code>: pick only what you need.</p>
+
+<h3>D: Dependency Inversion Principle (DIP)</h3>
+<p>High-level policy should not depend on low-level details; both depend on an <b>abstraction</b>, and the abstraction is owned by the high-level side.</p>
+<div class="grid2"><div class="card"><h4>Bad: service hard-wires a concrete class</h4>
+<pre><code class="language-java">class OrderService {
+    private final MySqlOrderDao dao = new MySqlOrderDao();
+}</code></pre></div>
+<div class="card"><h4>Good: depend on an interface, get it injected</h4>
+<pre><code class="language-java">interface OrderRepository { void save(Order o); }
+@Service
+class OrderService {
+    private final OrderRepository repo;
+    OrderService(OrderRepository repo) { this.repo = repo; }
+}</code></pre></div></div>
+<pre class="mermaid">
+classDiagram
+  direction LR
+  class OrderService
+  class OrderRepository {
+    &lt;&lt;interface&gt;&gt;
+    +save(Order)
+  }
+  class JpaOrderRepository
+  class InMemoryOrderRepository
+  OrderService --&gt; OrderRepository
+  OrderRepository &lt;|.. JpaOrderRepository
+  OrderRepository &lt;|.. InMemoryOrderRepository
+</pre>
+<p>DIP is the principle; <b>Dependency Injection (DI)</b> is the technique (someone else passes the dependency in); <b>Inversion of Control (IoC)</b> is the container doing it for you. See <a href="spring-basics.html">Spring Boot basics</a>.</p>
+
+<h2 id="principles">DRY, KISS, YAGNI and two golden rules <span class="lvl l1">Basics</span></h2>
+<table>
+<tr><th>Principle</th><th>Meaning</th><th>Watch out</th></tr>
+<tr><td><b>DRY</b> (Don't Repeat Yourself)</td><td>Every piece of <i>knowledge</i> (a business rule, a format) has one authoritative place.</td><td>DRY is about knowledge, not identical-looking lines. Two pieces of code that look alike but change for different reasons should stay separate; merging them creates a wrong abstraction. "Rule of three": extract on the third copy.</td></tr>
+<tr><td><b>KISS</b> (Keep It Simple, Stupid)</td><td>The simplest design that works is the best one until proven otherwise.</td><td>Simple is not the same as easy or short: a clear 20-line method beats a clever 3-line stream nobody can debug.</td></tr>
+<tr><td><b>YAGNI</b> (You Aren't Gonna Need It)</td><td>Do not build hooks, options and abstractions for imagined future needs.</td><td>Not an excuse to skip things you do need now: validation, error handling, tests.</td></tr>
+<tr><td><b>Composition over inheritance</b></td><td>Build behaviour by holding other objects (has-a) instead of extending classes (is-a).</td><td>Inheritance is fine for a true, stable is-a relationship and for designed-for-extension frameworks.</td></tr>
+<tr><td><b>Program to an interface</b></td><td>Declare variables and parameters by the abstraction: <code>List&lt;Order&gt; orders = new ArrayList&lt;&gt;()</code>.</td><td>No need for an interface with exactly one implementation forever; Spring can proxy classes too (CGLIB). Add the interface when there is a second implementation or a module boundary.</td></tr>
+</table>
+<h3>Why composition beats inheritance</h3>
+<p>Effective Java (Item 18) shows the classic trap: extending <code>HashSet</code> to count added elements. <code>addAll</code> internally calls <code>add</code>, so every element is counted twice. Your subclass depends on the parent's private implementation details (the <b>fragile base class</b> problem).</p>
+<pre><code class="language-java">// Good: hold a Set and forward to it (composition)
+class CountingSet&lt;E&gt; {
+    private final Set&lt;E&gt; inner;       // any Set, injected
+    private int added = 0;
+    CountingSet(Set&lt;E&gt; inner) { this.inner = inner; }
+    boolean add(E e) { added++; return inner.add(e); }
+    boolean addAll(Collection&lt;? extends E&gt; c) {
+        added += c.size(); return inner.addAll(c); // inner's internals don't matter
+    }
+}</code></pre>
+<p>This "wrap and forward" shape is exactly the <a href="#decorator">Decorator</a> pattern.</p>
+
+<h2 id="creational">Creational patterns <span class="lvl l1">Basics</span></h2>
+<p>Creational patterns answer "who creates this object, and how?" They hide <code>new</code> behind something you can change later.</p>
+
+<h3 id="singleton">Singleton</h3>
+<p><b>Intent:</b> ensure a class has exactly one instance and give global access to it.</p>
+<pre class="mermaid">
+classDiagram
+  class Singleton {
+    -Singleton INSTANCE$
+    -Singleton()
+    +getInstance()$ Singleton
+  }
+  Client ..&gt; Singleton : getInstance
+</pre>
+<pre><code class="language-java">// 1. Best plain-Java form (Effective Java Item 3): an enum.
+//    Thread-safe, serialization-safe, reflection-safe, for free.
+public enum IdGenerator {
+    INSTANCE;
+    private final AtomicLong next = new AtomicLong();
+    public long nextId() { return next.incrementAndGet(); }
+}
+long id = IdGenerator.INSTANCE.nextId();
+
+// 2. Lazy holder idiom: lazy and thread-safe thanks to class-initialization rules, no locks.
+public final class Config {
+    private Config() {}
+    private static class Holder { static final Config INSTANCE = new Config(); }
+    public static Config get() { return Holder.INSTANCE; }
+}</code></pre>
+<p><b>In the JDK / Spring:</b> <code>Runtime.getRuntime()</code>, <code>Collections.emptyList()</code>. In Spring, every bean is a <b>singleton by default</b>, but "singleton" there means <i>one instance per <code>ApplicationContext</code></i>, not one per JVM (Java Virtual Machine) via a static field.</p>
+<div class="callout ok"><b class="t">Why Spring makes hand-written Singletons mostly unnecessary</b>
+Annotate the class with <code>@Service</code> or <code>@Component</code> and inject it. You get one shared instance <i>and</i> you can replace it with a mock in tests, configure it per profile, and see its dependencies in the constructor. A static <code>getInstance()</code> gives you a hidden global dependency that tests cannot swap.</div>
+<div class="callout warn"><b class="t">When NOT to use it</b>
+For anything with mutable state shared across threads unless it is thread-safe (a Spring singleton bean serves all requests concurrently, see <a href="multithreading.html">Multithreading</a>). Avoid double-checked locking unless the field is <code>volatile</code>; prefer the enum or holder idiom. Avoid it as a shortcut for passing dependencies.</div>
+
+<h3 id="factory-method">Factory Method</h3>
+<p><b>Intent:</b> let a method decide which concrete class to instantiate, so callers depend only on the product's interface.</p>
+<pre class="mermaid">
+classDiagram
+  class Notifier {
+    &lt;&lt;interface&gt;&gt;
+    +send(String msg)
+  }
+  class EmailNotifier
+  class SmsNotifier
+  class NotifierFactory {
+    +of(Channel c)$ Notifier
+  }
+  Notifier &lt;|.. EmailNotifier
+  Notifier &lt;|.. SmsNotifier
+  NotifierFactory ..&gt; Notifier : creates
+</pre>
+<pre><code class="language-java">sealed interface Notifier permits EmailNotifier, SmsNotifier { void send(String msg); }
+record EmailNotifier(String from) implements Notifier { public void send(String m) { ... } }
+record SmsNotifier(String senderId) implements Notifier { public void send(String m) { ... } }
+
+enum Channel { EMAIL, SMS }
+
+final class Notifiers {
+    static Notifier of(Channel c) {                     // static factory method
+        return switch (c) {                             // exhaustive: compiler checks every enum value
+            case EMAIL -&gt; new EmailNotifier("noreply@example.com");
+            case SMS   -&gt; new SmsNotifier("SHOP");
+        };
+    }
+}</code></pre>
+<p>The textbook GoF form has an abstract <code>createProduct()</code> method that subclasses override. In modern Java the <b>static factory method</b> (Effective Java Item 1) is far more common: it has a name, can cache, and can return a subtype.</p>
+<p><b>In the JDK / Spring:</b> <code>List.of()</code>, <code>Optional.of()</code>, <code>Integer.valueOf()</code> (caches -128..127), <code>Calendar.getInstance()</code>, <code>NumberFormat.getInstance()</code>. Spring's <code>FactoryBean&lt;T&gt;</code> and every <code>@Bean</code> method are factory methods.</p>
+<div class="callout warn"><b class="t">When NOT to use it</b>
+When there is one concrete type and no reason to hide it: <code>new ArrayList&lt;&gt;()</code> is fine. In Spring, if the choice depends on configuration, let the container pick (<code>@Profile</code>, <code>@ConditionalOnProperty</code>) instead of writing a factory.</div>
+
+<h3 id="abstract-factory">Abstract Factory</h3>
+<p><b>Intent:</b> create <b>families</b> of related objects that must be used together, without naming their concrete classes.</p>
+<pre class="mermaid">
+classDiagram
+  class StorageFactory {
+    &lt;&lt;interface&gt;&gt;
+    +blobStore() BlobStore
+    +queue() MessageQueue
+  }
+  class GcpFactory
+  class LocalFactory
+  class BlobStore {
+    &lt;&lt;interface&gt;&gt;
+  }
+  class MessageQueue {
+    &lt;&lt;interface&gt;&gt;
+  }
+  StorageFactory &lt;|.. GcpFactory
+  StorageFactory &lt;|.. LocalFactory
+  GcpFactory ..&gt; BlobStore : Cloud Storage
+  GcpFactory ..&gt; MessageQueue : Pub-Sub
+  LocalFactory ..&gt; BlobStore : files
+  LocalFactory ..&gt; MessageQueue : in-memory
+</pre>
+<pre><code class="language-java">interface StorageFactory {
+    BlobStore blobStore();
+    MessageQueue queue();
+}
+final class LocalFactory implements StorageFactory {
+    public BlobStore blobStore()  { return new FileBlobStore(Path.of("/tmp/blobs")); }
+    public MessageQueue queue()   { return new InMemoryQueue(); }
+}
+// Client gets one factory and never mixes a GCS store with an in-memory queue by accident.
+class ReportJob {
+    private final BlobStore store; private final MessageQueue queue;
+    ReportJob(StorageFactory f) { this.store = f.blobStore(); this.queue = f.queue(); }
+}</code></pre>
+<p><b>In the JDK / Spring:</b> <code>DocumentBuilderFactory</code>, <code>javax.xml.transform.TransformerFactory</code>, JDBC's <code>Connection</code> (creates matching <code>Statement</code>s for one driver). In Spring, a <code>@Configuration</code> class with <code>@Profile("local")</code> holding several <code>@Bean</code> methods <i>is</i> an abstract factory chosen by the container.</p>
+<div class="callout warn"><b class="t">When NOT to use it</b>
+When there is only one family. Adding a new product type means changing the factory interface and every implementation, so it suits stable product sets.</div>
+
+<h3 id="builder">Builder</h3>
+<p><b>Intent:</b> construct a complex object step by step, especially one with many optional parameters, and end with an immutable result.</p>
+<pre class="mermaid">
+classDiagram
+  class HttpRequestSpec {
+    -String url
+    -Duration timeout
+    -Map headers
+    +builder()$ Builder
+  }
+  class Builder {
+    +url(String) Builder
+    +timeout(Duration) Builder
+    +header(String, String) Builder
+    +build() HttpRequestSpec
+  }
+  HttpRequestSpec ..&gt; Builder : builder() creates
+  Builder ..&gt; HttpRequestSpec : build() creates
+</pre>
+<pre><code class="language-java">public record HttpRequestSpec(String url, Duration timeout, Map&lt;String, String&gt; headers) {
+    public HttpRequestSpec {                       // compact constructor: validate and copy
+        Objects.requireNonNull(url, "url");
+        headers = Map.copyOf(headers);
+    }
+    public static Builder builder() { return new Builder(); }
+
+    public static final class Builder {
+        private String url;
+        private Duration timeout = Duration.ofSeconds(5);   // sensible default
+        private final Map&lt;String, String&gt; headers = new LinkedHashMap&lt;&gt;();
+        public Builder url(String u)                { this.url = u; return this; }
+        public Builder timeout(Duration t)          { this.timeout = t; return this; }
+        public Builder header(String k, String v)   { headers.put(k, v); return this; }
+        public HttpRequestSpec build()              { return new HttpRequestSpec(url, timeout, headers); }
+    }
+}
+var spec = HttpRequestSpec.builder().url("https://api.example.com").header("Accept", "application/json").build();</code></pre>
+<p><b>Lombok:</b> <code>@Builder</code> generates the same code for a class or a record (<code>@Builder public record User(String name, int age) {}</code>); add <code>toBuilder = true</code> for copy-with-changes. Without Lombok, a record "wither" (<code>User withAge(int a) { return new User(name, a); }</code>) often replaces a builder for small types.</p>
+<p><b>In the JDK / Spring:</b> <code>StringBuilder</code>, <code>HttpRequest.newBuilder()</code>, <code>HttpClient.newBuilder()</code>, <code>Thread.ofVirtual().name("w").start(r)</code> (Java 21), Spring's <code>RestClient.builder()</code>, <code>UriComponentsBuilder</code>, <code>ResponseEntity.ok().header(...).body(x)</code>.</p>
+<div class="callout warn"><b class="t">When NOT to use it</b>
+For 2 or 3 required fields: a constructor or record is clearer and the compiler enforces that all values are given. A builder moves "you forgot a required field" from compile time to run time, so validate in <code>build()</code>.</div>
+
+<h3 id="prototype">Prototype</h3>
+<p><b>Intent:</b> create new objects by copying an existing, pre-configured instance.</p>
+<pre class="mermaid">
+classDiagram
+  class Prototype {
+    &lt;&lt;interface&gt;&gt;
+    +copy() Prototype
+  }
+  class DocumentTemplate {
+    +copy() DocumentTemplate
+  }
+  Prototype &lt;|.. DocumentTemplate
+  Client ..&gt; Prototype : copy
+</pre>
+<pre><code class="language-java">// Effective Java Item 13: avoid Cloneable/clone(). Use a copy constructor or copy method.
+final class DocumentTemplate {
+    private final List&lt;String&gt; sections;
+    private String title;
+    DocumentTemplate(String title, List&lt;String&gt; sections) { this.title = title; this.sections = new ArrayList&lt;&gt;(sections); }
+    DocumentTemplate(DocumentTemplate other) { this(other.title, other.sections); }  // deep enough copy
+    DocumentTemplate copy() { return new DocumentTemplate(this); }
+}
+// With records you rarely need it: they are immutable, so you share instead of copying.</code></pre>
+<p><b>In the JDK / Spring:</b> <code>Object.clone()</code> / <code>Cloneable</code> (the flawed original), <code>ArrayList(Collection)</code> copy constructors. Spring's <b>prototype scope</b> (<code>@Scope("prototype")</code>) is related in name only: the container creates a new instance from the bean <i>definition</i> each time, it does not copy one.</p>
+<div class="callout warn"><b class="t">When NOT to use it</b>
+With immutable objects (just share them). Beware shallow copies: copying a reference to a mutable list means both objects share it.</div>
+
+<h2 id="structural">Structural patterns <span class="lvl l2">How it works</span></h2>
+<p>Structural patterns are about wiring objects together: wrapping one in another, hiding a group behind one door, or treating a tree like a single item. Several look identical in a class diagram (a wrapper holding an interface); the difference is the <b>intent</b>.</p>
+<table>
+<tr><th>Pattern</th><th>Wraps</th><th>Interface it exposes</th><th>Why</th></tr>
+<tr><td>Adapter</td><td>one object</td><td>a <b>different</b> one</td><td>make incompatible things fit</td></tr>
+<tr><td>Decorator</td><td>one object</td><td>the <b>same</b> one</td><td>add behaviour, stackable</td></tr>
+<tr><td>Proxy</td><td>one object</td><td>the <b>same</b> one</td><td>control access (lazy, remote, security, transactions)</td></tr>
+<tr><td>Facade</td><td>a whole subsystem</td><td>a <b>simpler</b> one</td><td>hide complexity</td></tr>
+</table>
+
+<h3 id="adapter">Adapter</h3>
+<p><b>Intent:</b> convert the interface of a class into the one clients expect, like a travel plug adapter.</p>
+<pre class="mermaid">
+classDiagram
+  direction LR
+  class PaymentGateway {
+    &lt;&lt;interface&gt;&gt;
+    +charge(Money amount, String customerId) PaymentResult
+  }
+  class StripeAdapter {
+    -LegacyStripeClient client
+    +charge(Money, String) PaymentResult
+  }
+  class LegacyStripeClient {
+    +createCharge(long cents, String cur, String cust) Map
+  }
+  CheckoutService --&gt; PaymentGateway
+  PaymentGateway &lt;|.. StripeAdapter
+  StripeAdapter --&gt; LegacyStripeClient : delegates
+</pre>
+<pre><code class="language-java">public interface PaymentGateway { PaymentResult charge(Money amount, String customerId); }
+
+@Component
+class StripeAdapter implements PaymentGateway {
+    private final LegacyStripeClient client;          // third-party API we can't change
+    StripeAdapter(LegacyStripeClient client) { this.client = client; }
+
+    @Override public PaymentResult charge(Money amount, String customerId) {
+        Map&lt;String, Object&gt; raw = client.createCharge(amount.cents(), amount.currency().getCurrencyCode(), customerId);
+        return new PaymentResult((String) raw.get("id"), "succeeded".equals(raw.get("status")));
+    }
+}</code></pre>
+<p><b>In the JDK / Spring:</b> <code>Arrays.asList()</code> (array as a <code>List</code>), <code>InputStreamReader</code> (bytes to chars), <code>Collections.enumeration()</code>. Spring MVC's <code>HandlerAdapter</code> lets the <code>DispatcherServlet</code> call <code>@Controller</code> methods, <code>HttpRequestHandler</code>s and others through one interface. In hexagonal architecture, every "adapter" around your domain is this pattern (see <a href="patterns-system.html">System design patterns</a>).</p>
+<div class="callout warn"><b class="t">When NOT to use it</b>
+When you own both sides: just change one interface. Keep adapters thin: mapping only, no business logic.</div>
+
+<h3 id="decorator">Decorator</h3>
+<p><b>Intent:</b> add responsibilities to an object dynamically by wrapping it in another object with the same interface. Wrappers can be stacked like layers of clothing.</p>
+<pre class="mermaid">
+classDiagram
+  class PriceService {
+    &lt;&lt;interface&gt;&gt;
+    +price(String sku) Money
+  }
+  class DbPriceService
+  class CachingPriceService {
+    -PriceService inner
+  }
+  class LoggingPriceService {
+    -PriceService inner
+  }
+  PriceService &lt;|.. DbPriceService
+  PriceService &lt;|.. CachingPriceService
+  PriceService &lt;|.. LoggingPriceService
+  CachingPriceService o-- PriceService
+  LoggingPriceService o-- PriceService
+</pre>
+<pre><code class="language-java">interface PriceService { Money price(String sku); }
+
+final class CachingPriceService implements PriceService {
+    private final PriceService inner;
+    private final Map&lt;String, Money&gt; cache = new ConcurrentHashMap&lt;&gt;();
+    CachingPriceService(PriceService inner) { this.inner = inner; }
+    public Money price(String sku) { return cache.computeIfAbsent(sku, inner::price); }
+}
+
+// LoggingPriceService looks the same: hold inner, log, delegate.
+
+PriceService svc = new LoggingPriceService(new CachingPriceService(new DbPriceService(ds)));</code></pre>
+<p><b>In the JDK / Spring:</b> <code>java.io</code> is the textbook example: <code>new BufferedReader(new InputStreamReader(new FileInputStream(f)))</code>. Also <code>Collections.unmodifiableList()</code> and <code>Collections.synchronizedMap()</code>. Spring: <code>ServerHttpRequestDecorator</code> in WebFlux, <code>ContentCachingRequestWrapper</code>.</p>
+<div class="callout warn"><b class="t">When NOT to use it</b>
+When the cross-cutting concern applies to many beans: use AOP (Aspect-Oriented Programming) or an annotation like <code>@Cacheable</code> instead of hand-writing a wrapper for each. Deep stacks are hard to debug and order matters (cache outside or inside logging?).</div>
+
+<h3 id="proxy">Proxy</h3>
+<p><b>Intent:</b> provide a stand-in that controls access to the real object: lazy creation, remote calls, access checks, or adding work before and after a call. Structurally like a Decorator, but the client usually does not know (or choose) that a proxy is there.</p>
+<pre class="mermaid">
+classDiagram
+  direction LR
+  class OrderService {
+    &lt;&lt;interface&gt;&gt;
+    +placeOrder(Order)
+  }
+  class OrderServiceImpl
+  class TransactionalProxy {
+    -OrderService target
+    +placeOrder(Order)
+  }
+  Controller --&gt; OrderService
+  OrderService &lt;|.. OrderServiceImpl
+  OrderService &lt;|.. TransactionalProxy
+  TransactionalProxy --&gt; OrderServiceImpl : begin, call, commit
+</pre>
+<p>Plain Java can build one at runtime with <code>java.lang.reflect.Proxy.newProxyInstance(loader, interfaces, invocationHandler)</code>: every call on the proxy goes to your <code>InvocationHandler</code>, which can do work and then call the real target.</p>
+<h4>How Spring AOP uses Proxy</h4>
+<p>When a bean has <code>@Transactional</code>, <code>@Cacheable</code>, <code>@Async</code>, <code>@PreAuthorize</code> or a matching <code>@Aspect</code>, Spring does not inject the bean itself. It injects a <b>proxy</b>: a JDK dynamic proxy if you ask for interface proxies, otherwise (the Spring Boot default) a <b>CGLIB</b> (Code Generation Library) subclass generated at runtime. The proxy runs the "advice" (open transaction, check cache) and then calls the real method.</p>
+<pre class="mermaid">
+sequenceDiagram
+  participant C as Controller
+  participant P as Proxy (CGLIB subclass)
+  participant T as TransactionInterceptor
+  participant S as Real OrderService
+  C-&gt;&gt;P: placeOrder(order)
+  P-&gt;&gt;T: invoke
+  T-&gt;&gt;T: begin transaction
+  T-&gt;&gt;S: placeOrder(order)
+  S--&gt;&gt;T: return
+  T-&gt;&gt;T: commit (or rollback on RuntimeException)
+  T--&gt;&gt;P: return
+  P--&gt;&gt;C: result
+</pre>
+<div class="callout bad"><b class="t">The self-invocation trap</b>
+A call from one method of a bean to another method of the <i>same</i> bean (<code>this.doWork()</code>) does not go through the proxy, so <code>@Transactional</code> on <code>doWork()</code> is silently ignored. Also, CGLIB cannot proxy <code>final</code> classes or <code>final</code>/<code>private</code> methods. Details in <a href="spring-basics.html">Spring Boot basics</a> and <a href="spring-core.html">Spring core</a>.</div>
+<p><b>Other examples:</b> Hibernate lazy-loading proxies for entities, Spring Data repository interfaces (a proxy implements them at runtime), <code>@FeignClient</code> and HTTP interface clients (<code>@HttpExchange</code>, Spring 6+), Java RMI (Remote Method Invocation) stubs.</p>
+<div class="callout warn"><b class="t">When NOT to use it</b>
+Hand-writing proxies when Spring AOP or an annotation already does the job. Proxies hide cost: a getter on a lazy Hibernate proxy can fire a SQL query (see <a href="jpa-hibernate.html">JPA and Hibernate</a>).</div>
+
+<h3 id="facade">Facade</h3>
+<p><b>Intent:</b> give a simple, high-level interface to a complicated subsystem, like a hotel concierge who calls the restaurant, taxi and theatre for you.</p>
+<pre class="mermaid">
+classDiagram
+  class CheckoutFacade {
+    +checkout(Cart, Customer) OrderConfirmation
+  }
+  CheckoutFacade --&gt; InventoryService
+  CheckoutFacade --&gt; PricingService
+  CheckoutFacade --&gt; PaymentGateway
+  CheckoutFacade --&gt; ShippingService
+  CheckoutFacade --&gt; EmailService
+  Controller --&gt; CheckoutFacade
+</pre>
+<pre><code class="language-java">@Service
+@RequiredArgsConstructor   // Lombok: constructor for final fields
+class CheckoutFacade {
+    private final InventoryService inventory;
+    private final PricingService pricing;
+    private final PaymentGateway payments;
+    private final ShippingService shipping;
+
+    @Transactional
+    public OrderConfirmation checkout(Cart cart, Customer customer) {
+        inventory.reserve(cart.items());
+        Money total = pricing.total(cart, customer);
+        PaymentResult paid = payments.charge(total, customer.id());
+        Shipment s = shipping.schedule(cart, customer.address());
+        return new OrderConfirmation(paid.id(), s.trackingNo(), total);
+    }
+}</code></pre>
+<p><b>In the JDK / Spring:</b> <code>java.net.http.HttpClient</code> over sockets and TLS (Transport Layer Security), SLF4J (Simple Logging Facade for Java) is a facade over Logback/Log4j. Spring's <code>JdbcTemplate</code> and <code>RestClient</code> are facades too; an application <b>service layer</b> is usually a facade over repositories and clients.</p>
+<div class="callout warn"><b class="t">When NOT to use it</b>
+When it becomes a "god class" that every feature edits. A facade should orchestrate, not contain the business rules of its subsystems.</div>
+
+<h3 id="composite">Composite</h3>
+<p><b>Intent:</b> compose objects into trees and let clients treat a single item and a group the same way.</p>
+<pre class="mermaid">
+classDiagram
+  class PricedItem {
+    &lt;&lt;interface&gt;&gt;
+    +price() BigDecimal
+  }
+  class Product
+  class Bundle {
+    -List~PricedItem~ children
+  }
+  PricedItem &lt;|.. Product
+  PricedItem &lt;|.. Bundle
+  Bundle o-- PricedItem : children
+</pre>
+<pre><code class="language-java">sealed interface PricedItem permits Product, Bundle { BigDecimal price(); }
+
+record Product(String sku, BigDecimal price) implements PricedItem {}
+
+record Bundle(String name, List&lt;PricedItem&gt; children, BigDecimal discount) implements PricedItem {
+    public BigDecimal price() {
+        BigDecimal sum = children.stream().map(PricedItem::price).reduce(BigDecimal.ZERO, BigDecimal::add);
+        return sum.subtract(discount);
+    }
+}
+var gamingSetup = new Bundle("Setup", List.of(
+        new Product("PC", new BigDecimal("1200")),
+        new Bundle("Peripherals", List.of(new Product("Mouse", new BigDecimal("50")),
+                                          new Product("Keyboard", new BigDecimal("90"))), BigDecimal.TEN)),
+        new BigDecimal("100"));
+gamingSetup.price(); // 1230</code></pre>
+<p><b>In the JDK / Spring:</b> AWT/Swing <code>Container</code> holding <code>Component</code>s, file trees (<code>Path</code>), Spring's <code>CompositeCacheManager</code>, Micrometer's <code>CompositeMeterRegistry</code>.</p>
+<div class="callout warn"><b class="t">When NOT to use it</b>
+When the data is not really a tree, or when leaves and groups need very different operations (you end up with methods that throw on leaves).</div>
+
+<h3 id="bridge">Bridge</h3>
+<p><b>Intent:</b> split one class that varies in two independent directions into two hierarchies (abstraction and implementation) joined by composition, so you avoid N x M subclasses.</p>
+<pre class="mermaid">
+classDiagram
+  class Notification {
+    &lt;&lt;abstract&gt;&gt;
+    #MessageSender sender
+    +notify(User)*
+  }
+  class OrderShippedNotification
+  class PasswordResetNotification
+  class MessageSender {
+    &lt;&lt;interface&gt;&gt;
+    +send(String to, String body)
+  }
+  class EmailSender
+  class SmsSender
+  Notification &lt;|-- OrderShippedNotification
+  Notification &lt;|-- PasswordResetNotification
+  Notification o-- MessageSender : bridge
+  MessageSender &lt;|.. EmailSender
+  MessageSender &lt;|.. SmsSender
+</pre>
+<pre><code class="language-java">interface MessageSender { void send(String to, String body); }
+
+abstract class Notification {
+    protected final MessageSender sender;          // the "bridge"
+    protected Notification(MessageSender sender) { this.sender = sender; }
+    abstract void notify(User u);
+}
+final class PasswordResetNotification extends Notification {
+    PasswordResetNotification(MessageSender s) { super(s); }
+    void notify(User u) { sender.send(u.contact(), "Reset link: " + u.resetLink()); }
+}
+// 2 notification kinds x 2 channels = 4 combinations, but only 2 + 2 classes.</code></pre>
+<p><b>In the JDK / Spring:</b> JDBC is the big one: your code uses <code>java.sql</code> interfaces (abstraction), the driver supplies the implementation. SLF4J API vs binding, JPA (Jakarta Persistence API) vs Hibernate.</p>
+<div class="callout warn"><b class="t">When NOT to use it</b>
+When only one dimension varies. Bridge is a design-up-front decision; if you only have one implementation, it is YAGNI.</div>
+
+<h3 id="flyweight">Flyweight</h3>
+<p><b>Intent:</b> share many small, immutable objects instead of creating duplicates, to save memory. The shared part is <i>intrinsic</i> state; the varying part (<i>extrinsic</i> state) is passed in by the caller.</p>
+<pre class="mermaid">
+classDiagram
+  class Glyphs {
+    -Map cache
+    +of(char c, String font)$ Glyph
+  }
+  class Glyph {
+    +char symbol
+    +String font
+    +draw(int x, int y)
+  }
+  Glyphs o-- Glyph : caches
+  Editor ..&gt; Glyphs
+</pre>
+<pre><code class="language-java">record Glyph(char symbol, String font) { void draw(int x, int y) { ... } }   // immutable = safe to share
+
+final class Glyphs {
+    private static final Map&lt;Glyph, Glyph&gt; CACHE = new ConcurrentHashMap&lt;&gt;();
+    static Glyph of(char c, String font) {
+        var key = new Glyph(c, font);
+        return CACHE.computeIfAbsent(key, k -&gt; k);   // one instance per (char, font)
+    }
+}
+// A million characters on screen, maybe 200 Glyph objects. Positions (x, y) are extrinsic.</code></pre>
+<p><b>In the JDK / Spring:</b> <code>Integer.valueOf(int)</code> caches -128..127 (that is why <code>==</code> on boxed integers "works" for small numbers and breaks for large ones), <code>Boolean.valueOf</code>, the <code>String</code> pool and <code>String.intern()</code>, <code>Enum</code> constants.</p>
+<div class="callout warn"><b class="t">When NOT to use it</b>
+Unless profiling shows memory pressure from many duplicates. The objects must be immutable, and an unbounded cache is a memory leak.</div>
+
+<h2 id="behavioral">Behavioral patterns <span class="lvl l2">How it works</span></h2>
+<p>Behavioral patterns are about who does what and who talks to whom: swapping algorithms, reacting to events, passing requests along, and modelling states.</p>
+
+<h3 id="strategy">Strategy</h3>
+<p><b>Intent:</b> define a family of interchangeable algorithms behind one interface, and choose one at runtime. Like choosing car, bike or train in a route planner: same question, different algorithm.</p>
+<pre class="mermaid">
+classDiagram
+  direction LR
+  class ShippingCalculator {
+    -Map~String,ShippingStrategy~ strategies
+    +quote(Parcel, String carrier) Money
+  }
+  class ShippingStrategy {
+    &lt;&lt;interface&gt;&gt;
+    +cost(Parcel) Money
+  }
+  ShippingCalculator o-- ShippingStrategy
+  ShippingStrategy &lt;|.. DhlStrategy
+  ShippingStrategy &lt;|.. UpsStrategy
+  ShippingStrategy &lt;|.. PickupStrategy
+</pre>
+<pre><code class="language-java">public interface ShippingStrategy { Money cost(Parcel p); }
+
+@Component("dhl")    class DhlStrategy    implements ShippingStrategy { public Money cost(Parcel p) { ... } }
+@Component("ups")    class UpsStrategy    implements ShippingStrategy { public Money cost(Parcel p) { ... } }
+@Component("pickup") class PickupStrategy implements ShippingStrategy { public Money cost(Parcel p) { return Money.ZERO; } }
+
+@Service
+class ShippingCalculator {
+    private final Map&lt;String, ShippingStrategy&gt; strategies;   // Spring injects ALL beans of the type, keyed by bean name
+
+    ShippingCalculator(Map&lt;String, ShippingStrategy&gt; strategies) { this.strategies = strategies; }
+
+    Money quote(Parcel p, String carrier) {
+        var s = strategies.get(carrier);
+        if (s == null) throw new IllegalArgumentException("Unknown carrier: " + carrier);
+        return s.cost(p);
+    }
+}</code></pre>
+<div class="callout ok"><b class="t">Spring map-of-beans and list-of-beans injection</b>
+Spring can inject <code>Map&lt;String, T&gt;</code> (bean name to bean) or <code>List&lt;T&gt;</code> (all beans of type T, ordered by <code>@Order</code> / <code>Ordered</code>). Adding a new strategy is adding one annotated class: no switch to edit (Open/Closed). If the key should come from the strategy itself, inject a <code>List</code> and build the map: <code>list.stream().collect(toMap(ShippingStrategy::carrier, identity()))</code>.</div>
+<p><b>Lambda version</b> (no classes needed when the algorithm is a few lines): <code>Comparator</code> is the most-used Strategy in Java.</p>
+<pre><code class="language-java">orders.sort(Comparator.comparing(Order::createdAt).reversed());
+Map&lt;String, Function&lt;Parcel, Money&gt;&gt; rules = Map.of(
+        "flat",   p -&gt; Money.of(5),
+        "weight", p -&gt; Money.of(p.kg() * 2));</code></pre>
+<p><b>In the JDK / Spring:</b> <code>Comparator</code>, <code>ThreadPoolExecutor</code>'s <code>RejectedExecutionHandler</code>. Spring: <code>PasswordEncoder</code>, <code>CacheManager</code>, <code>PlatformTransactionManager</code>, <code>HttpMessageConverter</code>s.</p>
+<div class="callout warn"><b class="t">When NOT to use it</b>
+For two branches that will never grow, an <code>if</code> is clearer. If the "strategies" are really a closed set of data variants, a sealed type with a <code>switch</code> may be simpler.</div>
+
+<h3 id="template-method">Template Method</h3>
+<p><b>Intent:</b> define the skeleton of an algorithm once in a base class, and let subclasses (or callbacks) fill in specific steps. Like a recipe card with blanks: "boil water, add ____, wait ____ minutes".</p>
+<pre class="mermaid">
+classDiagram
+  class CsvImporter {
+    &lt;&lt;abstract&gt;&gt;
+    +run(Path file) Report
+    #parse(String[] cols)* T
+    #validate(T row) boolean
+    #save(List rows)*
+  }
+  class CustomerImporter
+  class ProductImporter
+  CsvImporter &lt;|-- CustomerImporter
+  CsvImporter &lt;|-- ProductImporter
+</pre>
+<pre><code class="language-java">public abstract class CsvImporter&lt;T&gt; {
+    public final Report run(Path file) throws IOException {      // final: the skeleton can't be changed
+        List&lt;T&gt; ok = new ArrayList&lt;&gt;();
+        int rejected = 0;
+        for (String line : Files.readAllLines(file)) {
+            T row = parse(line.split(","));
+            if (validate(row)) ok.add(row); else rejected++;
+        }
+        save(ok);
+        return new Report(ok.size(), rejected);
+    }
+    protected abstract T parse(String[] cols);                     // required step
+    protected boolean validate(T row) { return true; }             // optional "hook" with a default
+    protected abstract void save(List&lt;T&gt; rows);
+}</code></pre>
+<h4>JdbcTemplate: Template Method with callbacks</h4>
+<p>Spring's <code>*Template</code> classes use the same idea but take the variable step as a <b>callback</b> (a lambda) instead of a subclass. <code>JdbcTemplate</code> owns the fixed steps: get connection, prepare statement, execute, iterate the <code>ResultSet</code>, translate <code>SQLException</code> into <code>DataAccessException</code>, close everything. You supply only the row mapping. <code>JdbcClient</code> (Spring 6.1+) is the fluent successor built on the same idea.</p>
+<pre><code class="language-java">List&lt;Customer&gt; customers = jdbcTemplate.query(
+        "select id, name from customer where country = ?",
+        (rs, rowNum) -&gt; new Customer(rs.getLong("id"), rs.getString("name")),   // RowMapper callback
+        "DE");</code></pre>
+<p><b>Elsewhere:</b> <code>AbstractList</code> (implement <code>get</code> and <code>size</code>, inherit the rest), <code>HttpServlet.service()</code> calling <code>doGet</code>/<code>doPost</code>, Spring's <code>TransactionTemplate</code>, <code>KafkaTemplate</code>, <code>OncePerRequestFilter.doFilterInternal</code>.</p>
+<div class="callout warn"><b class="t">When NOT to use it</b>
+Inheritance-based Template Method locks you into one base class and couples subclasses to it. Prefer the callback/lambda form (composition) for new code. Skip it when there are fewer than two variations.</div>
+
+<h3 id="observer">Observer</h3>
+<p><b>Intent:</b> when one object changes, notify all interested objects without knowing who they are. Like subscribing to a newsletter: the publisher just sends; it does not care who reads.</p>
+<pre class="mermaid">
+classDiagram
+  direction LR
+  class OrderService {
+    -ApplicationEventPublisher publisher
+    +place(Order)
+  }
+  class OrderPlaced {
+    &lt;&lt;record&gt;&gt;
+    +Long orderId
+  }
+  class EmailListener {
+    +on(OrderPlaced)
+  }
+  class LoyaltyListener {
+    +on(OrderPlaced)
+  }
+  OrderService ..&gt; OrderPlaced : publishes
+  EmailListener ..&gt; OrderPlaced : listens
+  LoyaltyListener ..&gt; OrderPlaced : listens
+</pre>
+<pre><code class="language-java">public record OrderPlaced(long orderId, String email) {}     // any object can be an event (Spring 4.2+)
+
+@Service
+class OrderService {
+    private final ApplicationEventPublisher events;
+    OrderService(ApplicationEventPublisher events) { this.events = events; }
+
+    @Transactional
+    public void place(Order o) {
+        // ... save order ...
+        events.publishEvent(new OrderPlaced(o.id(), o.email()));
+    }
+}
+
+@Component
+class EmailListener {
+    @TransactionalEventListener   // default phase AFTER_COMMIT: no email for a rolled-back order
+    void on(OrderPlaced e) { /* send confirmation */ }
+}
+
+@Component
+class LoyaltyListener {
+    @EventListener               // runs synchronously, in the publisher's thread and transaction
+    void on(OrderPlaced e) { /* add points */ }
+}</code></pre>
+<div class="callout warn"><b class="t">Spring events are synchronous by default</b>
+<code>publishEvent</code> calls each listener in the same thread, one after another; an exception in a listener propagates to the publisher. Add <code>@Async</code> to a listener to run it on another thread. Events live only in memory: if the app crashes, they are lost. For reliable cross-service events use a message broker and the transactional outbox (see <a href="arch-messaging.html">Messaging</a>, <a href="kafka.html">Kafka</a>). Spring Modulith adds a persistent event publication registry on top of these events.</div>
+<p><b>In the JDK / Spring:</b> <code>java.beans.PropertyChangeListener</code>, Swing listeners, <code>java.util.concurrent.Flow</code> (Java 9), <code>java.util.Observer</code> (deprecated since Java 9). Spring: <code>ApplicationListener</code>, <code>@EventListener</code>; Project Reactor's <code>Flux</code> is Observer with back-pressure (see <a href="reactive-reactor.html">Reactor</a>).</p>
+<div class="callout warn"><b class="t">When NOT to use it</b>
+When the caller needs the result or must know that the work succeeded: call the service directly. Too many events turn control flow into a scavenger hunt ("who reacts to this?").</div>
+
+<h3 id="chain">Chain of Responsibility</h3>
+<p><b>Intent:</b> pass a request along a chain of handlers; each one handles it, modifies it, or passes it on (or stops it). Like airport security: passport, then bag scan, then body scan; any step can stop you.</p>
+<pre class="mermaid">
+classDiagram
+  class Filter {
+    &lt;&lt;interface&gt;&gt;
+    +doFilter(req, res, FilterChain chain)
+  }
+  class FilterChain {
+    &lt;&lt;interface&gt;&gt;
+    +doFilter(req, res)
+  }
+  class CorrelationIdFilter
+  class AuthFilter
+  class RateLimitFilter
+  Filter &lt;|.. CorrelationIdFilter
+  Filter &lt;|.. AuthFilter
+  Filter &lt;|.. RateLimitFilter
+  Filter ..&gt; FilterChain : calls next
+</pre>
+<pre><code class="language-java">@Component
+@Order(1)
+class CorrelationIdFilter extends OncePerRequestFilter {     // jakarta.servlet based
+    @Override
+    protected void doFilterInternal(HttpServletRequest req, HttpServletResponse res, FilterChain chain)
+            throws ServletException, IOException {
+        String id = Optional.ofNullable(req.getHeader("X-Correlation-Id")).orElse(UUID.randomUUID().toString());
+        MDC.put("correlationId", id);   // MDC (Mapped Diagnostic Context): adds the id to every log line
+        try {
+            chain.doFilter(req, res);      // pass to the next handler; NOT calling it stops the chain
+        } finally {
+            MDC.remove("correlationId");
+        }
+    }
+}</code></pre>
+<p><b>Spring Security filter chain:</b> one servlet filter (<code>DelegatingFilterProxy</code> then <code>FilterChainProxy</code>) delegates to a <code>SecurityFilterChain</code> bean, an ordered list of filters such as CSRF (Cross-Site Request Forgery) protection, <code>BearerTokenAuthenticationFilter</code>, <code>ExceptionTranslationFilter</code> and <code>AuthorizationFilter</code>. Each can reject the request or pass it on. See <a href="spring-security.html">Spring Security</a>.</p>
+<p><b>Elsewhere:</b> Spring MVC <code>HandlerInterceptor</code>s, WebFlux <code>WebFilter</code>, Spring Security's <code>ProviderManager</code> (tries each <code>AuthenticationProvider</code>).</p>
+<div class="callout warn"><b class="t">When NOT to use it</b>
+When every request must go through every step in a fixed order with no early exit: a plain sequence of calls is clearer. Watch for "request fell off the end of the chain and nobody handled it".</div>
+
+<h3 id="command">Command</h3>
+<p><b>Intent:</b> turn a request into an object, so you can queue it, log it, retry it, or undo it. Like a restaurant order ticket: written once, passed to the kitchen, can be cancelled.</p>
+<pre class="mermaid">
+classDiagram
+  class Command {
+    &lt;&lt;interface&gt;&gt;
+    +execute()
+    +undo()
+  }
+  class AddItem {
+    -Cart cart
+    -Item item
+  }
+  class RemoveItem
+  class CommandHistory {
+    -Deque~Command~ done
+    +run(Command)
+    +undoLast()
+  }
+  Command &lt;|.. AddItem
+  Command &lt;|.. RemoveItem
+  CommandHistory o-- Command
+  AddItem --&gt; Cart : receiver
+</pre>
+<pre><code class="language-java">interface Command { void execute(); void undo(); }
+
+record AddItem(Cart cart, Item item) implements Command {
+    public void execute() { cart.add(item); }
+    public void undo()    { cart.remove(item); }
+}
+
+final class CommandHistory {
+    private final Deque&lt;Command&gt; done = new ArrayDeque&lt;&gt;();
+    void run(Command c) { c.execute(); done.push(c); }
+    void undoLast()     { if (!done.isEmpty()) done.pop().undo(); }
+}
+
+// Without undo, a Command is just a Runnable or Callable:
+executor.submit(() -&gt; reportService.generate(month));</code></pre>
+<p><b>In the JDK / Spring:</b> <code>Runnable</code>, <code>Callable</code>, <code>ExecutorService.submit()</code> (commands queued for a thread pool), Swing <code>Action</code>. Spring Batch steps, <code>@Scheduled</code> tasks, and messages on a queue are commands. CQRS (Command Query Responsibility Segregation) and event sourcing build whole architectures on command objects.</p>
+<div class="callout warn"><b class="t">When NOT to use it</b>
+When you don't need to delay, queue, log or undo the action: call the method. Use a lambda instead of a class when there is no undo or metadata.</div>
+
+<h3 id="state">State</h3>
+<p><b>Intent:</b> let an object change its behaviour when its internal state changes, with each state as its own type, instead of a pile of <code>if (status == ...)</code> checks everywhere.</p>
+<pre class="mermaid">
+stateDiagram-v2
+  [*] --&gt; Draft
+  Draft --&gt; Submitted : submit
+  Submitted --&gt; Approved : approve
+  Submitted --&gt; Rejected : reject
+  Rejected --&gt; Draft : edit
+  Approved --&gt; [*]
+</pre>
+<pre class="mermaid">
+classDiagram
+  class DocState {
+    &lt;&lt;sealed interface&gt;&gt;
+  }
+  class Draft {
+    &lt;&lt;record&gt;&gt;
+  }
+  class Submitted {
+    &lt;&lt;record&gt;&gt;
+    +Instant at
+  }
+  class Approved {
+    &lt;&lt;record&gt;&gt;
+    +String approver
+  }
+  class Rejected {
+    &lt;&lt;record&gt;&gt;
+    +String reason
+  }
+  DocState &lt;|.. Draft
+  DocState &lt;|.. Submitted
+  DocState &lt;|.. Approved
+  DocState &lt;|.. Rejected
+</pre>
+<pre><code class="language-java">sealed interface DocState permits Draft, Submitted, Approved, Rejected {}
+record Draft() implements DocState {}
+record Submitted(Instant at) implements DocState {}
+record Approved(String approver) implements DocState {}
+record Rejected(String reason) implements DocState {}
+
+sealed interface DocEvent permits Submit, Approve, Reject, Edit {}
+record Submit() implements DocEvent {}
+record Approve(String by) implements DocEvent {}
+record Reject(String why) implements DocEvent {}
+record Edit() implements DocEvent {}
+
+static DocState next(DocState s, DocEvent e) {
+    return switch (s) {
+        case Draft d when e instanceof Submit         -&gt; new Submitted(Instant.now());
+        case Submitted sub when e instanceof Approve a -&gt; new Approved(a.by());
+        case Submitted sub when e instanceof Reject r  -&gt; new Rejected(r.why());
+        case Rejected r when e instanceof Edit         -&gt; new Draft();
+        default -&gt; throw new IllegalStateException(e + " not allowed in " + s);
+    };
+}</code></pre>
+<p>Each state carries only the data valid in that state (an <code>Approved</code> always has an approver; a <code>Draft</code> never does), so impossible states cannot be represented. The classic GoF form instead puts behaviour methods on each state class (<code>state.submit(context)</code>); use that when states have lots of behaviour, and the switch form when transitions are the main logic.</p>
+<p><b>In the JDK / Spring:</b> <code>Thread.State</code> (an enum describing states), <code>Iterator</code> implementations internally. Spring Statemachine is a full library for this; for most business workflows an enum or sealed type plus a transition function is enough.</p>
+<div class="callout warn"><b class="t">When NOT to use it</b>
+With two or three states and trivial behaviour, an enum field is fine. Persisted state also needs a column; map the sealed type to an enum/string at the repository boundary.</div>
+
+<h3 id="iterator">Iterator</h3>
+<p><b>Intent:</b> walk through the elements of a collection without exposing how it is stored.</p>
+<pre class="mermaid">
+classDiagram
+  class Iterable~T~ {
+    &lt;&lt;interface&gt;&gt;
+    +iterator() Iterator~T~
+  }
+  class Iterator~T~ {
+    &lt;&lt;interface&gt;&gt;
+    +hasNext() boolean
+    +next() T
+  }
+  class Range
+  class RangeIterator
+  Iterable &lt;|.. Range
+  Iterator &lt;|.. RangeIterator
+  Range ..&gt; RangeIterator : creates
+</pre>
+<pre><code class="language-java">record Range(int from, int to) implements Iterable&lt;Integer&gt; {
+    public Iterator&lt;Integer&gt; iterator() { return IntStream.range(from, to).iterator(); }
+}
+for (int i : new Range(0, 3)) System.out.println(i);   // enhanced for works on any Iterable</code></pre>
+<p><b>In the JDK / Spring:</b> <code>Iterator</code>, <code>Spliterator</code> (behind parallel streams), <code>ResultSet</code>, <code>Scanner</code>; Spring Data <code>Stream&lt;T&gt;</code> query methods, Spring Batch <code>ItemReader</code>.</p>
+<div class="callout warn"><b class="t">When NOT to use it</b>
+Writing a custom iterator for a <code>List</code> you could just return (as an unmodifiable view). Never modify a collection while iterating except through <code>iterator.remove()</code> (fail-fast <code>ConcurrentModificationException</code>).</div>
+
+<h3 id="mediator">Mediator</h3>
+<p><b>Intent:</b> stop many objects from talking to each other directly (N x N connections) by routing their communication through one mediator. Like an air-traffic control tower: planes talk to the tower, not to each other.</p>
+<pre class="mermaid">
+classDiagram
+  class ChatRoom {
+    -List~Member~ members
+    +join(Member)
+    +broadcast(Member from, String msg)
+  }
+  class Member {
+    -ChatRoom room
+    +say(String msg)
+    +receive(String from, String msg)
+  }
+  ChatRoom o-- Member
+  Member --&gt; ChatRoom
+</pre>
+<pre><code class="language-java">final class ChatRoom {
+    private final List&lt;Member&gt; members = new CopyOnWriteArrayList&lt;&gt;();
+    void join(Member m) { members.add(m); }
+    void broadcast(Member from, String msg) {
+        members.stream().filter(m -&gt; m != from).forEach(m -&gt; m.receive(from.name(), msg));
+    }
+}
+record Member(String name, ChatRoom room) {
+    void say(String msg) { room.broadcast(this, msg); }        // talks only to the mediator
+    void receive(String from, String msg) { System.out.println(name + " got '" + msg + "' from " + from); }
+}</code></pre>
+<p><b>In the JDK / Spring:</b> <code>java.util.concurrent.Executor</code> (mediates between task submitters and threads), <code>java.util.Timer</code>. Spring MVC's <code>DispatcherServlet</code> mediates between handler mappings, adapters, view resolvers and exception resolvers. The <code>ApplicationEventPublisher</code> and message brokers act as mediators between publishers and listeners.</p>
+<div class="callout warn"><b class="t">When NOT to use it</b>
+With only two or three collaborators. The mediator itself tends to grow into a god object; keep it about routing, not business logic.</div>
+
+<h3 id="memento">Memento</h3>
+<p><b>Intent:</b> capture an object's internal state as a snapshot so it can be restored later, without breaking encapsulation. Like a save point in a game.</p>
+<pre class="mermaid">
+classDiagram
+  class Editor {
+    -String text
+    -int cursor
+    +save() Snapshot
+    +restore(Snapshot)
+  }
+  class Snapshot {
+    &lt;&lt;record&gt;&gt;
+    +String text
+    +int cursor
+  }
+  class History {
+    -Deque~Snapshot~ stack
+  }
+  Editor ..&gt; Snapshot : creates
+  History o-- Snapshot : stores
+</pre>
+<pre><code class="language-java">final class Editor {
+    private String text = "";
+    private int cursor = 0;
+
+    record Snapshot(String text, int cursor) {}     // immutable record = perfect memento
+
+    Snapshot save()             { return new Snapshot(text, cursor); }
+    void restore(Snapshot s)    { this.text = s.text(); this.cursor = s.cursor(); }
+    void type(String s)         { text += s; cursor = text.length(); }
+}
+var history = new ArrayDeque&lt;Editor.Snapshot&gt;();
+history.push(editor.save());
+editor.type("oops");
+editor.restore(history.pop());</code></pre>
+<p><b>In the JDK / Spring:</b> <code>java.io.Serializable</code> is a general snapshot mechanism; Spring Batch's <code>ExecutionContext</code> stores step state so a failed job can restart where it stopped. Event sourcing snapshots are mementos too.</p>
+<div class="callout warn"><b class="t">When NOT to use it</b>
+When state is large (snapshots eat memory; store diffs or use Command-based undo instead). If the object is already an immutable record, every old version is already a memento.</div>
+
+<h3 id="visitor">Visitor vs pattern-matching switch on sealed types</h3>
+<p><b>Intent:</b> add new operations to a fixed class hierarchy without changing the classes. Classic Visitor needs "double dispatch" boilerplate; since Java 21 a <code>switch</code> over a sealed type does the same job in a fraction of the code.</p>
+<pre class="mermaid">
+classDiagram
+  class Expr {
+    &lt;&lt;interface&gt;&gt;
+    +accept(ExprVisitor v) R
+  }
+  class ExprVisitor~R~ {
+    &lt;&lt;interface&gt;&gt;
+    +visitNum(Num) R
+    +visitAdd(Add) R
+    +visitMul(Mul) R
+  }
+  Expr &lt;|.. Num
+  Expr &lt;|.. Add
+  Expr &lt;|.. Mul
+  ExprVisitor &lt;|.. EvalVisitor
+  ExprVisitor &lt;|.. PrintVisitor
+  Expr ..&gt; ExprVisitor : accept calls visitX
+</pre>
+<div class="grid2"><div class="card"><h4>Classic GoF Visitor</h4>
+<pre><code class="language-java">interface ExprVisitor&lt;R&gt; {
+    R visitNum(Num n); R visitAdd(Add a); R visitMul(Mul m);
+}
+interface Expr { &lt;R&gt; R accept(ExprVisitor&lt;R&gt; v); }
+record Num(int v) implements Expr {
+    public &lt;R&gt; R accept(ExprVisitor&lt;R&gt; v) { return v.visitNum(this); }
+}
+record Add(Expr l, Expr r) implements Expr {
+    public &lt;R&gt; R accept(ExprVisitor&lt;R&gt; v) { return v.visitAdd(this); }
+}
+// ... Mul the same ...
+class Eval implements ExprVisitor&lt;Integer&gt; {
+    public Integer visitNum(Num n) { return n.v(); }
+    public Integer visitAdd(Add a) { return a.l().accept(this) + a.r().accept(this); }
+    public Integer visitMul(Mul m) { return m.l().accept(this) * m.r().accept(this); }
+}</code></pre></div>
+<div class="card"><h4>Java 21+: sealed + record patterns</h4>
+<pre><code class="language-java">sealed interface Expr permits Num, Add, Mul {}
+record Num(int v) implements Expr {}
+record Add(Expr l, Expr r) implements Expr {}
+record Mul(Expr l, Expr r) implements Expr {}
+
+static int eval(Expr e) {
+    return switch (e) {            // exhaustive: no default needed
+        case Num(int v)        -&gt; v;
+        case Add(var l, var r) -&gt; eval(l) + eval(r);
+        case Mul(var l, var r) -&gt; eval(l) * eval(r);
+    };
+}</code></pre></div></div>
+<p>Pattern matching for <code>switch</code> (JEP 441) and record patterns (JEP 440) are final since <b>Java 21</b>; sealed classes since Java 17. The compiler checks exhaustiveness: add a <code>Neg</code> record to <code>permits</code> and every switch without a <code>Neg</code> case fails to compile. That is the safety the Visitor's interface gave you, without the <code>accept</code> methods.</p>
+<p><b>Still classic Visitor in the JDK:</b> <code>javax.lang.model.element.ElementVisitor</code> (annotation processors), <code>java.nio.file.FileVisitor</code> with <code>Files.walkFileTree</code>, ASM bytecode visitors, Spring's <code>BeanDefinitionVisitor</code>.</p>
+<div class="callout warn"><b class="t">When NOT to use it (either form)</b>
+When the hierarchy keeps growing and operations are few: then put the method on the classes (plain polymorphism). Visitor/switch is best for a <b>stable set of types</b> with a <b>growing set of operations</b> (compilers, ASTs (Abstract Syntax Trees), document models, domain events). Classic Visitor still wins when the hierarchy is open (not sealed) or lives in a library you can't seal.</div>
+
+<h3 id="interpreter">Interpreter</h3>
+<p><b>Intent:</b> represent a small language's grammar as a class tree (one class per rule) and evaluate a sentence by walking that tree. The <code>Expr</code> example above <i>is</i> an Interpreter: <code>Num</code> is a terminal expression, <code>Add</code>/<code>Mul</code> are non-terminal ones, and <code>eval</code> interprets the tree.</p>
+<pre class="mermaid">
+classDiagram
+  class Expr {
+    &lt;&lt;sealed interface&gt;&gt;
+  }
+  class Num {
+    +int v
+  }
+  class Add {
+    +Expr l
+    +Expr r
+  }
+  Expr &lt;|.. Num : terminal
+  Expr &lt;|.. Add : non-terminal
+  Add *-- Expr : l, r
+  Client ..&gt; Expr : eval(tree)
+</pre>
+<p><b>In the JDK / Spring:</b> <code>java.util.regex.Pattern</code> (compiles a regex into a tree of match nodes), <code>java.text.Format</code> subclasses, Spring's SpEL (Spring Expression Language, <code>#{...}</code> and <code>@PreAuthorize("hasRole('ADMIN')")</code>) parsed into an AST.</p>
+<div class="callout warn"><b class="t">When NOT to use it</b>
+For anything beyond a tiny grammar: use a parser generator (ANTLR) or an existing expression language (SpEL) instead of hand-writing a class per rule.</div>
+
+<h2 id="modern">Modern and functional idioms <span class="lvl l3">Deep dive</span></h2>
+<p>Many GoF patterns exist because 1994 C++ and Java had no functions as values and no algebraic data types. Modern Java has both, so several patterns collapse to a single line or a type declaration.</p>
+<table>
+<tr><th>Classic pattern</th><th>Modern Java replacement</th></tr>
+<tr><td>Strategy</td><td>A functional interface parameter: <code>Comparator</code>, <code>Function&lt;A,B&gt;</code>, <code>Predicate&lt;T&gt;</code></td></tr>
+<tr><td>Command (no undo)</td><td><code>Runnable</code>, <code>Callable&lt;T&gt;</code>, <code>Supplier&lt;T&gt;</code></td></tr>
+<tr><td>Template Method</td><td>Higher-order method taking a lambda: <code>jdbcTemplate.query(sql, rowMapper)</code></td></tr>
+<tr><td>Observer</td><td><code>List&lt;Consumer&lt;Event&gt;&gt;</code>, Spring events, Reactor <code>Flux</code></td></tr>
+<tr><td>Visitor</td><td>Sealed interface + records + exhaustive <code>switch</code></td></tr>
+<tr><td>Factory Method</td><td><code>Supplier&lt;T&gt;</code>, constructor reference <code>Order::new</code></td></tr>
+<tr><td>Decorator</td><td>Function composition: <code>f.andThen(g)</code>, <code>Comparator.thenComparing</code></td></tr>
+<tr><td>Iterator</td><td><code>Stream</code> (see <a href="java-streams.html">Streams</a>)</td></tr>
+<tr><td>Null checks everywhere</td><td><code>Optional</code> for return values, Null Object</td></tr>
+</table>
+
+<h3>Records + sealed interfaces = algebraic data types</h3>
+<p>An ADT (Algebraic Data Type) is "a value is exactly one of these shapes, each with its own fields". Sealed interfaces give the "one of" (a sum type); records give the "with these fields" (a product type). This models results and errors far better than flags and nullable fields.</p>
+<pre><code class="language-java">sealed interface PaymentResult permits Paid, Declined, NeedsThreeDs {}
+record Paid(String transactionId) implements PaymentResult {}
+record Declined(String reason) implements PaymentResult {}
+record NeedsThreeDs(URI challengeUrl) implements PaymentResult {}
+
+ResponseEntity&lt;?&gt; toResponse(PaymentResult r) {
+    return switch (r) {
+        case Paid p          -&gt; ResponseEntity.ok(p);
+        case Declined d      -&gt; ResponseEntity.unprocessableEntity().body(d);
+        case NeedsThreeDs t  -&gt; ResponseEntity.status(HttpStatus.SEE_OTHER).location(t.challengeUrl()).build();
+    };
+}</code></pre>
+<p>More on sealed types and records in <a href="java-language.html">Java language features</a> and <a href="sync-tools.html">Sync tools</a>.</p>
+
+<h3>Optional: say "maybe absent" in the type</h3>
+<pre><code class="language-java">Optional&lt;Customer&gt; findByEmail(String email);                 // repository: absence is normal
+
+String city = repo.findByEmail(email)
+        .map(Customer::address)
+        .map(Address::city)
+        .orElse("unknown");
+
+Customer c = repo.findById(id).orElseThrow(() -&gt; new NotFoundException(id));</code></pre>
+<div class="callout warn"><b class="t">Optional rules (Effective Java Item 55, JDK guidance)</b>
+Use it as a <b>return type</b> only. Not for fields, method parameters, or collection elements (return an empty list instead of <code>Optional&lt;List&gt;</code>). Never call <code>get()</code> without checking; prefer <code>orElseThrow()</code>. Never return <code>null</code> from a method declared to return <code>Optional</code>.</div>
+
+<h3>Immutability</h3>
+<p>Immutable objects (Effective Java Item 17) are thread-safe without locks, can be shared and cached freely (Flyweight for free), make perfect map keys, and make Memento and Prototype mostly unnecessary.</p>
+<pre><code class="language-java">public record Money(BigDecimal amount, Currency currency) {
+    public Money {
+        Objects.requireNonNull(amount); Objects.requireNonNull(currency);
+        amount = amount.setScale(currency.getDefaultFractionDigits(), RoundingMode.HALF_EVEN);
+    }
+    public Money plus(Money other) {                      // returns a new object, never mutates
+        if (!currency.equals(other.currency)) throw new IllegalArgumentException("currency mismatch");
+        return new Money(amount.add(other.amount), currency);
+    }
+}
+List&lt;String&gt; names = List.copyOf(input);                  // unmodifiable defensive copy (Java 10+)</code></pre>
+<div class="callout"><b class="t">Records are shallowly immutable</b>
+A record holding a <code>List</code> can still have that list changed by whoever owns it. Copy mutable components in the compact constructor (<code>items = List.copyOf(items)</code>).</div>
+
+<h2 id="enterprise">Code-level enterprise patterns <span class="lvl l3">Deep dive</span></h2>
+<p>These come from Martin Fowler's <i>Patterns of Enterprise Application Architecture</i> and Eric Evans' <i>Domain-Driven Design</i> (DDD). They are the everyday shapes of a Spring Boot service.</p>
+<pre class="mermaid">
+flowchart LR
+  C["Controller (DTOs in/out)"] --&gt; S["Service layer (@Transactional, use cases)"]
+  S --&gt; R["Repository (interface)"]
+  R --&gt; DB[(Database)]
+  S --&gt; D["Domain model (entities, value objects)"]
+  C -. "maps DTO to and from domain" .- D
+</pre>
+
+<h3>Repository</h3>
+<p>A collection-like interface for loading and saving domain objects, hiding SQL/JPA details. The service talks to "the orders", not to tables.</p>
+<pre><code class="language-java">public interface OrderRepository extends JpaRepository&lt;Order, Long&gt; {
+    List&lt;Order&gt; findByCustomerIdAndStatus(long customerId, OrderStatus status);   // query derived from name
+    @Query("select o from Order o where o.total &gt; :min")
+    List&lt;Order&gt; bigOrders(@Param("min") BigDecimal min);
+}</code></pre>
+<p>Spring Data implements the interface at runtime with a proxy. Keep one repository per <b>aggregate root</b> (in DDD terms), not one per table. See <a href="jpa-hibernate.html">JPA and Hibernate</a>.</p>
+
+<h3>DTO (Data Transfer Object)</h3>
+<p>A plain carrier of data across a boundary (HTTP, messaging). It decouples your API contract from your entities, so renaming a column does not break clients and you never leak lazy-loaded relations or internal fields.</p>
+<pre><code class="language-java">public record CreateOrderRequest(@NotNull Long customerId, @NotEmpty List&lt;@Valid Line&gt; lines) {
+    public record Line(@NotBlank String sku, @Positive int qty) {}
+}
+public record OrderResponse(long id, String status, BigDecimal total) {
+    static OrderResponse from(Order o) { return new OrderResponse(o.getId(), o.getStatus().name(), o.getTotal()); }
+}</code></pre>
+<div class="callout bad"><b class="t">Anti-pattern: returning JPA entities from controllers</b>
+Causes <code>LazyInitializationException</code> or N+1 queries during JSON serialization, infinite recursion on bidirectional relations, and leaks fields (password hashes). Map to a record DTO. MapStruct can generate the mapping code.</div>
+
+<h3>Service layer</h3>
+<p>A layer of application services, one method per use case, that owns transactions and orchestrates domain objects and repositories. Controllers stay thin (HTTP in, HTTP out); business rules live in the domain or service, not in controllers.</p>
+<pre><code class="language-java">@Service
+@RequiredArgsConstructor
+public class PlaceOrderService {
+    private final OrderRepository orders;
+    private final InventoryClient inventory;
+    private final ApplicationEventPublisher events;
+
+    @Transactional
+    public OrderResponse place(CreateOrderRequest req) {
+        inventory.reserve(req.lines());
+        Order order = orders.save(Order.create(req.customerId(), req.lines()));   // rule lives in the entity
+        events.publishEvent(new OrderPlaced(order.getId(), order.getEmail()));
+        return OrderResponse.from(order);
+    }
+}</code></pre>
+<div class="callout warn"><b class="t">Anemic domain model</b>
+If entities are only getters/setters and every rule sits in services, you get large, duplicated "manager" classes. Put invariants (<code>order.cancel()</code> refusing to cancel a shipped order) on the entity itself.</div>
+
+<h3>Dependency Injection (DI)</h3>
+<p>Objects receive their collaborators from outside instead of creating them. It is how DIP becomes practical and why most other patterns in this page are pluggable in Spring.</p>
+<pre><code class="language-java">@Service
+class ReportService {
+    private final Clock clock;                 // inject even the clock: tests can freeze time
+    private final ReportRepository repo;
+    ReportService(Clock clock, ReportRepository repo) { this.clock = clock; this.repo = repo; }
+}
+// test, no Spring needed:
+new ReportService(Clock.fixed(Instant.parse("2026-01-01T00:00:00Z"), ZoneOffset.UTC), new InMemoryReportRepo());</code></pre>
+<p>Prefer constructor injection; use <code>@Qualifier</code> or <code>@Primary</code> when several beans fit; <code>ObjectProvider&lt;T&gt;</code> for optional or lazy dependencies. Opposite anti-pattern: <b>Service Locator</b> (<code>context.getBean(X.class)</code> inside business code) hides dependencies like a Singleton does.</p>
+
+<h3>Null Object</h3>
+<p>Instead of returning <code>null</code> and forcing every caller to check, return an object that implements the interface and does nothing (or a safe default).</p>
+<pre><code class="language-java">interface DiscountPolicy {
+    Money apply(Money price);
+    DiscountPolicy NONE = price -&gt; price;            // the Null Object
+}
+DiscountPolicy policy = customer.discountPolicy().orElse(DiscountPolicy.NONE);
+Money finalPrice = policy.apply(price);              // no null check</code></pre>
+<p><b>In the JDK / Spring:</b> <code>Collections.emptyList()</code>, <code>OutputStream.nullOutputStream()</code> (Java 11), <code>InputStream.nullInputStream()</code>, SLF4J's <code>NOPLogger</code>, Spring's <code>NoOpCacheManager</code>, Micrometer's <code>ObservationRegistry.NOOP</code>.</p>
+<div class="callout warn"><b class="t">When NOT to use it</b>
+When absence is an error the caller must handle: then throw or return <code>Optional</code>. A silent no-op can hide bugs (a missing config that "works" but does nothing).</div>
+
+<h3>Specification</h3>
+<p>Encapsulate a business rule or query criterion as a combinable object (<code>and</code>, <code>or</code>, <code>not</code>), so rules can be named, reused and tested on their own.</p>
+<pre class="mermaid">
+classDiagram
+  class Specification~T~ {
+    &lt;&lt;interface&gt;&gt;
+    +toPredicate(Root, CriteriaQuery, CriteriaBuilder) Predicate
+    +and(Specification) Specification
+    +or(Specification) Specification
+  }
+  class OrderSpecs {
+    +hasStatus(OrderStatus)$ Specification
+    +totalAbove(BigDecimal)$ Specification
+  }
+  OrderSpecs ..&gt; Specification : creates
+  OrderRepository ..&gt; Specification : findAll(spec)
+</pre>
+<pre><code class="language-java">// Spring Data JPA: repository extends JpaSpecificationExecutor&lt;Order&gt;
+final class OrderSpecs {
+    static Specification&lt;Order&gt; hasStatus(OrderStatus s) {
+        return (root, query, cb) -&gt; cb.equal(root.get("status"), s);
+    }
+    static Specification&lt;Order&gt; totalAbove(BigDecimal min) {
+        return (root, query, cb) -&gt; cb.greaterThan(root.get("total"), min);
+    }
+}
+List&lt;Order&gt; big = orderRepository.findAll(hasStatus(OrderStatus.PAID).and(totalAbove(new BigDecimal("500"))));</code></pre>
+<p>In memory, <code>java.util.function.Predicate</code> with <code>and</code>/<code>or</code>/<code>negate</code> is the same pattern.</p>
+<div class="callout warn"><b class="t">When NOT to use it</b>
+For fixed queries a derived query method (<code>findByStatusAndTotalGreaterThan</code>) or <code>@Query</code> is simpler. Specifications pay off for search screens where users combine many optional filters.</div>
+
+<h2 id="which">Which pattern for which problem <span class="lvl l3">Deep dive</span></h2>
+<table>
+<tr><th>Your problem</th><th>Reach for</th><th>Spring/Java shortcut</th></tr>
+<tr><td>Need exactly one shared instance</td><td>Singleton</td><td>A Spring bean (default scope)</td></tr>
+<tr><td>Caller should not know the concrete class to create</td><td>Factory Method</td><td><code>@Bean</code> method, static <code>of()</code>, <code>Supplier</code></td></tr>
+<tr><td>Create a matching family of objects per environment</td><td>Abstract Factory</td><td><code>@Configuration</code> + <code>@Profile</code></td></tr>
+<tr><td>Object with many optional parameters</td><td>Builder</td><td>Lombok <code>@Builder</code>, record + withers</td></tr>
+<tr><td>Third-party API doesn't fit your interface</td><td>Adapter</td><td>A small <code>@Component</code> implementing your port</td></tr>
+<tr><td>Add caching/logging/retry around one object</td><td>Decorator</td><td><code>@Cacheable</code>, <code>@Retryable</code>, AOP</td></tr>
+<tr><td>Control access: lazy, remote, security, transactions</td><td>Proxy</td><td>Spring AOP proxies, <code>@Transactional</code></td></tr>
+<tr><td>Simplify a complex subsystem for callers</td><td>Facade</td><td>A service class, <code>JdbcTemplate</code></td></tr>
+<tr><td>Tree of parts and wholes</td><td>Composite</td><td>Sealed interface + records</td></tr>
+<tr><td>Two dimensions vary independently</td><td>Bridge</td><td>Inject the implementation dimension</td></tr>
+<tr><td>Millions of duplicate small objects</td><td>Flyweight</td><td>Cache immutable records, <code>valueOf</code></td></tr>
+<tr><td>Pick one of several algorithms at runtime</td><td>Strategy</td><td><code>Map&lt;String, Bean&gt;</code> injection, lambdas</td></tr>
+<tr><td>Same steps, one step differs</td><td>Template Method</td><td>Callback / lambda parameter</td></tr>
+<tr><td>Others must react to something without coupling</td><td>Observer</td><td><code>ApplicationEventPublisher</code> + <code>@EventListener</code></td></tr>
+<tr><td>Pipeline of optional checks/handlers</td><td>Chain of Responsibility</td><td>Servlet <code>Filter</code>, <code>HandlerInterceptor</code></td></tr>
+<tr><td>Queue, retry, log or undo actions</td><td>Command</td><td><code>Runnable</code>, executor, message queue</td></tr>
+<tr><td>Behaviour depends on lifecycle status</td><td>State</td><td>Sealed states + transition <code>switch</code></td></tr>
+<tr><td>Traverse a custom structure</td><td>Iterator</td><td><code>Iterable</code>, return a <code>Stream</code></td></tr>
+<tr><td>Many objects all talking to each other</td><td>Mediator</td><td>Events, a coordinating service</td></tr>
+<tr><td>Undo / restore a previous state</td><td>Memento</td><td>Immutable record snapshots</td></tr>
+<tr><td>New operations over a fixed set of types</td><td>Visitor</td><td>Pattern-matching <code>switch</code> on sealed types</td></tr>
+<tr><td>Evaluate rules or expressions in a tiny language</td><td>Interpreter</td><td>SpEL, sealed <code>Expr</code> tree + <code>switch</code></td></tr>
+<tr><td>Hide persistence from business code</td><td>Repository</td><td>Spring Data interfaces</td></tr>
+<tr><td>Endless <code>if (x != null)</code></td><td>Null Object / Optional</td><td><code>Optional</code>, empty collections</td></tr>
+<tr><td>Users combine many search filters</td><td>Specification</td><td><code>JpaSpecificationExecutor</code></td></tr>
+</table>
+
+<h2 id="interview">Interview questions <span class="lvl l3">Deep dive</span></h2>
+<details class="qa"><summary><span class="qn">Q1</span>How do you implement a thread-safe Singleton in Java, and do you need one in Spring?</summary><div class="ans">
+An <code>enum</code> with one <code>INSTANCE</code>, or the lazy holder idiom; double-checked locking only with a <code>volatile</code> field. In Spring you don't write one: a bean is a singleton per <code>ApplicationContext</code>, mockable, and shared by all request threads, so keep it stateless. See <a href="#singleton">Singleton</a>.</div></details>
+<details class="qa"><summary><span class="qn">Q2</span>Decorator vs Proxy vs Adapter: what's the difference?</summary><div class="ans">
+All three wrap an object. <b>Adapter</b> changes the interface (makes A look like B). <b>Decorator</b> keeps the interface and adds behaviour; the client builds the stack deliberately (<code>BufferedReader(FileReader)</code>). <b>Proxy</b> keeps the interface and controls access (lazy loading, security, transactions, remoting); usually created by a framework and invisible to the client (Spring AOP, Hibernate lazy proxies).</div></details>
+<details class="qa"><summary><span class="qn">Q3</span>How does <code>@Transactional</code> work, and why does it fail on self-invocation?</summary><div class="ans">
+Spring injects a proxy (CGLIB subclass by default in Boot) whose <code>TransactionInterceptor</code> begins, calls the target, then commits or rolls back (by default on unchecked exceptions and errors). <code>this.other()</code> inside the bean calls the target directly, bypassing the proxy. Fix: move the method to another bean.</div></details>
+<details class="qa"><summary><span class="qn">Q4</span>How would you implement Strategy in Spring Boot without a big switch?</summary><div class="ans">
+Each strategy is a bean implementing one interface; inject <code>Map&lt;String, Strategy&gt;</code> (keyed by bean name) or a <code>List</code> you index by a key method, and fail clearly on unknown keys. New strategy = new class (see <a href="#strategy">Strategy</a>).</div></details>
+<details class="qa"><summary><span class="qn">Q5</span>Strategy vs State: they look the same in UML, so what differs?</summary><div class="ans">
+Both delegate to an interface with several implementations. In <b>Strategy</b> the client picks the algorithm and the strategies don't know about each other. In <b>State</b> the object's own lifecycle drives which implementation is active, and states (or a transition function) decide the next state. Strategy answers "how to do it", State answers "what am I allowed to do now".</div></details>
+<details class="qa"><summary><span class="qn">Q6</span>Where is Template Method used in Spring, and why the callback style?</summary><div class="ans">
+<code>JdbcTemplate</code>, <code>TransactionTemplate</code>, <code>KafkaTemplate</code>, <code>JmsTemplate</code>: the template owns resource handling and exception translation; you pass the variable step as a callback (<code>RowMapper</code>, <code>TransactionCallback</code>). Callbacks are composition: no subclassing, lambda-friendly.</div></details>
+<details class="qa"><summary><span class="qn">Q7</span>Are Spring application events synchronous? How do you make them safe with transactions?</summary><div class="ans">
+Yes: same thread and transaction, exceptions propagate to the publisher. Use <code>@TransactionalEventListener</code> (default <code>AFTER_COMMIT</code>) for side effects, <code>@Async</code> for another thread, and an outbox or Spring Modulith's publication registry for guaranteed delivery.</div></details>
+<details class="qa"><summary><span class="qn">Q8</span>Explain Chain of Responsibility using Spring Security.</summary><div class="ans">
+<code>FilterChainProxy</code> runs the ordered filters of the matching <code>SecurityFilterChain</code>; each either calls <code>chain.doFilter()</code> to pass on or writes a 401/403 and stops. New behaviour = insert a filter (<code>addFilterBefore</code>).</div></details>
+<details class="qa"><summary><span class="qn">Q9</span>Does Java 21 make the Visitor pattern obsolete?</summary><div class="ans">
+Mostly, for hierarchies you own. A <code>sealed</code> interface with records, plus a pattern-matching <code>switch</code> with record deconstruction, gives you new operations without touching the types, and the compiler enforces exhaustiveness. Classic Visitor still matters for open (non-sealed) hierarchies, library APIs (<code>FileVisitor</code>, annotation processing), and when you want the traversal logic inside the structure.</div></details>
+<details class="qa"><summary><span class="qn">Q10</span>What's wrong with returning entities from REST controllers? What is a DTO for?</summary><div class="ans">
+It couples the public API to the database schema, risks lazy-loading exceptions or N+1 queries during serialization, can loop on bidirectional relations, and may leak internal fields. A DTO (often a record) defines the API contract explicitly, carries validation annotations, and is mapped from/to the domain in the service or a mapper.</div></details>
+<details class="qa"><summary><span class="qn">Q11</span>Name five design patterns used inside Spring itself.</summary><div class="ans">
+Singleton (bean scope), Factory (<code>BeanFactory</code>, <code>FactoryBean</code>, <code>@Bean</code>), Proxy (AOP, <code>@Transactional</code>, Spring Data repositories), Template Method (<code>JdbcTemplate</code>), Observer (<code>ApplicationEvent</code>), Chain of Responsibility (filter chains, interceptors), Adapter (<code>HandlerAdapter</code>), Strategy (<code>PlatformTransactionManager</code>, <code>PasswordEncoder</code>), Front Controller (<code>DispatcherServlet</code>).</div></details>
+
+<h2 id="sources">Sources and further reading</h2>
+<ul class="sources">
+<li><a href="https://refactoring.guru/design-patterns/catalog">refactoring.guru: Design patterns catalog</a></li>
+<li><a href="https://www.baeldung.com/solid-principles">Baeldung: A Solid Guide to SOLID Principles</a></li>
+<li><a href="https://www.baeldung.com/spring-framework-design-patterns">Baeldung: Design Patterns in the Spring Framework</a></li>
+<li><a href="https://www.baeldung.com/java-singleton">Baeldung: Singletons in Java</a></li>
+<li><a href="https://docs.spring.io/spring-framework/reference/core/aop/proxying.html">Spring Framework reference: Proxying mechanisms</a></li>
+<li><a href="https://docs.spring.io/spring-framework/reference/core/beans/context-introduction.html#context-functionality-events">Spring Framework reference: Standard and custom events</a></li>
+<li><a href="https://docs.spring.io/spring-framework/reference/data-access/jdbc/core.html">Spring Framework reference: JdbcTemplate and JdbcClient</a></li>
+<li><a href="https://docs.spring.io/spring-security/reference/servlet/architecture.html">Spring Security reference: Servlet architecture (filter chain)</a></li>
+<li><a href="https://docs.spring.io/spring-data/jpa/reference/jpa/specifications.html">Spring Data JPA reference: Specifications</a></li>
+<li><a href="https://openjdk.org/jeps/441">JEP 441: Pattern Matching for switch (Java 21)</a> and <a href="https://openjdk.org/jeps/440">JEP 440: Record Patterns (Java 21)</a></li>
+<li><a href="https://openjdk.org/jeps/409">JEP 409: Sealed Classes (Java 17)</a></li>
+<li>Joshua Bloch, <i>Effective Java</i>, 3rd ed. (Items 1, 2, 3, 13, 17, 18, 55)</li>
+<li><a href="https://martinfowler.com/eaaCatalog/">Martin Fowler: Catalog of Patterns of Enterprise Application Architecture</a></li>
+</ul>
+</main>
+</body>
+</html>

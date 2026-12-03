@@ -1,0 +1,490 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Streams API and data transfer</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"></script>
+<script src="assets/site.js"></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs></svg>
+<main>
+<h1>Streams API and data transfer</h1>
+<p class="lead">Part 1: the Streams API, from "what is a pipeline" to Collectors, Gatherers (Java 24) and sequenced collections (Java 21). Part 2: how data moves in and out of a Java service: DTOs (Data Transfer Objects), mapping, JSON, I/O vs NIO, the Files API and the built-in HTTP client.</p>
+<div class="tldr"><b>In 30 seconds</b><ul>
+<li>A stream is a <b>pipeline</b>: a source, zero or more lazy <b>intermediate</b> steps (<code>filter</code>, <code>map</code>), and one <b>terminal</b> step (<code>toList</code>, <code>collect</code>) that makes everything run.</li>
+<li>Streams do not store data and can be used once. Nothing happens until the terminal operation.</li>
+<li><b>Collectors</b> build results: <code>groupingBy</code>, <code>toMap</code> (always give a merge function), <code>partitioningBy</code>, <code>joining</code>, <code>teeing</code>.</li>
+<li><b>Gatherers</b> (final in Java 24) are custom intermediate operations: windows, running totals, concurrent mapping.</li>
+<li>Move data with <b>records as DTOs</b>, map with <b>MapStruct</b>, serialise with <b>Jackson</b>, never with Java serialization. Use <code>Files</code>, <code>Path</code> and <code>java.net.http.HttpClient</code> for I/O.</li>
+</ul></div>
+
+<h2 id="what">What a stream is <span class="lvl l1">Basics</span></h2>
+<p>A stream is an assembly line. Items come from a source (a list, a file, a range), pass through workstations (filter, transform), and end up in a box at the end (a list, a sum). The line only starts moving when someone is waiting at the end.</p>
+<pre class="mermaid">flowchart LR
+  S["Source: orders.stream()"] --> F["filter: status PAID"]
+  F --> M["map: to total"]
+  M --> L["limit 10"]
+  L --> T["Terminal: toList()"]
+  T --> R["List of BigDecimal"]
+</pre>
+<div class="grid2">
+<div class="card"><h4>Before (loop)</h4><pre><code class="language-java">List&lt;String&gt; names = new ArrayList&lt;&gt;();
+for (Customer c : customers) {
+    if (c.isActive()) {
+        names.add(c.name().toUpperCase());
+    }
+}
+Collections.sort(names);</code></pre></div>
+<div class="card"><h4>After (stream)</h4><pre><code class="language-java">List&lt;String&gt; names = customers.stream()
+    .filter(Customer::isActive)
+    .map(c -&gt; c.name().toUpperCase())
+    .sorted()
+    .toList();      // Java 16, unmodifiable</code></pre></div>
+</div>
+<ul>
+<li><b>No storage</b>: a stream is a view over a source, not a collection.</li>
+<li><b>Lazy</b>: intermediate operations only describe work; the terminal operation pulls elements through.</li>
+<li><b>Single use</b>: calling a second terminal operation throws <code>IllegalStateException: stream has already been operated upon or closed</code>.</li>
+<li><b>Non-interfering</b>: do not modify the source while the stream runs (<code>ConcurrentModificationException</code>).</li>
+</ul>
+<h3>Laziness: elements go one by one, vertically</h3>
+<pre><code class="language-java">Stream.of("a", "bb", "ccc", "dddd")
+    .filter(s -&gt; { System.out.println("filter " + s); return s.length() &gt; 1; })
+    .map(s -&gt; { System.out.println("map " + s); return s.toUpperCase(); })
+    .findFirst();
+// filter a
+// filter bb
+// map bb        &lt;- stops here: "ccc" and "dddd" are never touched (short-circuit)</code></pre>
+<pre class="mermaid">sequenceDiagram
+  participant T as findFirst
+  participant M as map
+  participant F as filter
+  participant S as source
+  T->>M: need one element
+  M->>F: need one element
+  F->>S: next
+  S-->>F: a (rejected)
+  F->>S: next
+  S-->>F: bb
+  F-->>M: bb
+  M-->>T: BB, done
+</pre>
+<h3>Creating streams</h3>
+<pre><code class="language-java">list.stream();  set.parallelStream();  map.entrySet().stream();
+Stream.of(1, 2, 3);  Arrays.stream(array);  Stream.ofNullable(maybeNull);   // Java 9
+IntStream.range(0, 10);  IntStream.rangeClosed(1, 100);
+Stream.iterate(1, n -&gt; n &lt; 1000, n -&gt; n * 2);      // Java 9: with stop condition
+Stream.generate(UUID::randomUUID).limit(5);
+Files.lines(path);  "a,b,c".chars();  Pattern.compile(",").splitAsStream("a,b,c");</code></pre>
+
+<h2 id="intermediate">Intermediate operations <span class="lvl l1">Basics</span></h2>
+<p>Each intermediate operation returns a new stream. <i>Stateless</i> ones (<code>filter</code>, <code>map</code>) look at one element at a time; <i>stateful</i> ones (<code>sorted</code>, <code>distinct</code>) must remember elements they have seen.</p>
+<table>
+<tr><th>Method</th><th>Does</th><th>Example</th></tr>
+<tr><td><code>filter(Predicate)</code></td><td>Keeps matching elements</td><td><code>.filter(o -&gt; o.total().signum() &gt; 0)</code></td></tr>
+<tr><td><code>map(Function)</code></td><td>Transforms 1 → 1</td><td><code>.map(Order::id)</code></td></tr>
+<tr><td><code>flatMap(Function)</code></td><td>Transforms 1 → stream, then flattens</td><td><code>.flatMap(o -&gt; o.lines().stream())</code></td></tr>
+<tr><td><code>mapMulti(BiConsumer)</code> (16)</td><td>1 → 0..n without creating streams</td><td>see below</td></tr>
+<tr><td><code>distinct()</code></td><td>Removes duplicates (by <code>equals</code>)</td><td><code>.distinct()</code></td></tr>
+<tr><td><code>sorted()</code> / <code>sorted(Comparator)</code></td><td>Sorts (stateful, buffers all)</td><td><code>.sorted(comparing(Order::total).reversed())</code></td></tr>
+<tr><td><code>peek(Consumer)</code></td><td>Looks at elements, for debugging</td><td><code>.peek(o -&gt; log.debug("{}", o))</code></td></tr>
+<tr><td><code>limit(n)</code> / <code>skip(n)</code></td><td>First n / drop first n</td><td>pagination: <code>.skip(page*size).limit(size)</code></td></tr>
+<tr><td><code>takeWhile</code> / <code>dropWhile</code> (9)</td><td>Take/drop while predicate holds, then stop/start</td><td>sorted log lines until a timestamp</td></tr>
+<tr><td><code>boxed()</code>, <code>mapToInt</code>, <code>mapToObj</code></td><td>Switch between object and primitive streams</td><td><code>.mapToInt(String::length)</code></td></tr>
+</table>
+<pre><code class="language-java">// flatMap: all distinct product SKUs across orders
+Set&lt;String&gt; skus = orders.stream()
+    .flatMap(o -&gt; o.lines().stream())
+    .map(Line::sku)
+    .collect(Collectors.toSet());
+
+// mapMulti: same idea, no intermediate Stream objects (good for 0 or 1 results)
+List&lt;Integer&gt; parsed = inputs.stream()
+    .&lt;Integer&gt;mapMulti((s, sink) -&gt; {
+        try { sink.accept(Integer.parseInt(s)); } catch (NumberFormatException _) { }
+    })
+    .toList();
+
+// takeWhile on sorted data
+List&lt;Event&gt; morning = eventsSortedByTime.stream()
+    .takeWhile(e -&gt; e.time().isBefore(LocalTime.NOON))
+    .toList();</code></pre>
+<div class="callout warn"><b class="t">peek is not forEach</b><code>peek</code> may not run at all: since Java 9, <code>list.stream().peek(...).count()</code> can skip the pipeline because the size is known. Use it only for debugging, never for side effects.</div>
+
+<h2 id="terminal">Terminal operations <span class="lvl l1">Basics</span></h2>
+<table>
+<tr><th>Group</th><th>Methods</th><th>Returns</th></tr>
+<tr><td>Collect</td><td><code>toList()</code> (16), <code>collect(Collector)</code>, <code>toArray()</code></td><td>collection / array</td></tr>
+<tr><td>Reduce</td><td><code>reduce(identity, op)</code>, <code>reduce(op)</code>, <code>count()</code>, <code>min</code>/<code>max(Comparator)</code></td><td>value or <code>Optional</code></td></tr>
+<tr><td>Match (short-circuit)</td><td><code>anyMatch</code>, <code>allMatch</code>, <code>noneMatch</code></td><td>boolean</td></tr>
+<tr><td>Find (short-circuit)</td><td><code>findFirst()</code>, <code>findAny()</code></td><td><code>Optional</code></td></tr>
+<tr><td>Side effect</td><td><code>forEach</code>, <code>forEachOrdered</code></td><td>void</td></tr>
+</table>
+<pre><code class="language-java">BigDecimal revenue = orders.stream().map(Order::total).reduce(BigDecimal.ZERO, BigDecimal::add);
+boolean anyRefund = orders.stream().anyMatch(o -&gt; o.status() == REFUNDED);
+boolean allPaid   = orders.stream().allMatch(o -&gt; o.status() == PAID);   // true for an empty stream!
+Optional&lt;Order&gt; biggest = orders.stream().max(Comparator.comparing(Order::total));
+long n = orders.stream().filter(Order::isOpen).count();</code></pre>
+<div class="callout"><b class="t">toList() vs collect(Collectors.toList())</b><code>Stream.toList()</code> returns an <b>unmodifiable</b> list (and allows nulls). <code>Collectors.toList()</code> returns an <code>ArrayList</code> in practice but makes no promise. Need to modify it? <code>collect(Collectors.toCollection(ArrayList::new))</code>.</div>
+
+<h2 id="collectors">Collectors <span class="lvl l2">How it works</span></h2>
+<p>A collector is a recipe for building a container from elements: how to create it, how to add one element, how to merge two partial containers (for parallel streams), and an optional final step.</p>
+<h3>toMap: always think about duplicates</h3>
+<pre><code class="language-java">// throws IllegalStateException: Duplicate key ... if two products share a SKU
+Map&lt;String, Product&gt; bySku = products.stream()
+    .collect(Collectors.toMap(Product::sku, p -&gt; p));
+
+// with merge function: keep the cheaper one
+Map&lt;String, Product&gt; cheapest = products.stream()
+    .collect(Collectors.toMap(Product::sku, Function.identity(),
+             BinaryOperator.minBy(Comparator.comparing(Product::price))));
+
+// with map supplier: keep insertion order
+Map&lt;String, Integer&gt; qty = lines.stream()
+    .collect(Collectors.toMap(Line::sku, Line::qty, Integer::sum, LinkedHashMap::new));</code></pre>
+<h3>groupingBy with downstream collectors</h3>
+<pre class="mermaid">flowchart LR
+  E["orders"] --> G["groupingBy(customerId)"]
+  G --> K1["c1: list of orders"]
+  G --> K2["c2: list of orders"]
+  K1 --> D1["downstream: summing total"]
+  K2 --> D2["downstream: summing total"]
+</pre>
+<pre><code class="language-java">import static java.util.stream.Collectors.*;
+
+Map&lt;Status, List&lt;Order&gt;&gt; byStatus = orders.stream().collect(groupingBy(Order::status));
+Map&lt;Status, Long&gt; countByStatus    = orders.stream().collect(groupingBy(Order::status, counting()));
+Map&lt;String, BigDecimal&gt; revenue    = orders.stream()
+    .collect(groupingBy(Order::customerId, reducing(BigDecimal.ZERO, Order::total, BigDecimal::add)));
+Map&lt;String, Set&lt;String&gt;&gt; skusByCustomer = orders.stream()
+    .collect(groupingBy(Order::customerId,
+             flatMapping(o -&gt; o.lines().stream().map(Line::sku), toSet())));      // Java 9
+Map&lt;String, List&lt;Order&gt;&gt; bigOnes = orders.stream()
+    .collect(groupingBy(Order::customerId,
+             filtering(o -&gt; o.total().compareTo(HUNDRED) &gt; 0, toList())));        // Java 9: keeps empty groups
+Map&lt;Status, List&lt;String&gt;&gt; idsByStatus = orders.stream()
+    .collect(groupingBy(Order::status, () -&gt; new EnumMap&lt;&gt;(Status.class), mapping(Order::id, toList())));
+Map&lt;String, Optional&lt;Order&gt;&gt; latest = orders.stream()
+    .collect(groupingBy(Order::customerId, maxBy(Comparator.comparing(Order::createdAt))));
+Map&lt;Status, DoubleSummaryStatistics&gt; stats = orders.stream()
+    .collect(groupingBy(Order::status, summarizingDouble(o -&gt; o.total().doubleValue())));</code></pre>
+<h3>partitioningBy, joining, teeing, collectingAndThen</h3>
+<pre><code class="language-java">Map&lt;Boolean, List&lt;User&gt;&gt; split = users.stream().collect(partitioningBy(User::isAdmin));
+// always has both keys true and false, even if empty
+
+String csv = names.stream().collect(joining(", ", "[", "]"));     // [ann, bob]
+
+record MinMax(Order min, Order max) { }
+MinMax mm = orders.stream().collect(teeing(                          // Java 12: two collectors at once
+    minBy(comparing(Order::total)), maxBy(comparing(Order::total)),
+    (min, max) -&gt; new MinMax(min.orElseThrow(), max.orElseThrow())));
+
+List&lt;String&gt; fixed = names.stream().collect(collectingAndThen(toList(), Collections::unmodifiableList));</code></pre>
+
+<h2 id="primitive">Primitive streams <span class="lvl l2">How it works</span></h2>
+<p><code>IntStream</code>, <code>LongStream</code> and <code>DoubleStream</code> work on raw numbers, so there is no boxing (no <code>Integer</code> object per element) and they have math helpers.</p>
+<div class="grid2">
+<div class="card"><h4>Boxes every element</h4><pre><code class="language-java">int total = items.stream()
+    .map(Item::qty)          // Stream&lt;Integer&gt;
+    .reduce(0, Integer::sum);</code></pre></div>
+<div class="card"><h4>No boxing</h4><pre><code class="language-java">int total = items.stream()
+    .mapToInt(Item::qty)     // IntStream
+    .sum();</code></pre></div>
+</div>
+<pre><code class="language-java">IntSummaryStatistics s = items.stream().mapToInt(Item::qty).summaryStatistics();
+s.getMin(); s.getMax(); s.getAverage(); s.getSum(); s.getCount();
+OptionalDouble avg = IntStream.of(3, 5, 7).average();
+List&lt;Integer&gt; ids = IntStream.rangeClosed(1, 5).boxed().toList();
+String letters = "hello".chars().filter(Character::isLetter)
+    .mapToObj(c -&gt; String.valueOf((char) c)).collect(joining());</code></pre>
+
+<h2 id="optional">Optional <span class="lvl l2">How it works</span></h2>
+<p><code>Optional</code> is a box that may be empty. It is meant as a <b>return type</b> that forces the caller to think about "no result", not as a replacement for every null.</p>
+<pre><code class="language-java">Optional&lt;User&gt; user = repo.findByEmail(email);
+
+String city = user.map(User::address).map(Address::city).orElse("unknown");
+User u      = user.orElseThrow(() -&gt; new NotFoundException(email));    // no-arg orElseThrow() since Java 10
+user.ifPresentOrElse(this::greet, () -&gt; log.info("no user"));           // Java 9
+Optional&lt;User&gt; any = user.or(() -&gt; repo.findByPhone(phone));            // Java 9: fallback Optional
+List&lt;User&gt; found = ids.stream().map(repo::findById).flatMap(Optional::stream).toList(); // Java 9
+
+// orElse vs orElseGet
+user.orElse(createGuest());          // createGuest() ALWAYS runs
+user.orElseGet(this::createGuest);   // runs only when empty</code></pre>
+<div class="grid2">
+<div class="card"><h4>Do</h4><ul><li>Return <code>Optional</code> from finders</li><li>Chain with <code>map</code>/<code>flatMap</code>/<code>filter</code></li><li>Use <code>OptionalInt</code> etc. for primitives</li></ul></div>
+<div class="card"><h4>Don't</h4><ul><li><code>opt.get()</code> without check (use <code>orElseThrow()</code>)</li><li>Optional fields, parameters, or in collections</li><li><code>if (opt.isPresent()) opt.get()</code>: that is just a null check with extra steps</li><li>Return <code>null</code> from a method declared <code>Optional</code></li></ul></div>
+</div>
+
+<h2 id="sequenced">Sequenced collections (Java 21) <span class="lvl l2">How it works</span></h2>
+<p>Before Java 21, getting the last element was different for every type: <code>list.get(list.size()-1)</code>, <code>deque.getLast()</code>, <code>sortedSet.last()</code>, and impossible for <code>LinkedHashSet</code> without iterating. JEP 431 added common interfaces for anything with a defined order.</p>
+<pre class="mermaid">classDiagram
+  class SequencedCollection {
+    getFirst() getLast()
+    addFirst() addLast()
+    removeFirst() removeLast()
+    reversed()
+  }
+  class SequencedSet
+  class SequencedMap {
+    firstEntry() lastEntry()
+    pollFirstEntry() putFirst()
+    reversed()
+  }
+  SequencedCollection &lt;|-- List
+  SequencedCollection &lt;|-- Deque
+  SequencedCollection &lt;|-- SequencedSet
+  SequencedSet &lt;|-- LinkedHashSet
+  SequencedSet &lt;|-- SortedSet
+  SequencedMap &lt;|-- LinkedHashMap
+  SequencedMap &lt;|-- SortedMap
+</pre>
+<pre><code class="language-java">List&lt;String&gt; list = new ArrayList&lt;&gt;(List.of("a", "b", "c"));
+list.getFirst();  list.getLast();               // "a", "c"  (empty list: NoSuchElementException)
+list.reversed().forEach(System.out::println);   // c b a, a reversed VIEW, not a copy
+
+var recent = new LinkedHashMap&lt;String, Instant&gt;();
+recent.putLast("u1", now());                    // move/insert at end
+Map.Entry&lt;String, Instant&gt; oldest = recent.firstEntry();
+recent.pollFirstEntry();                        // remove oldest: simple LRU building block</code></pre>
+
+<h2 id="parallel">Parallel streams and their pitfalls <span class="lvl l2">How it works</span></h2>
+<p><code>.parallel()</code> splits the source into chunks and runs them on the common <b>ForkJoinPool</b> (one thread per core minus one). It helps for large, CPU-heavy, easily splittable work, and hurts almost everywhere else.</p>
+<pre class="mermaid">flowchart TD
+  S["1 000 000 elements"] --> A["chunk 1 on worker 1"]
+  S --> B["chunk 2 on worker 2"]
+  S --> C["chunk 3 on worker 3"]
+  A --> M["combine partial results"]
+  B --> M
+  C --> M
+</pre>
+<ul>
+<li><b>Shared pool</b>: every parallel stream in the JVM uses the same common pool. A blocking call (HTTP, JDBC) inside one starves all others. Use virtual threads or <code>Gatherers.mapConcurrent</code> for I/O.</li>
+<li><b>Shared mutable state</b>: <code>parallelStream().forEach(list::add)</code> on an <code>ArrayList</code> loses elements or throws. Use collectors.</li>
+<li><b>Splitting</b>: <code>ArrayList</code>, arrays and <code>IntStream.range</code> split well; <code>LinkedList</code>, <code>Stream.iterate</code> and I/O sources do not.</li>
+<li><b>Order</b>: <code>forEach</code> is unordered in parallel; <code>findFirst</code>, <code>limit</code> and <code>sorted</code> become expensive. Prefer <code>findAny</code>, <code>unordered()</code>.</li>
+<li><b>Small data</b>: under roughly 10 000 cheap elements, splitting overhead exceeds the gain. Measure with JMH (see <a href="java-performance.html#jmh">performance</a>).</li>
+<li><b>Context</b>: worker threads do not carry your <code>ThreadLocal</code>s (Spring Security context, MDC (Mapped Diagnostic Context) log fields, transactions).</li>
+</ul>
+
+<h2 id="gatherers">Gatherers: custom intermediate operations (Java 24) <span class="lvl l3">Deep dive</span></h2>
+<p>Collectors let you customise the <i>end</i> of a pipeline; gatherers (JEP 485, final in Java 24) let you customise the <i>middle</i>. Use them for things <code>map</code>/<code>filter</code> cannot express: windows, running state, early stop, concurrency. Call them with <code>stream.gather(...)</code>.</p>
+<table>
+<tr><th>Built-in (<code>java.util.stream.Gatherers</code>)</th><th>Does</th><th>Input → output</th></tr>
+<tr><td><code>windowFixed(3)</code></td><td>Groups into lists of 3</td><td>1..7 → [1,2,3] [4,5,6] [7]</td></tr>
+<tr><td><code>windowSliding(3)</code></td><td>Sliding windows</td><td>1..5 → [1,2,3] [2,3,4] [3,4,5]</td></tr>
+<tr><td><code>scan(init, op)</code></td><td>Running result, one per element</td><td>1,2,3 → 1,3,6</td></tr>
+<tr><td><code>fold(init, op)</code></td><td>One final result (like reduce, but ordered and any type)</td><td>1,2,3 → "123"</td></tr>
+<tr><td><code>mapConcurrent(n, fn)</code></td><td>Runs <code>fn</code> on up to n virtual threads, keeps order</td><td>ids → fetched users</td></tr>
+</table>
+<pre><code class="language-java">// batch inserts of 500
+rows.stream().gather(Gatherers.windowFixed(500)).forEach(repo::saveAllBatch);
+
+// running balance
+List&lt;BigDecimal&gt; balance = txs.stream().map(Tx::amount)
+    .gather(Gatherers.scan(() -&gt; BigDecimal.ZERO, BigDecimal::add)).toList();
+
+// moving average of the last 5 readings
+List&lt;Double&gt; avg = readings.stream()
+    .gather(Gatherers.windowSliding(5))
+    .map(w -&gt; w.stream().mapToDouble(Double::doubleValue).average().orElseThrow())
+    .toList();
+
+// call a slow HTTP API for each id, at most 20 at a time, on virtual threads
+List&lt;User&gt; users = ids.stream().gather(Gatherers.mapConcurrent(20, client::fetchUser)).toList();</code></pre>
+<h3>Writing your own</h3>
+<p>A gatherer has up to four parts: an <b>initializer</b> (create state), an <b>integrator</b> (handle one element, push zero or more results downstream, return false to stop), an optional <b>combiner</b> (for parallel) and <b>finisher</b> (flush at the end).</p>
+<pre><code class="language-java">// distinctBy: keep the first element per key (Stream has no built-in for this)
+static &lt;T, K&gt; Gatherer&lt;T, ?, T&gt; distinctBy(Function&lt;? super T, ? extends K&gt; key) {
+    return Gatherer.&lt;T, Set&lt;K&gt;, T&gt;ofSequential(
+        HashSet::new,
+        Gatherer.Integrator.ofGreedy((seen, element, downstream) -&gt;
+            !seen.add(key.apply(element)) || downstream.push(element)));
+}
+List&lt;Order&gt; onePerCustomer = orders.stream().gather(distinctBy(Order::customerId)).toList();</code></pre>
+<p><code>ofGreedy</code> tells the stream the integrator never stops early, which allows some optimisations.</p>
+
+<h2 id="dto">Data transfer: DTOs and records <span class="lvl l3">Deep dive</span></h2>
+<p>A DTO is an envelope: it carries exactly the data one API call needs, nothing more. Keeping it separate from your JPA entity means you can change the database without breaking clients, and you never leak internal fields (password hashes, lazy collections).</p>
+<pre class="mermaid">flowchart LR
+  C["Client JSON"] -->|"Jackson deserialize"| RQ["CreateOrderRequest (record)"]
+  RQ -->|"validate + map"| SV["Service"]
+  SV --> EN["Order entity (JPA)"]
+  EN --> DB[("Database")]
+  EN -->|"MapStruct"| RS["OrderResponse (record)"]
+  RS -->|"Jackson serialize"| C2["Client JSON"]
+</pre>
+<pre><code class="language-java">public record CreateOrderRequest(
+        @NotBlank String customerId,
+        @NotEmpty List&lt;@Valid LineRequest&gt; lines) { }
+
+public record LineRequest(@NotBlank String sku, @Positive int qty) { }
+
+public record OrderResponse(String id, String customerName, BigDecimal total, Instant createdAt) { }
+
+@PostMapping("/orders")
+OrderResponse create(@Valid @RequestBody CreateOrderRequest req) { return service.create(req); }</code></pre>
+<ul>
+<li>Records are ideal DTOs: immutable, concise, Jackson 2.12+ and Bean Validation understand them.</li>
+<li>Separate request and response types; avoid one "god DTO" with half the fields null.</li>
+<li>Spring Data can return records directly as projections: <code>List&lt;OrderSummary&gt; findByStatus(Status s)</code>. See <a href="jpa-hibernate.html">JPA/Hibernate</a> and <a href="api-design.html">API design</a>.</li>
+</ul>
+<h3>Mapping: by hand or with MapStruct</h3>
+<div class="grid2">
+<div class="card"><h4>By hand (fine for a few)</h4><pre><code class="language-java">static OrderResponse toResponse(Order o) {
+  return new OrderResponse(o.getId(),
+      o.getCustomer().getName(),
+      o.getTotal(), o.getCreatedAt());
+}</code></pre></div>
+<div class="card"><h4>MapStruct (compile-time generated)</h4><pre><code class="language-java">@Mapper(componentModel = "spring")
+public interface OrderMapper {
+  @Mapping(target = "customerName",
+           source = "customer.name")
+  OrderResponse toResponse(Order o);
+  List&lt;OrderResponse&gt; toResponses(List&lt;Order&gt; os);
+}</code></pre></div>
+</div>
+<p>MapStruct is an annotation processor: it generates plain Java mapping code at build time, so there is no reflection at runtime and unmapped target fields become compiler warnings (or errors with <code>unmappedTargetPolicy = ReportingPolicy.ERROR</code>). Reflection-based mappers (ModelMapper) are slower and fail only at runtime.</p>
+
+<h2 id="serialization">Serialization: avoid Java serialization, use Jackson <span class="lvl l3">Deep dive</span></h2>
+<h3>Java serialization (<code>Serializable</code>)</h3>
+<p>Built-in binary format via <code>ObjectOutputStream</code>/<code>ObjectInputStream</code>. Avoid it for anything that crosses a trust boundary:</p>
+<ul>
+<li><b>Security</b>: <code>readObject</code> can instantiate any class on the classpath. Chains of such classes ("gadget chains") have caused many remote code execution vulnerabilities (Apache Commons Collections, 2015). Mitigation since Java 9: deserialization filters (JEP 290), context-specific filters in Java 17 (JEP 415).</li>
+<li><b>Fragile</b>: tied to class structure; forget <code>serialVersionUID</code> and a recompile breaks old data.</li>
+<li><b>Java-only</b>, verbose, slow. Mark Reinhold (Java's chief architect) has called it a "horrible mistake" made in 1997.</li>
+</ul>
+<p>Records serialize more safely (always through the canonical constructor). Still, prefer JSON, Protobuf or Avro (see <a href="kafka.html">Kafka</a>).</p>
+<h3>Jackson JSON</h3>
+<pre><code class="language-java">// Jackson 2 style (Spring Boot 3.x); Jackson 3 version in the callout below
+ObjectMapper mapper = new ObjectMapper()
+    .registerModule(new JavaTimeModule())                         // Instant, LocalDate
+    .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS)
+    .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);  // tolerant reader
+
+String json = mapper.writeValueAsString(new OrderResponse("o1", "Ann", new BigDecimal("9.90"), Instant.now()));
+OrderResponse back = mapper.readValue(json, OrderResponse.class);
+List&lt;OrderResponse&gt; many = mapper.readValue(arrayJson, new TypeReference&lt;List&lt;OrderResponse&gt;&gt;() { });
+
+public record Customer(
+    @JsonProperty("customer_id") String id,
+    @JsonIgnore String internalNote,
+    @JsonFormat(shape = JsonFormat.Shape.STRING) BigDecimal credit) { }</code></pre>
+<div class="callout"><b class="t">Jackson 3 and Spring Boot 4</b>Spring Boot 4 uses Jackson 3 by default: packages moved from <code>com.fasterxml.jackson.databind</code> to <code>tools.jackson.databind</code>, mappers are immutable and built with <code>JsonMapper.builder()</code>, exceptions are unchecked (<code>JacksonException</code> extends <code>RuntimeException</code>), and java.time support is built in (no <code>JavaTimeModule</code>). Two defaults changed: dates are written as ISO-8601 strings (<code>WRITE_DATES_AS_TIMESTAMPS</code> is now false) and properties are sorted alphabetically; <code>spring.jackson.use-jackson2-defaults=true</code> restores the old behaviour. Customise with a <code>JsonMapperBuilderCustomizer</code> bean: <code>JsonMapper mapper = JsonMapper.builder().disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES).build();</code> Annotations (<code>@JsonProperty</code> etc.) keep their old <code>com.fasterxml.jackson.annotation</code> package. In Spring, inject the auto-configured mapper rather than creating your own, so <code>spring.jackson.*</code> properties apply.</div>
+<div class="callout bad"><b class="t">Polymorphic typing</b>Never enable default typing (<code>activateDefaultTyping</code>) for untrusted input: it reopens the gadget-chain problem. For type hierarchies use <code>@JsonTypeInfo(use = Id.NAME)</code> + <code>@JsonSubTypes</code>, which works nicely with sealed interfaces.</div>
+
+<h2 id="io">I/O vs NIO and the Files API <span class="lvl l3">Deep dive</span></h2>
+<p>Classic I/O (<code>java.io</code>) is a water pipe: bytes flow one way through a stream, and the thread waits while it flows. NIO (<code>java.nio</code>, New I/O, Java 1.4) is a bucket brigade: you fill a <b>buffer</b>, hand it to a <b>channel</b>, and with a <b>selector</b> one thread can watch many channels. NIO.2 (Java 7) added <code>Path</code> and <code>Files</code>.</p>
+<table>
+<tr><th>Aspect</th><th><code>java.io</code></th><th><code>java.nio</code></th></tr>
+<tr><td>Unit</td><td><code>InputStream</code>/<code>OutputStream</code> (bytes), <code>Reader</code>/<code>Writer</code> (chars)</td><td><code>Channel</code> + <code>ByteBuffer</code></td></tr>
+<tr><td>Blocking</td><td>Always blocking</td><td>Blocking or non-blocking (<code>Selector</code>)</td></tr>
+<tr><td>Direction</td><td>One-way</td><td>Channels can read and write</td></tr>
+<tr><td>Extras</td><td>Simple, decorators (<code>BufferedReader</code>)</td><td>Memory-mapped files, zero-copy <code>transferTo</code>, file locks</td></tr>
+<tr><td>Used by</td><td>Most app code, JDBC drivers</td><td>Netty (<a href="webflux.html">WebFlux</a>), Tomcat NIO connector, Kafka</td></tr>
+</table>
+<p>With virtual threads, simple blocking <code>java.io</code> code scales again, so you rarely need raw selectors in application code.</p>
+<pre class="mermaid">flowchart LR
+  subgraph IO["java.io: thread per connection"]
+    T1["thread 1"] --> S1["socket 1"]
+    T2["thread 2"] --> S2["socket 2"]
+  end
+  subgraph NIO["java.nio: one selector thread"]
+    SEL["Selector"] --> C1["channel 1"]
+    SEL --> C2["channel 2"]
+    SEL --> C3["channel 3"]
+  end
+</pre>
+<h3>Files API: before and after</h3>
+<div class="grid2">
+<div class="card"><h4>Before (Java 6)</h4><pre><code class="language-java">BufferedReader r = null;
+try {
+  r = new BufferedReader(new InputStreamReader(
+      new FileInputStream("in.txt"), "UTF-8"));
+  String line;
+  while ((line = r.readLine()) != null) {...}
+} finally {
+  if (r != null) r.close();
+}</code></pre></div>
+<div class="card"><h4>After (Java 11+)</h4><pre><code class="language-java">Path p = Path.of("in.txt");
+String all = Files.readString(p);        // UTF-8
+List&lt;String&gt; lines = Files.readAllLines(p);
+try (Stream&lt;String&gt; s = Files.lines(p)) {   // lazy, must close
+  s.filter(l -&gt; l.contains("ERROR")).forEach(...);
+}</code></pre></div>
+</div>
+<pre><code class="language-java">Files.writeString(out, json, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+Files.copy(src, dst, StandardCopyOption.REPLACE_EXISTING);
+Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE);         // write-then-rename: no half files
+Files.createDirectories(Path.of("data", "2026", "11"));
+try (Stream&lt;Path&gt; tree = Files.walk(root)) {                     // must close: holds directory handles
+    tree.filter(f -&gt; f.toString().endsWith(".csv")).forEach(this::importCsv);
+}
+try (InputStream in = Files.newInputStream(big); OutputStream o = Files.newOutputStream(copy)) {
+    in.transferTo(o);                                            // Java 9, streams in chunks
+}
+// NIO channel + buffer, zero-copy file to socket
+try (FileChannel ch = FileChannel.open(big, StandardOpenOption.READ)) {
+    ch.transferTo(0, ch.size(), socketChannel);
+}</code></pre>
+<div class="callout warn"><b class="t">Large files</b><code>readString</code> / <code>readAllLines</code> load everything into the heap. For files of hundreds of MB use <code>Files.lines</code> or a <code>BufferedReader</code>. Always pass a <code>Charset</code> when not UTF-8 (default is UTF-8 since Java 18, JEP 400).</div>
+
+<h2 id="http">HTTP Client (java.net.http) <span class="lvl l3">Deep dive</span></h2>
+<p>Since Java 11 (JEP 321) the JDK has a modern HTTP client supporting HTTP/1.1, HTTP/2, WebSocket, sync and async calls. It replaced the old <code>HttpURLConnection</code>. In Spring apps you usually use <code>RestClient</code> (Spring 6.1+), which can run on top of this client; see <a href="spring-web.html">Spring Web</a> and <a href="net-http-tls.html">HTTP and TLS</a>.</p>
+<pre><code class="language-java">HttpClient client = HttpClient.newBuilder()       // create once and reuse (connection pool inside)
+    .connectTimeout(Duration.ofSeconds(2))
+    .version(HttpClient.Version.HTTP_2)
+    .followRedirects(HttpClient.Redirect.NORMAL)
+    .build();
+
+HttpRequest get = HttpRequest.newBuilder(URI.create("https://api.example.com/orders/42"))
+    .header("Accept", "application/json")
+    .timeout(Duration.ofSeconds(5))                // per-request timeout: always set one
+    .GET().build();
+
+HttpResponse&lt;String&gt; res = client.send(get, HttpResponse.BodyHandlers.ofString());
+if (res.statusCode() == 200) {
+    OrderResponse o = mapper.readValue(res.body(), OrderResponse.class);
+}
+
+HttpRequest post = HttpRequest.newBuilder(URI.create("https://api.example.com/orders"))
+    .header("Content-Type", "application/json")
+    .POST(HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(req)))
+    .build();
+
+CompletableFuture&lt;HttpResponse&lt;String&gt;&gt; f = client.sendAsync(post, HttpResponse.BodyHandlers.ofString());
+f.thenApply(HttpResponse::body).thenAccept(log::info);
+
+client.send(get, HttpResponse.BodyHandlers.ofFile(Path.of("order.json")));   // stream to disk</code></pre>
+<p>Since Java 21 <code>HttpClient</code> implements <code>AutoCloseable</code>. With virtual threads, the simple blocking <code>send</code> is usually the best choice: readable and scalable.</p>
+
+<h2 id="interview">Interview questions <span class="lvl l3">Deep dive</span></h2>
+<details class="qa"><summary><span class="qn">Q1</span>What does "streams are lazy" mean?</summary><div class="ans"><p>Intermediate operations only build the pipeline. Work happens when a terminal operation pulls elements, one at a time through all stages, and stops early for short-circuiting operations like <code>findFirst</code>, <code>anyMatch</code> or <code>limit</code>.</p></div></details>
+<details class="qa"><summary><span class="qn">Q2</span>map vs flatMap?</summary><div class="ans"><p><code>map</code> turns each element into exactly one element. <code>flatMap</code> turns each element into a stream and concatenates them: <code>orders.flatMap(o -&gt; o.lines().stream())</code> gives all lines.</p></div></details>
+<details class="qa"><summary><span class="qn">Q3</span>What happens with duplicate keys in Collectors.toMap?</summary><div class="ans"><p>The 2-argument version throws <code>IllegalStateException</code>. Pass a merge function as the third argument, e.g. <code>(a, b) -&gt; a</code> or <code>Integer::sum</code>.</p></div></details>
+<details class="qa"><summary><span class="qn">Q4</span>When would you use a parallel stream?</summary><div class="ans"><p>Large data (tens of thousands of elements or more), CPU-bound work per element, an easily splittable source (array, ArrayList, range), no shared mutable state and no blocking I/O. Otherwise measure first; it often is slower.</p></div></details>
+<details class="qa"><summary><span class="qn">Q5</span>What is a Gatherer and how is it different from a Collector?</summary><div class="ans"><p>A Collector is a terminal reduction. A Gatherer (Java 24) is a custom intermediate operation: it can keep state, emit zero or many elements per input, and stop early. Built-ins: <code>windowFixed</code>, <code>windowSliding</code>, <code>scan</code>, <code>fold</code>, <code>mapConcurrent</code>.</p></div></details>
+<details class="qa"><summary><span class="qn">Q6</span>orElse vs orElseGet?</summary><div class="ans"><p><code>orElse(x)</code> evaluates <code>x</code> always, even when the Optional has a value. <code>orElseGet(supplier)</code> calls the supplier only when empty. Matters when the fallback is expensive or has side effects.</p></div></details>
+<details class="qa"><summary><span class="qn">Q7</span>Why avoid Java serialization?</summary><div class="ans"><p>Deserializing untrusted data can instantiate arbitrary classes (gadget chains → remote code execution), the format is brittle and Java-only. Use JSON/Protobuf with explicit schemas; if you must, use deserialization filters.</p></div></details>
+<details class="qa"><summary><span class="qn">Q8</span>Why use DTOs instead of returning entities?</summary><div class="ans"><p>Decouples API from database schema, avoids leaking internal fields, avoids lazy-loading exceptions and infinite recursion during JSON serialization, and lets request and response shapes differ.</p></div></details>
+<details class="qa"><summary><span class="qn">Q9</span>java.io vs java.nio?</summary><div class="ans"><p>java.io: stream-oriented, blocking, simple. java.nio: buffer/channel-oriented, optionally non-blocking with selectors (one thread for many connections), memory-mapped files and zero-copy transfer. Frameworks like Netty use NIO; app code uses <code>Files</code>/<code>Path</code> (NIO.2).</p></div></details>
+
+<h2 id="sources">Sources and further reading</h2>
+<ul class="sources">
+<li><a href="https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/stream/package-summary.html">Java 25 API: java.util.stream package summary</a></li>
+<li><a href="https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/stream/Collectors.html">Java 25 API: Collectors</a>, <a href="https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/stream/Gatherers.html">Gatherers</a></li>
+<li><a href="https://openjdk.org/jeps/485">JEP 485: Stream Gatherers</a>, <a href="https://openjdk.org/jeps/431">JEP 431: Sequenced Collections</a></li>
+<li><a href="https://openjdk.org/jeps/321">JEP 321: HTTP Client</a>, <a href="https://openjdk.org/jeps/290">JEP 290: Filter Incoming Serialization Data</a>, <a href="https://openjdk.org/jeps/400">JEP 400: UTF-8 by Default</a></li>
+<li><a href="https://docs.oracle.com/en/java/javase/25/core/java-networking.html">Oracle: Java Networking / HTTP Client guide</a></li>
+<li><a href="https://mapstruct.org/documentation/stable/reference/html/">MapStruct reference guide</a></li>
+<li><a href="https://github.com/FasterXML/jackson">Jackson project</a>, <a href="https://docs.spring.io/spring-boot/reference/features/json.html">Spring Boot reference: JSON</a></li>
+<li><a href="https://www.baeldung.com/java-8-collectors">Baeldung: Guide to Java Collectors</a>, <a href="https://www.baeldung.com/java-stream-gatherers">Baeldung: Stream Gatherers</a></li>
+<li><a href="https://www.baeldung.com/java-io-vs-nio">Baeldung: Java IO vs NIO</a></li>
+</ul>
+</main>
+</body>
+</html>

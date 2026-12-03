@@ -3,27 +3,94 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Java & Spring Learning</title>
+<title>Learning notes</title>
 <link rel="stylesheet" href="assets/style.css">
 <script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"></script>
 <script src="assets/site.js"></script>
 </head>
 <body>
 <main>
-<h1>Java & Spring Boot learning notes</h1>
-<p class="lead">Concurrency in Java 21 / 25, Spring MVC vs. reactive WebFlux, and 60 interview questions (Spring, distributed systems, RabbitMQ, Elasticsearch, SQL/Oracle, build and delivery tools), explained from the basics up, with diagrams and runnable-style code.</p>
+<h1>Java, Spring & backend engineering learning notes</h1>
+<p class="lead">Java up to 25, Spring Boot (MVC and reactive WebFlux), design patterns, SQL and PostgreSQL, Redis and caching, architecture, Kafka and Kubernetes, Google Cloud, DevOps, networking and security, plus 60 interview questions. Every page goes from a short, simple explanation to the deep details, with diagrams and code.</p>
 
 <div class="callout"><b class="t">How to use this site</b>
-If Spring Boot itself still feels shaky, read <a href="spring-basics.html">Spring Boot basics</a> first: every other page assumes you know what a <em>bean</em>, a <em>proxy</em> and a <em>request thread</em> are. Then go through the concurrency pages in order (1 → 4). The interview pages can be read in any order; each answer is collapsible so you can quiz yourself first.</div>
+If Spring Boot itself still feels shaky, read <a href="spring-basics.html">Spring Boot basics</a> first: every other page assumes you know what a <em>bean</em>, a <em>proxy</em> and a <em>request thread</em> are. Then pick any group from the map below. Each page opens with an "In 30 seconds" summary, and its sections are tagged <span class="lvl l1">Basics</span>, <span class="lvl l2">How it works</span> and <span class="lvl l3">Deep dive</span>, so you can stop at the level you need. The concurrency pages are best read in order (1 → 4). The interview pages can be read in any order; each answer is collapsible so you can quiz yourself first.</div>
 
 <h2 id="map">Map of the site</h2>
+<h3>Start here</h3>
 <div class="home-cards">
   <a class="card" href="spring-basics.html"><b>Spring Boot basics</b><p>IoC, DI, beans, starters, auto-configuration, the request flow through DispatcherServlet, proxies, profiles.</p></a>
-  <a class="card" href="multithreading.html"><b>1. Multithreading in Java 25 + Spring Boot</b><p>Threads, states, pools, the Java Memory Model, race conditions, deadlocks, ThreadLocal, ScopedValue, structured concurrency, @Async, @Scheduled.</p></a>
-  <a class="card" href="webflux.html"><b>2. Reactive WebFlux & Netty (Java 21)</b><p>Event loop vs thread-per-request, what Netty does, Mono/Flux, schedulers, backpressure, blocking pitfalls, MVC vs WebFlux.</p></a>
-  <a class="card" href="sync-tools.html"><b>3. synchronized, locks, volatile, sealed, CompletableFuture, atomics, virtual threads</b><p>What each is, when to use it, how it looks inside a Spring service.</p></a>
-  <a class="card" href="producer-consumer.html"><b>4. Producer-consumer & concurrency utilities</b><p>wait/notify, BlockingQueue, Semaphore, CountDownLatch, CyclicBarrier, Phaser, concurrent collections, ForkJoin.</p></a>
-  <a class="card" href="q-spring.html"><b>5. Interview questions Q31–Q90</b><p>Spring, distributed architecture & caching, RabbitMQ, NoSQL & Elasticsearch, SQL & Oracle, Maven, Jenkins, Git, Sonar, Kibana, DeployIT.</p></a>
+</div>
+<h3>Java (up to Java 25)</h3>
+<div class="home-cards">
+  <a class="card" href="java-jvm.html"><b>How the JVM works</b><p>javac to running code: bytecode, class loaders, JIT tiers, heap and metaspace, G1/ZGC/Shenandoah, GC logs, flags, CDS, AOT cache, compact object headers.</p></a>
+  <a class="card" href="java-language.html"><b>Classes, types & modern Java</b><p>Primitives vs references, every kind of class, generics and PECS, records, sealed types, switch to pattern matching, Java 22–25 features, a Java 8→25 timeline.</p></a>
+  <a class="card" href="java-streams.html"><b>Streams API & data transfer</b><p>Pipelines and laziness, every common operation, Collectors, Optional, parallel pitfalls, Gatherers, plus DTOs, MapStruct, Jackson 3, I/O vs NIO, HTTP client.</p></a>
+  <a class="card" href="java-performance.html"><b>Performance in Java</b><p>JMH, JFR and async-profiler, allocation and boxing, collections Big-O, HashMap internals, GC and container tuning, startup, JIT warmup, anti-patterns.</p></a>
+</div>
+<h3>Concurrency</h3>
+<div class="home-cards">
+  <a class="card" href="multithreading.html"><b>1. Multithreading in Java 25 + Spring Boot</b><p>Threads, pools, the Java Memory Model, race conditions, deadlocks, ThreadLocal, ScopedValue, structured concurrency, @Async.</p></a>
+  <a class="card" href="webflux.html"><b>2. Reactive WebFlux & Netty</b><p>Event loop vs thread-per-request, Netty, Mono/Flux, schedulers, backpressure, MVC vs WebFlux.</p></a>
+  <a class="card" href="sync-tools.html"><b>3. Locks, atomics, futures, virtual threads</b><p>synchronized, ReentrantLock, volatile, Atomics, CompletableFuture, sealed classes, virtual threads in depth.</p></a>
+  <a class="card" href="producer-consumer.html"><b>4. Producer-consumer & utilities</b><p>BlockingQueue, Semaphore, CountDownLatch, CyclicBarrier, Phaser, concurrent collections, ForkJoin.</p></a>
+</div>
+<h3>Spring Boot</h3>
+<div class="home-cards">
+  <a class="card" href="spring-core.html"><b>Container, beans & configuration</b><p>Startup and post-processors, bean lifecycle, scopes, auto-configuration, annotations reference, config, events, AOP and @Transactional internals, Boot 4 changes.</p></a>
+  <a class="card" href="spring-web.html"><b>Web applications (MVC)</b><p>DispatcherServlet in depth, REST controllers, validation, ProblemDetail, RestClient and HTTP interfaces, CORS, Tomcat vs virtual threads, Actuator, API versioning.</p></a>
+  <a class="card" href="spring-testing.html"><b>Testing Spring Boot</b><p>JUnit + Mockito + AssertJ, slice tests with MockMvcTester, @SpringBootTest, @MockitoBean, Testcontainers, context caching, ArchUnit, JaCoCo.</p></a>
+  <a class="card" href="jpa-hibernate.html"><b>JPA, Hibernate & Spring Data</b><p>Persistence context, entity states, relationships, LAZY vs EAGER, N+1 fixes, projections, Specifications, locking, batching, Flyway, Hibernate 7.</p></a>
+  <a class="card" href="spring-security.html"><b>Spring Security</b><p>Filter chain, authentication, method security, CSRF/CORS, JWT resource server, OAuth2 client with PKCE, WebFlux security, testing, Spring Security 7.</p></a>
+</div>
+<h3>Reactive (WebFlux)</h3>
+<div class="home-cards">
+  <a class="card" href="reactive-reactor.html"><b>Reactor: Mono, Flux & operators</b><p>Reactive Streams rules, cold vs hot, every operator family as marble diagrams, publishOn vs subscribeOn, backpressure, Context/MDC propagation.</p></a>
+  <a class="card" href="reactive-data-testing.html"><b>WebClient, R2DBC & testing</b><p>Functional endpoints, SSE, tuned WebClient, R2DBC with transactions, StepVerifier, WebTestClient, BlockHound, WebFlux vs MVC + virtual threads.</p></a>
+</div>
+<h3>Design patterns</h3>
+<div class="home-cards">
+  <a class="card" href="patterns-code.html"><b>Patterns for code</b><p>SOLID, then all GoF creational, structural and behavioral patterns with class diagrams, modern Java examples and where Spring uses them.</p></a>
+  <a class="card" href="patterns-system.html"><b>Patterns for systems</b><p>Hexagonal, CQRS, event sourcing, Saga, outbox, CDC, gateway, BFF, strangler fig, reliability, scalability and messaging patterns.</p></a>
+</div>
+<h3>Data</h3>
+<div class="home-cards">
+  <a class="card" href="sql-basics.html"><b>SQL: queries to schema design</b><p>SELECT step by step, NULL logic, every join with result rows, CTEs, window functions, upserts, keys, constraints, normalization, isolation anomalies.</p></a>
+  <a class="card" href="sql-performance.html"><b>Indexes & query optimization</b><p>The planner, B-tree indexes and when they're skipped, EXPLAIN ANALYZE, N+1, keyset pagination, locking with SKIP LOCKED, HikariCP sizing.</p></a>
+  <a class="card" href="postgresql.html"><b>PostgreSQL in depth</b><p>Processes, MVCC and VACUUM, WAL and replication, JSONB, partitioning, extensions, tuning, PgBouncer, backups, what's new in 17/18/19.</p></a>
+  <a class="card" href="redis.html"><b>Redis</b><p>Data types, expiry and eviction, persistence, Lua and transactions, streams, Cluster, locks and rate limiters, Spring Data Redis, Valkey.</p></a>
+  <a class="card" href="caching.html"><b>Caching</b><p>Cache levels and strategies, stampedes and invalidation, Spring Cache in depth, Caffeine, Redis cache, Hibernate L2 cache, HTTP caching.</p></a>
+</div>
+<h3>Architecture</h3>
+<div class="home-cards">
+  <a class="card" href="arch-system-design.html"><b>System design</b><p>Requirements, estimates, scaling, load balancing, CAP/PACELC, sharding, rate limiting, IDs, with a URL shortener and an order system worked end to end.</p></a>
+  <a class="card" href="arch-microservices.html"><b>Microservices</b><p>Monolith vs modular monolith vs microservices, DDD, sync vs async, gateway, discovery, data ownership, contract testing, twelve-factor, Spring Cloud.</p></a>
+  <a class="card" href="arch-messaging.html"><b>Queues & pub/sub</b><p>Queues vs topics, delivery guarantees, retries, dead-letter queues, idempotent consumers, five brokers compared, Spring examples, outbox.</p></a>
+  <a class="card" href="kafka.html"><b>Apache Kafka</b><p>Partitions, offsets, replication, KRaft, producers and consumer groups, exactly-once, Schema Registry, Kafka Streams, Spring for Apache Kafka.</p></a>
+  <a class="card" href="arch-kubernetes.html"><b>Kubernetes</b><p>Cluster architecture, workloads, Services, Ingress and Gateway API, probes wired to Actuator, autoscaling, RBAC, a full Spring Boot deployment.</p></a>
+  <a class="card" href="api-design.html"><b>API design</b><p>REST semantics, status codes, Problem Details, pagination, versioning, idempotency, ETags, OpenAPI, webhooks, gRPC, GraphQL.</p></a>
+  <a class="card" href="resilience.html"><b>Resilience</b><p>Timeouts, retries with jitter, circuit breakers, bulkheads, rate limiting, idempotency keys, Spring 7 @Retryable and Resilience4j.</p></a>
+  <a class="card" href="observability.html"><b>Observability</b><p>Logs, metrics, traces: Micrometer, Actuator, Prometheus/PromQL, OpenTelemetry, RED/USE, SLOs and error budgets, JVM metrics.</p></a>
+</div>
+<h3>Cloud & DevOps</h3>
+<div class="home-cards">
+  <a class="card" href="gcp.html"><b>Google Cloud Platform</b><p>IAM, Cloud Run vs GKE vs functions, Pub/Sub and Cloud SQL in depth, Artifact Registry, Secret Manager, VPC, a reference architecture.</p></a>
+  <a class="card" href="devops-docker.html"><b>Docker & containers</b><p>Images and layers, a production Spring Boot Dockerfile, buildpacks and Jib, JVM in containers, networking, Compose, image security.</p></a>
+  <a class="card" href="devops-cicd.html"><b>CI/CD, GitHub Actions, Artifactory</b><p>Pipelines, GitHub Actions in depth with OIDC to GCP, deployment strategies, Artifactory/Nexus/Artifact Registry, SBOMs, Terraform, GitOps.</p></a>
+</div>
+<h3>Networking & security</h3>
+<div class="home-cards">
+  <a class="card" href="net-http-tls.html"><b>HTTP, HTTPS & TLS</b><p>One request from URL to page: DNS, TCP, TLS 1.3, HTTP/1.1–3, certificates, mTLS, keystores, proxies, load balancers, VPC networking.</p></a>
+  <a class="card" href="net-crypto-tokens.html"><b>Crypto, HMAC, seals & JWT</b><p>AES-GCM, RSA/ECDSA, ECDHE, password hashing, HMAC webhooks, signatures, eIDAS electronic (corporate) seals, JWS/JWE/JWK.</p></a>
+  <a class="card" href="net-auth.html"><b>Authentication & authorization</b><p>Sessions vs tokens, OAuth 2.0/2.1 with PKCE, OpenID Connect, RBAC/ABAC, service-to-service identity, passkeys, common vulnerabilities.</p></a>
+</div>
+<h3>Craft</h3>
+<div class="home-cards">
+  <a class="card" href="best-practices.html"><b>Best practices</b><p>Clean code, Effective Java, Spring Boot do's and don'ts, logging, security, testing, code review and Git habits, with a printable checklist.</p></a>
+</div>
+<h3>Interview questions</h3>
+<div class="home-cards">
+  <a class="card" href="q-spring.html"><b>Interview questions Q31–Q90</b><p>Spring, distributed architecture & caching, RabbitMQ, NoSQL & Elasticsearch, SQL & Oracle, Maven, Jenkins, Git, Sonar, Kibana, DeployIT.</p></a>
 </div>
 
 <h2 id="big-picture">The big picture in one diagram</h2>

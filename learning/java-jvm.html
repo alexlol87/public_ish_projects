@@ -1,0 +1,452 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How the JVM works</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"></script>
+<script src="assets/site.js"></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs></svg>
+<main>
+<h1>How the JVM works</h1>
+<p class="lead">What happens between <code>javac</code> and your Spring Boot app answering a request: bytecode, class loading, the JIT (Just-In-Time) compiler, memory areas, garbage collection, and the Java 24–25 startup features (AOT cache, compact object headers). After this page you can read a GC log, pick JVM flags with a reason, and explain warmup.</p>
+<div class="tldr"><b>In 30 seconds</b><ul>
+<li><code>javac</code> turns <code>.java</code> into <b>bytecode</b> (<code>.class</code>), a portable instruction set. The <b>JVM</b> (Java Virtual Machine) runs that bytecode on any OS.</li>
+<li>Classes are <b>loaded lazily</b> by a chain of class loaders (bootstrap → platform → application), then <b>verified</b> and <b>linked</b>.</li>
+<li>Code starts <b>interpreted</b>; hot methods get compiled to machine code by <b>C1</b> (fast compile) and then <b>C2</b> (heavily optimised). That is why Java gets faster after warmup.</li>
+<li>Objects live on the <b>heap</b>, split into young and old generations. A <b>GC</b> (garbage collector) frees unreachable objects. <b>G1</b> is the default; <b>ZGC</b> gives sub-millisecond pauses.</li>
+<li>Java 24–25 add an <b>AOT cache</b> (Ahead-Of-Time, Project Leyden) that makes startup much faster, and <b>compact object headers</b> (JEP 519) that shrink every object by 4 bytes.</li>
+</ul></div>
+
+<h2 id="big-picture">The big picture <span class="lvl l1">Basics</span></h2>
+<p>Think of bytecode as sheet music and the JVM as the musician. The same sheet works on any piano (Linux, macOS, Windows); the musician reads it slowly at first, then memorises the parts played most often and plays them at full speed.</p>
+<pre class="mermaid">flowchart LR
+  A["Hello.java (source)"] -->|javac| B["Hello.class (bytecode)"]
+  B --> J["jar / jlink / jpackage"]
+  B --> CL["Class loaders"]
+  J --> CL
+  CL --> V["Verify + link"]
+  V --> I["Interpreter"]
+  I -->|"hot method"| C1["C1 JIT"]
+  C1 -->|"still hot + profile"| C2["C2 JIT"]
+  I --> RT["Runtime: heap, stacks, GC"]
+  C2 --> RT
+</pre>
+<ul>
+<li><b>JDK</b> (Java Development Kit): compiler, tools (<code>javac</code>, <code>jar</code>, <code>jcmd</code>, <code>jfr</code>…) and a runtime.</li>
+<li><b>JRE</b> (Java Runtime Environment): only the runtime. Since Java 11 Oracle no longer ships a separate JRE (some vendors, e.g. Temurin, still publish JRE builds); the standard way is to build a trimmed runtime with <code>jlink</code>.</li>
+<li><b>HotSpot</b>: the JVM implementation inside OpenJDK builds (Temurin, Corretto, Oracle JDK, Zulu…). Everything on this page is about HotSpot.</li>
+</ul>
+
+<h2 id="bytecode">Source to bytecode <span class="lvl l1">Basics</span></h2>
+<p><code>javac</code> does not produce machine code. It produces a <b>stack-based</b> instruction set: instructions push values onto an operand stack and pop them off.</p>
+<pre><code class="language-java">public class Calc {
+    static int add(int a, int b) { return a + b; }
+}</code></pre>
+<pre><code class="language-bash">javac Calc.java
+javap -c Calc        # disassemble the bytecode
+
+static int add(int, int);
+  Code:
+     0: iload_0      // push local 0 (a)
+     1: iload_1      // push local 1 (b)
+     2: iadd         // pop two ints, push sum
+     3: ireturn      // return top of stack</code></pre>
+<p>A <code>.class</code> file holds: a magic number <code>0xCAFEBABE</code>, the class-file version (Java 25 = major version 69), the <b>constant pool</b> (strings, class names, method references), fields, methods with their bytecode, and attributes (line numbers, annotations, generic signatures).</p>
+<div class="callout"><b class="t">--release, not -source/-target</b>Use <code>javac --release 21</code> (Maven: <code>&lt;maven.compiler.release&gt;21&lt;/maven.compiler.release&gt;</code>). It checks that you only use APIs that exist in Java 21, which <code>-source</code>/<code>-target</code> do not.</div>
+<p>Lambdas compile to an <code>invokedynamic</code> instruction: the lambda's class is generated at runtime (as a hidden class) the first time the call site runs. String concatenation <code>"a" + b</code> also uses <code>invokedynamic</code> since Java 9 (JEP 280).</p>
+
+<h2 id="tools">The toolchain: javac, jar, jlink, jpackage <span class="lvl l1">Basics</span></h2>
+<table>
+<tr><th>Tool</th><th>What it does</th><th>Typical use</th></tr>
+<tr><td><code>javac</code></td><td>Compiles source to bytecode</td><td>Maven/Gradle call it for you</td></tr>
+<tr><td><code>java</code></td><td>Starts a JVM. Can also run a single source file directly (Java 11, JEP 330) or a multi-file program (Java 22, JEP 458)</td><td><code>java -jar app.jar</code>, <code>java Hello.java</code></td></tr>
+<tr><td><code>jar</code></td><td>Zips classes + resources + <code>META-INF/MANIFEST.MF</code></td><td>Spring Boot builds a "fat jar" with nested jars</td></tr>
+<tr><td><code>jlink</code></td><td>Builds a custom runtime image with only the modules you need (Java 9)</td><td>Small Docker images (~50–80 MB instead of ~300 MB)</td></tr>
+<tr><td><code>jpackage</code></td><td>Builds native installers (.msi, .dmg, .deb) with a bundled runtime (Java 16)</td><td>Desktop apps</td></tr>
+<tr><td><code>jdeps</code></td><td>Lists which modules/packages your jar depends on</td><td>Input for <code>jlink --add-modules</code></td></tr>
+<tr><td><code>jcmd</code></td><td>Sends commands to a running JVM (heap dump, thread dump, JFR, flags)</td><td>Production diagnostics</td></tr>
+</table>
+<pre><code class="language-bash"># find modules the app needs, then build a trimmed runtime
+jdeps --ignore-missing-deps --print-module-deps --multi-release 25 app.jar
+# -> java.base,java.logging,java.naming,java.sql,...
+jlink --add-modules java.base,java.logging,java.naming,java.sql \
+      --strip-debug --no-header-files --no-man-pages --output /opt/jre
+/opt/jre/bin/java -jar app.jar</code></pre>
+
+<h2 id="classloading">Class loading and delegation <span class="lvl l1">Basics</span></h2>
+<p>A class loader is a librarian: when code first needs <code>OrderService</code>, the JVM asks a loader to find the bytes and turn them into a <code>Class</code> object. Loading is <b>lazy</b>: a class is loaded when first used, not when the app starts.</p>
+<pre class="mermaid">flowchart BT
+  APP["Application (system) loader: your classpath / module path"] -->|"1. ask parent first"| PLAT["Platform loader: java.sql, java.net.http, ..."]
+  PLAT -->|"2. ask parent first"| BOOT["Bootstrap loader (native): java.base, java.lang.*"]
+  BOOT -.->|"3. not found, child tries"| PLAT
+  PLAT -.->|"4. not found, child tries"| APP
+</pre>
+<ul>
+<li><b>Bootstrap</b>: built into the JVM (written in C++), loads core modules like <code>java.base</code>. <code>String.class.getClassLoader()</code> returns <code>null</code>.</li>
+<li><b>Platform</b> (called "extension" loader before Java 9): loads other JDK modules.</li>
+<li><b>Application</b> / system: loads your classpath. Spring Boot's fat jar adds its own <code>LaunchedClassLoader</code> on top to read nested jars.</li>
+</ul>
+<p><b>Parent delegation</b>: a loader first asks its parent; only if the parent cannot find the class does it look itself. This stops you from accidentally (or maliciously) replacing <code>java.lang.String</code>.</p>
+<div class="callout warn"><b class="t">Same name, different class</b>A class's identity is <i>name + loader</i>. If two loaders both load <code>com.acme.User</code>, you get two different classes, and casting between them throws <code>ClassCastException: com.acme.User cannot be cast to com.acme.User</code>. Classic with Spring DevTools restart loader or app servers.</div>
+<h3>Loading → linking → initialisation</h3>
+<pre class="mermaid">stateDiagram-v2
+  [*] --> Loaded: read bytes, create Class object
+  Loaded --> Verified: bytecode verifier
+  Verified --> Prepared: static fields get default values
+  Prepared --> Resolved: symbolic refs to real refs (lazy)
+  Resolved --> Initialized: run static initializers
+  Initialized --> [*]
+</pre>
+<p><b>Initialisation</b> (running <code>static { }</code> blocks and static field initialisers) happens on first active use: <code>new</code>, calling a static method, reading a non-constant static field. The JVM guarantees it runs once and is thread-safe, which is why the "holder class" singleton idiom works.</p>
+
+<h2 id="verify">Bytecode verification <span class="lvl l1">Basics</span></h2>
+<p>The verifier is the airport security check: before any class runs, it proves the bytecode cannot corrupt the JVM, whoever compiled it.</p>
+<ul>
+<li>Every instruction gets operands of the right type (no <code>iadd</code> on two object references).</li>
+<li>The operand stack never overflows or underflows; jumps land on real instructions.</li>
+<li>Private fields/methods are not accessed from other classes; <code>final</code> classes are not subclassed.</li>
+</ul>
+<p>Since Java 7 class files carry a <b>StackMapTable</b> (type information at jump targets) so verification is a fast single pass. Classes from the bootstrap loader are trusted and not verified by default. Never use <code>-Xverify:none</code> / <code>-XX:-BytecodeVerificationRemote</code> in production; it is deprecated and turns bugs in bytecode generators into JVM crashes.</p>
+
+<h2 id="memory">Memory areas <span class="lvl l2">How it works</span></h2>
+<p>The JVM's memory is like a company building: the <b>heap</b> is the shared warehouse (all objects), each worker (thread) has a private desk (the <b>stack</b>), and the archive room (<b>metaspace</b>) stores the blueprints (class metadata).</p>
+<figure>
+<svg viewBox="0 0 760 330" role="img" aria-label="JVM memory areas: heap with young and old generation, metaspace, code cache, thread stacks">
+  <rect class="box" x="10" y="10" width="740" height="310" rx="12"/>
+  <text x="24" y="34" font-weight="700">JVM process memory</text>
+  <rect class="box3" x="24" y="48" width="470" height="150" rx="8"/>
+  <text x="259" y="70" text-anchor="middle" font-weight="700">Heap (-Xms / -Xmx): shared by all threads</text>
+  <rect class="box2" x="40" y="84" width="200" height="100" rx="6"/>
+  <text x="140" y="104" text-anchor="middle" font-weight="600">Young generation</text>
+  <rect class="box" x="50" y="114" width="90" height="56" rx="4"/><text x="95" y="146" text-anchor="middle" font-size="12">Eden (new objects)</text>
+  <rect class="box" x="146" y="114" width="40" height="56" rx="4"/><text x="166" y="146" text-anchor="middle" font-size="12">S0</text>
+  <rect class="box" x="190" y="114" width="40" height="56" rx="4"/><text x="210" y="146" text-anchor="middle" font-size="12">S1</text>
+  <rect class="box4" x="256" y="84" width="224" height="100" rx="6"/>
+  <text x="368" y="110" text-anchor="middle" font-weight="600">Old generation</text>
+  <text x="368" y="134" text-anchor="middle" font-size="12">objects that survived</text>
+  <text x="368" y="152" text-anchor="middle" font-size="12">several young GCs: caches,</text>
+  <text x="368" y="170" text-anchor="middle" font-size="12">Spring beans, sessions</text>
+  <path class="line" d="M232,140 L254,140" marker-end="url(#ah)"/>
+  <rect class="box2" x="510" y="48" width="226" height="70" rx="8"/>
+  <text x="623" y="74" text-anchor="middle" font-weight="600">Metaspace (native)</text>
+  <text x="623" y="96" text-anchor="middle" font-size="12">class metadata, method bytecode</text>
+  <rect class="box2" x="510" y="128" width="226" height="70" rx="8"/>
+  <text x="623" y="154" text-anchor="middle" font-weight="600">Code cache (native)</text>
+  <text x="623" y="176" text-anchor="middle" font-size="12">JIT-compiled machine code</text>
+  <g font-size="12">
+  <rect class="box" x="24" y="214" width="150" height="92" rx="6"/><text x="99" y="236" text-anchor="middle" font-weight="600">Thread 1 stack</text><text x="99" y="256" text-anchor="middle">frame: handle()</text><text x="99" y="274" text-anchor="middle">frame: save()</text><text x="99" y="292" text-anchor="middle">locals, operands</text>
+  <rect class="box" x="186" y="214" width="150" height="92" rx="6"/><text x="261" y="236" text-anchor="middle" font-weight="600">Thread 2 stack</text><text x="261" y="256" text-anchor="middle">+ PC register</text>
+  <rect class="box" x="348" y="214" width="150" height="92" rx="6"/><text x="423" y="236" text-anchor="middle" font-weight="600">Thread N stack</text><text x="423" y="256" text-anchor="middle">-Xss (default 1 MB)</text>
+  <rect class="box" x="510" y="214" width="226" height="92" rx="6"/><text x="623" y="236" text-anchor="middle" font-weight="600">Other native memory</text><text x="623" y="256" text-anchor="middle">direct ByteBuffers (Netty),</text><text x="623" y="274" text-anchor="middle">GC structures, thread stacks,</text><text x="623" y="292" text-anchor="middle">symbol tables, JNI / FFM</text>
+  </g>
+</svg>
+<figcaption>Only the heap is limited by <code>-Xmx</code>. The process's total memory (RSS, Resident Set Size) is heap + metaspace + code cache + stacks + direct buffers + GC overhead, which is why a container with <code>-Xmx</code> equal to the memory limit gets OOM-killed.</figcaption>
+</figure>
+<table>
+<tr><th>Area</th><th>Holds</th><th>Flag</th><th>Error when full</th></tr>
+<tr><td>Heap</td><td>All objects and arrays</td><td><code>-Xms</code>, <code>-Xmx</code>, <code>-XX:MaxRAMPercentage</code></td><td><code>OutOfMemoryError: Java heap space</code></td></tr>
+<tr><td>Metaspace</td><td>Class metadata (replaced PermGen in Java 8)</td><td><code>-XX:MaxMetaspaceSize</code> (unlimited by default)</td><td><code>OutOfMemoryError: Metaspace</code> (often a class-loader leak)</td></tr>
+<tr><td>Thread stack</td><td>Frames: local variables, operand stack, return address</td><td><code>-Xss</code></td><td><code>StackOverflowError</code> (deep recursion)</td></tr>
+<tr><td>Code cache</td><td>JIT-compiled code</td><td><code>-XX:ReservedCodeCacheSize</code> (240 MB with tiered)</td><td>Warning "CodeCache is full. Compiler has been disabled"</td></tr>
+<tr><td>Direct memory</td><td><code>ByteBuffer.allocateDirect</code>, Netty buffers</td><td><code>-XX:MaxDirectMemorySize</code></td><td><code>OutOfMemoryError: Direct buffer memory</code></td></tr>
+</table>
+<p>A virtual thread's stack is different: it lives on the heap as stack chunks while the thread is parked (see <a href="multithreading.html#virtual">multithreading</a>).</p>
+
+<h2 id="objects">Objects in memory <span class="lvl l2">How it works</span></h2>
+<p>Every object has a small label stuck on it (the <b>header</b>) followed by its fields. On a 64-bit JVM with compressed pointers, a reference costs 4 bytes, and objects are aligned to 8 bytes.</p>
+<figure>
+<svg viewBox="0 0 760 200" role="img" aria-label="Object layout with and without compact object headers">
+  <text x="10" y="22" font-weight="700">new Point(int x, int y)  — classic layout (Java 8–25 default)</text>
+  <g font-size="12">
+  <rect class="box3" x="10" y="34" width="256" height="40"/><text x="138" y="58" text-anchor="middle">mark word 8 B (hash, lock, GC age)</text>
+  <rect class="box2" x="266" y="34" width="128" height="40"/><text x="330" y="58" text-anchor="middle">class ptr 4 B</text>
+  <rect class="box" x="394" y="34" width="128" height="40"/><text x="458" y="58" text-anchor="middle">int x 4 B</text>
+  <rect class="box" x="522" y="34" width="128" height="40"/><text x="586" y="58" text-anchor="middle">int y 4 B</text>
+  <rect class="box" x="650" y="34" width="100" height="40"/><text x="700" y="58" text-anchor="middle" class="muted">pad 4 B</text>
+  <text x="10" y="94" class="muted">= 24 bytes</text>
+  <text x="10" y="128" font-weight="700">With -XX:+UseCompactObjectHeaders (JEP 519, product in Java 25)</text>
+  <rect class="box3" x="10" y="140" width="256" height="40"/><text x="138" y="164" text-anchor="middle">header 8 B (mark + class ptr)</text>
+  <rect class="box" x="266" y="140" width="128" height="40"/><text x="330" y="164" text-anchor="middle">int x 4 B</text>
+  <rect class="box" x="394" y="140" width="128" height="40"/><text x="458" y="164" text-anchor="middle">int y 4 B</text>
+  <text x="540" y="164">= 16 bytes</text>
+  </g>
+</svg>
+<figcaption>The header holds the identity hash code, lock state and GC age bits, plus a pointer to the class. Compact headers squeeze both into 64 bits.</figcaption>
+</figure>
+<ul>
+<li>An empty <code>new Object()</code> is 16 bytes (12 header + 4 padding); with compact headers it is 8.</li>
+<li><code>Integer</code> = 16 bytes to hold 4 bytes of data. <code>List&lt;Integer&gt;</code> with 1 M elements ≈ 20 MB, <code>int[1_000_000]</code> ≈ 4 MB. See <a href="java-performance.html#costs">performance</a>.</li>
+<li>Compressed oops (ordinary object pointers): references are 32-bit as long as the heap is under ~32 GB. Going from <code>-Xmx31g</code> to <code>-Xmx33g</code> can <i>lose</i> usable space because every reference doubles to 8 bytes.</li>
+<li>Measure real layouts with JOL (Java Object Layout): <code>ClassLayout.parseClass(Point.class).toPrintable()</code>.</li>
+</ul>
+<h3>Compact object headers (JEP 519)</h3>
+<p>Experimental in Java 24 (JEP 450), a supported product feature in Java 25, still <b>off by default</b>. Turn it on with <code>-XX:+UseCompactObjectHeaders</code>. Typical Spring/microservice heaps have many small objects, so the JEP reports around 10–20 % less heap and fewer GCs in benchmarks. It is one flag to try with a load test.</p>
+
+<h2 id="execution">Interpreter and JIT: tiered compilation <span class="lvl l2">How it works</span></h2>
+<p>The interpreter reads bytecode one instruction at a time, like reading a recipe aloud. The JIT watches which methods run most often and translates those into native machine code, like memorising your favourite recipe.</p>
+<pre class="mermaid">flowchart LR
+  L0["Level 0: interpreter (collects counts)"] -->|"~200 calls or loops"| L3["Level 3: C1 with full profiling"]
+  L3 -->|"~5000+ calls, profile ready"| L4["Level 4: C2 optimised"]
+  L0 -->|"C2 queue busy"| L2["Level 2: C1 limited profiling"]
+  L2 --> L3
+  L3 -->|"trivial method"| L1["Level 1: C1 no profiling"]
+  L4 -->|"assumption broken: deoptimise"| L0
+</pre>
+<ul>
+<li><b>C1</b> (client compiler): compiles fast, moderate optimisation, inserts profiling counters (which branch is taken, which types are seen at a call site).</li>
+<li><b>C2</b> (server compiler): slow to compile, uses the profile to optimise aggressively: inlining, escape analysis, loop unrolling, vectorisation, removing null checks and bounds checks.</li>
+<li><b>Tiered compilation</b> (default since Java 8) combines both: quick C1 code soon, C2 code for the really hot paths.</li>
+<li><b>OSR</b> (On-Stack Replacement): a long-running loop can switch from interpreted to compiled code in the middle of the loop.</li>
+</ul>
+<h3>Speculation and deoptimisation</h3>
+<p>C2 bets on what it has seen. If a call site <code>shape.area()</code> only ever saw <code>Circle</code>, C2 inlines <code>Circle.area()</code> directly (a <i>monomorphic</i> call). If a <code>Square</code> shows up later, the guard fails, the JVM <b>deoptimises</b> back to the interpreter and recompiles later. With 2 types it still inlines (<i>bimorphic</i>); with 3+ it falls back to a virtual call (<i>megamorphic</i>).</p>
+<pre><code class="language-bash"># watch the JIT at work
+java -XX:+PrintCompilation -jar app.jar | head
+#   timestamp id  tier  method
+#    112  45     3     java.lang.String::hashCode (60 bytes)
+#    530  312    4     com.acme.PriceCalc::total (88 bytes)
+#    531  290    3     com.acme.PriceCalc::total (88 bytes)   made not entrant</code></pre>
+<p>"made not entrant" means the old version is replaced (by a better tier, or after deoptimisation). See <a href="java-performance.html#warmup">JIT warmup</a> for what this means for benchmarks and Kubernetes readiness.</p>
+
+<h2 id="gc-basics">Garbage collection basics <span class="lvl l2">How it works</span></h2>
+<p>The GC is a cleaner that walks through the building from the entrances (GC roots), marks every room it can reach, and throws away everything in rooms nobody can reach anymore. You never call <code>free()</code>.</p>
+<pre class="mermaid">flowchart LR
+  R1["GC roots: thread stacks"] --> A["Order"]
+  R2["GC roots: static fields"] --> B["Cache"]
+  A --> C["List of items"]
+  C --> D["Item"]
+  B --> E["Product"]
+  X["Old Order (no refs)"] --> Y["Its items"]
+  classDef dead stroke-dasharray: 5 5
+  class X,Y dead
+</pre>
+<ul>
+<li><b>GC roots</b>: local variables on thread stacks, static fields, JNI references, active monitors. An object is <b>live</b> if reachable from a root, otherwise garbage. Cycles do not matter (no reference counting).</li>
+<li><b>Generational hypothesis</b>: most objects die young (request DTOs, temporary strings). So the heap is split: a small <b>young generation</b> collected often and cheaply, and an <b>old generation</b> collected rarely.</li>
+<li><b>Minor / young GC</b>: copies live objects from Eden to a survivor space; after N survivals (tenuring threshold, up to 15) they are promoted to old.</li>
+<li><b>Major / mixed / full GC</b>: also collects the old generation. A <i>full</i> GC in G1 is a fallback and is a bad sign.</li>
+</ul>
+<h3>Stop-the-world (STW)</h3>
+<p>A stop-the-world pause means all application threads are halted at a <b>safepoint</b> so the GC can safely move objects. During a 200 ms pause no HTTP request makes progress, so pauses show up directly as p99 latency. Modern collectors do most work <b>concurrently</b> (while your threads run) and keep only short STW phases.</p>
+<figure>
+<svg viewBox="0 0 760 150" role="img" aria-label="Timeline comparing pause behaviour of Parallel, G1 and ZGC">
+  <g font-size="12">
+  <text x="10" y="30">Parallel</text>
+  <rect class="box2" x="90" y="16" width="200" height="22"/><rect class="box4" x="290" y="16" width="70" height="22"/><rect class="box2" x="360" y="16" width="250" height="22"/><rect class="box4" x="610" y="16" width="70" height="22"/>
+  <text x="10" y="72">G1</text>
+  <rect class="box2" x="90" y="58" width="150" height="22"/><rect class="box4" x="240" y="58" width="20" height="22"/><rect class="box2" x="260" y="58" width="180" height="22"/><rect class="box4" x="440" y="58" width="20" height="22"/><rect class="box2" x="460" y="58" width="220" height="22"/>
+  <rect class="box3" x="300" y="84" width="120" height="8"/>
+  <text x="10" y="120">ZGC</text>
+  <rect class="box2" x="90" y="106" width="590" height="22"/>
+  <rect class="box4" x="250" y="106" width="3" height="22"/><rect class="box4" x="450" y="106" width="3" height="22"/>
+  <rect class="box3" x="200" y="132" width="320" height="8"/>
+  <text x="690" y="32" class="muted">app</text><text x="690" y="74" class="muted">pause</text><text x="690" y="138" class="muted">concurrent GC</text>
+  </g>
+</svg>
+<figcaption>Wide blocks = application running, dark blocks = STW pause, thin bars = GC work running concurrently with the app. Parallel has long pauses but the most throughput; ZGC barely pauses at all but uses some CPU in the background.</figcaption>
+</figure>
+
+<h2 id="collectors">The collectors: G1, ZGC, Shenandoah, Serial, Parallel <span class="lvl l2">How it works</span></h2>
+<table>
+<tr><th>Collector</th><th>Flag</th><th>Pauses</th><th>Best for</th></tr>
+<tr><td><b>Serial</b></td><td><code>-XX:+UseSerialGC</code></td><td>STW, single thread</td><td>Tiny heaps, 1 CPU containers. The JVM picks it automatically if it sees &lt; 2 CPUs or &lt; 1792 MB RAM.</td></tr>
+<tr><td><b>Parallel</b></td><td><code>-XX:+UseParallelGC</code></td><td>STW, many threads</td><td>Batch jobs: max throughput, pauses do not matter</td></tr>
+<tr><td><b>G1</b> (Garbage-First)</td><td><code>-XX:+UseG1GC</code> (default since Java 9)</td><td>Short STW young/mixed pauses, concurrent marking. Target <code>-XX:MaxGCPauseMillis=200</code></td><td>Most services. Good balance.</td></tr>
+<tr><td><b>ZGC</b> (Z Garbage Collector)</td><td><code>-XX:+UseZGC</code></td><td>&lt; 1 ms, independent of heap size</td><td>Latency-sensitive APIs, large heaps (up to 16 TB). Generational since Java 21, generational-only since Java 24 (JEP 490).</td></tr>
+<tr><td><b>Shenandoah</b></td><td><code>-XX:+UseShenandoahGC</code></td><td>Very short, concurrent compaction</td><td>Similar goals to ZGC. Generational mode is a product feature in Java 25 (JEP 521): <code>-XX:ShenandoahGCMode=generational</code>. Not in Oracle JDK builds.</td></tr>
+<tr><td>Epsilon</td><td><code>-XX:+UseEpsilonGC</code> (experimental)</td><td>Never collects</td><td>Benchmarks and short-lived tests only</td></tr>
+</table>
+<h3>How G1 works</h3>
+<p>G1 splits the heap into ~2048 equal <b>regions</b> (ergonomically 1–32 MB each; settable up to 512 MB since Java 18 with <code>-XX:G1HeapRegionSize</code>). Each region is Eden, Survivor, Old or Humongous (an object larger than half a region). It collects the regions with the most garbage first, hence "Garbage-First", and picks how many to collect so the pause stays under the target.</p>
+<figure>
+<svg viewBox="0 0 760 120" role="img" aria-label="G1 heap divided into regions of different roles">
+  <g font-size="11">
+  <rect class="box2" x="10" y="10" width="60" height="40"/><text x="40" y="34" text-anchor="middle">E</text>
+  <rect class="box4" x="74" y="10" width="60" height="40"/><text x="104" y="34" text-anchor="middle">O</text>
+  <rect class="box" x="138" y="10" width="60" height="40"/><text x="168" y="34" text-anchor="middle" class="muted">free</text>
+  <rect class="box2" x="202" y="10" width="60" height="40"/><text x="232" y="34" text-anchor="middle">E</text>
+  <rect class="box3" x="266" y="10" width="60" height="40"/><text x="296" y="34" text-anchor="middle">S</text>
+  <rect class="box4" x="330" y="10" width="60" height="40"/><text x="360" y="34" text-anchor="middle">O</text>
+  <rect class="box4" x="394" y="10" width="124" height="40"/><text x="456" y="34" text-anchor="middle">H (humongous)</text>
+  <rect class="box" x="522" y="10" width="60" height="40"/><text x="552" y="34" text-anchor="middle" class="muted">free</text>
+  <rect class="box4" x="586" y="10" width="60" height="40"/><text x="616" y="34" text-anchor="middle">O</text>
+  <rect class="box2" x="650" y="10" width="60" height="40"/><text x="680" y="34" text-anchor="middle">E</text>
+  </g>
+  <text x="10" y="80" font-size="13">E = Eden, S = Survivor, O = Old, H = Humongous. Young GC evacuates all E+S regions; a mixed GC</text>
+  <text x="10" y="100" font-size="13">also evacuates the old regions with the most garbage. Live objects are copied into free regions (compaction).</text>
+</svg>
+</figure>
+<h3>How ZGC keeps pauses tiny</h3>
+<p>ZGC marks and <i>moves</i> objects while your threads keep running. It uses <b>coloured pointers</b> (metadata bits inside each reference) and <b>load barriers</b> (a tiny check every time code reads a reference from the heap: "has this object moved? then fix the pointer"). The STW phases only scan thread stacks, so pause time does not grow with the heap. The cost is a few percent of throughput and some extra memory headroom.</p>
+<pre class="mermaid">flowchart TD
+  Q1{"Is it a batch job where only total time matters?"} -->|yes| P["Parallel"]
+  Q1 -->|no| Q2{"Heap under ~100 MB or 1 CPU?"}
+  Q2 -->|yes| S["Serial"]
+  Q2 -->|no| Q3{"p99 latency target under ~10 ms or heap over ~16 GB?"}
+  Q3 -->|yes| Z["ZGC (or Shenandoah)"]
+  Q3 -->|no| G["G1 (default) - just set heap size"]
+</pre>
+
+<h2 id="gclogs">Reading GC logs <span class="lvl l2">How it works</span></h2>
+<p>GC logs are the flight recorder for memory: cheap enough to always keep on in production.</p>
+<pre><code class="language-bash"># unified logging (Java 9+, JEP 158/271), rotate 5 files of 20 MB
+java -Xlog:gc*:file=/logs/gc.log:time,uptime,level,tags:filecount=5,filesize=20m -jar app.jar
+# quick look on the console
+java -Xlog:gc -jar app.jar</code></pre>
+<pre><code class="language-bash">[2.115s][info][gc] GC(3) Pause Young (Normal) (G1 Evacuation Pause) 214M-&gt;38M(512M) 7.412ms
+[9.870s][info][gc] GC(12) Pause Young (Concurrent Start) (G1 Humongous Allocation) 301M-&gt;120M(512M) 11.2ms
+[9.990s][info][gc] GC(13) Concurrent Mark Cycle 98.5ms
+[12.40s][info][gc] GC(15) Pause Young (Mixed) (G1 Evacuation Pause) 280M-&gt;96M(512M) 9.8ms
+[60.12s][info][gc] GC(90) Pause Full (G1 Compaction Pause) 509M-&gt;470M(512M) 1450.3ms</code></pre>
+<table>
+<tr><th>Part</th><th>Meaning</th></tr>
+<tr><td><code>214M-&gt;38M(512M)</code></td><td>heap used before → after (current heap size)</td></tr>
+<tr><td><code>Pause Young (Normal)</code></td><td>routine young GC: fine</td></tr>
+<tr><td><code>G1 Humongous Allocation</code></td><td>big arrays/strings (≥ half a region). Lots of these: bigger region size or smaller buffers</td></tr>
+<tr><td><code>Concurrent Mark Cycle</code></td><td>old gen is filling up (default trigger at 45 % occupancy), marking runs in background</td></tr>
+<tr><td><code>Pause Full ... 509M-&gt;470M</code></td><td><b>Red flag</b>: barely anything freed. Heap too small or a memory leak. OOM is coming.</td></tr>
+</table>
+<p>Tools: GCeasy or GCViewer for charts, JDK Mission Control for JFR recordings (see <a href="java-performance.html#profiling">profiling</a>).</p>
+
+<h2 id="flags">JVM flags worth knowing <span class="lvl l2">How it works</span></h2>
+<p>Three families: standard (<code>-cp</code>, <code>-D</code>), <code>-X</code> (non-standard but stable, <code>-Xmx</code>), <code>-XX:</code> (HotSpot tuning; <code>+</code>/<code>-</code> switches booleans).</p>
+<pre><code class="language-bash"># MaxRAMPercentage: heap = 75 % of the container memory limit (default 25 %)
+# UseG1GC: explicit, so a small container does not silently get Serial
+# ExitOnOutOfMemoryError: let Kubernetes restart a broken pod
+java \
+  -XX:MaxRAMPercentage=75 \
+  -XX:+UseG1GC \
+  -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/dumps \
+  -XX:+ExitOnOutOfMemoryError \
+  -Xlog:gc*:file=/logs/gc.log:time,uptime:filecount=5,filesize=20m \
+  -XX:StartFlightRecording=maxage=1h,filename=/dumps/app.jfr \
+  -jar app.jar</code></pre>
+<pre><code class="language-bash">java -XX:+PrintFlagsFinal -version | grep -E 'MaxHeapSize|UseG1GC|MaxRAMPercentage'
+jcmd &lt;pid&gt; VM.flags            # flags of a running JVM
+jcmd &lt;pid&gt; VM.native_memory     # needs -XX:NativeMemoryTracking=summary
+jcmd &lt;pid&gt; GC.heap_dump /tmp/heap.hprof
+jcmd &lt;pid&gt; Thread.print         # thread dump</code></pre>
+<div class="callout"><b class="t">JAVA_TOOL_OPTIONS</b>In Docker/Kubernetes, put flags in the <code>JAVA_TOOL_OPTIONS</code> environment variable; every JVM picks it up and prints "Picked up JAVA_TOOL_OPTIONS". See <a href="devops-docker.html">Docker</a> and <a href="arch-kubernetes.html">Kubernetes</a>.</div>
+
+<h2 id="cds">CDS: Class Data Sharing <span class="lvl l3">Deep dive</span></h2>
+<p>Every JVM start parses and verifies the same JDK classes again. CDS does that work once, saves the result to an archive file, and memory-maps it on the next start, like a pre-cooked meal.</p>
+<ul>
+<li><b>Default CDS archive</b> for JDK classes ships with the JDK and is on by default (Java 12, JEP 341).</li>
+<li><b>AppCDS</b> (Java 10, JEP 310) also archives your application classes. <b>Dynamic archiving</b> (Java 13, JEP 350) creates the archive at exit with <code>-XX:ArchiveClassesAtExit</code>.</li>
+<li>Archives can be shared read-only between JVMs on the same host, saving memory.</li>
+</ul>
+<pre><code class="language-bash"># classic dynamic AppCDS (works on Java 13+)
+java -XX:ArchiveClassesAtExit=app.jsa -jar app.jar   # run, exercise, stop
+java -XX:SharedArchiveFile=app.jsa -jar app.jar      # faster start
+# Spring Boot 3.3+ helper: extract the jar so the classpath is stable, then train
+java -Djarmode=tools -jar app.jar extract --destination app
+java -XX:ArchiveClassesAtExit=app/app.jsa -Dspring.context.exit=onRefresh -jar app/app.jar</code></pre>
+<p>Rule: the archive only works with the <b>same JDK build and the same classpath</b> (jar paths and order). A mismatch just disables it with a warning.</p>
+
+<h2 id="leyden">AOT cache and Project Leyden (Java 24–25) <span class="lvl l3">Deep dive</span></h2>
+<p>Project Leyden's goal is faster startup and warmup without giving up the dynamic JVM. The idea: do a <b>training run</b>, record what the app loaded and which methods were hot, and store it in an <b>AOT cache</b>. CDS archived parsed classes; the AOT cache goes further.</p>
+<table>
+<tr><th>JEP</th><th>Java</th><th>What goes into the cache</th></tr>
+<tr><td>483 Ahead-of-Time Class Loading &amp; Linking</td><td>24</td><td>Classes already loaded <i>and linked</i>, as if the app had just started. Reported ~40 % faster startup for a Spring PetClinic.</td></tr>
+<tr><td>514 AOT Command-Line Ergonomics</td><td>25</td><td>One-step creation: <code>-XX:AOTCacheOutput</code> (the launcher runs training and then cache creation as two sub-invocations; <code>JDK_AOT_VM_OPTIONS</code> passes flags only to the creation step)</td></tr>
+<tr><td>515 AOT Method Profiling</td><td>25</td><td>Method execution profiles from training, so the JIT compiles hot methods right away: faster <i>warmup</i></td></tr>
+</table>
+<pre><code class="language-bash"># Java 24: three steps
+java -XX:AOTMode=record -XX:AOTConfiguration=app.aotconf -jar app.jar   # training run
+java -XX:AOTMode=create -XX:AOTConfiguration=app.aotconf -XX:AOTCache=app.aot -jar app.jar
+java -XX:AOTCache=app.aot -jar app.jar                                  # production
+
+# Java 25: training run writes the cache directly (JEP 514)
+java -XX:AOTCacheOutput=app.aot -jar app.jar
+java -XX:AOTCache=app.aot -jar app.jar</code></pre>
+<pre class="mermaid">sequenceDiagram
+  participant B as CI build
+  participant T as Training run
+  participant C as app.aot
+  participant P as Production pod
+  B->>T: start app with AOTCacheOutput, send sample traffic
+  T->>C: loaded+linked classes, method profiles
+  B->>P: ship image with jar + app.aot (same JDK)
+  P->>C: map cache at startup
+  P->>P: skip class parsing, JIT hot methods early
+</pre>
+<div class="grid2">
+<div class="card"><h4>AOT cache (Leyden)</h4><ul><li>Still a normal JVM: reflection, proxies, dynamic class loading all work</li><li>Startup gains roughly 1.5–2×, warmup better</li><li>No code changes; just a training run in the Dockerfile</li></ul></div>
+<div class="card"><h4>GraalVM native image</h4><ul><li>Compiles the whole app to a native binary (closed world)</li><li>Starts in tens of ms, low memory</li><li>Reflection needs metadata (Spring AOT generates it), long builds, lower peak throughput without PGO (Profile-Guided Optimisation)</li></ul></div>
+</div>
+<p>More on choosing between them in <a href="java-performance.html#startup">performance → startup</a>.</p>
+
+<h2 id="safepoints">Safepoints, barriers and other JVM internals <span class="lvl l3">Deep dive</span></h2>
+<ul>
+<li><b>Safepoint</b>: a point in code where a thread's state is fully known (all references findable). The JVM can only stop threads there. Compiled code polls for safepoints at method returns and loop back-edges. A long counted loop without a poll can delay a GC pause for every other thread ("time to safepoint"). See it with <code>-Xlog:safepoint</code>.</li>
+<li><b>Write barriers</b> (G1): on each reference store, G1 records cross-region pointers in remembered sets so it can collect a region without scanning the whole heap. <b>Load barriers</b> (ZGC): a check on each reference load.</li>
+<li><b>TLAB</b> (Thread-Local Allocation Buffer): each thread gets a private chunk of Eden, so <code>new</code> is just a pointer bump with no locking. That is why allocation in Java is cheap (but GC is not free).</li>
+<li><b>String deduplication</b> (G1, ZGC, Shenandoah): <code>-XX:+UseStringDeduplication</code> makes equal <code>String</code>s share one backing array.</li>
+<li><b>Intrinsics</b>: methods like <code>System.arraycopy</code>, <code>Math.max</code>, <code>String.equals</code> are replaced by hand-written CPU instructions by the JIT.</li>
+</ul>
+<pre class="mermaid">classDiagram
+  class JVM {
+    ClassLoaderSubsystem
+    RuntimeDataAreas
+    ExecutionEngine
+    NativeInterface
+  }
+  class ExecutionEngine {
+    Interpreter
+    C1
+    C2
+    GarbageCollector
+  }
+  class RuntimeDataAreas {
+    Heap
+    Metaspace
+    CodeCache
+    ThreadStacks
+  }
+  JVM --> ExecutionEngine
+  JVM --> RuntimeDataAreas
+</pre>
+<h3>Java 21 → 25 runtime changes in one table</h3>
+<table>
+<tr><th>Java</th><th>Runtime change</th></tr>
+<tr><td>21</td><td>Generational ZGC (JEP 439, opt-in), virtual threads final (JEP 444)</td></tr>
+<tr><td>22</td><td>Region pinning for G1 (JEP 423): JNI critical regions no longer block GC</td></tr>
+<tr><td>23</td><td>ZGC generational by default (JEP 474)</td></tr>
+<tr><td>24</td><td>AOT class loading &amp; linking (JEP 483), non-generational ZGC removed (JEP 490), compact headers experimental (JEP 450), virtual threads no longer pin on <code>synchronized</code> (JEP 491), late G1 barrier expansion (JEP 475)</td></tr>
+<tr><td>25</td><td>Compact object headers product (JEP 519), AOT ergonomics + method profiling (JEP 514, 515), generational Shenandoah product (JEP 521), JFR CPU-time profiling on Linux (JEP 509, experimental), 32-bit x86 port removed (JEP 503)</td></tr>
+</table>
+
+<h2 id="interview">Interview questions <span class="lvl l3">Deep dive</span></h2>
+<details class="qa"><summary><span class="qn">Q1</span>What is the difference between JDK, JRE and JVM?</summary><div class="ans"><p>JVM = the engine that runs bytecode. JRE = JVM + standard libraries. JDK = JRE + development tools (<code>javac</code>, <code>jlink</code>, <code>jcmd</code>…). Since Java 11 Oracle ships only JDKs (some vendors still offer JRE builds); a minimal runtime is built with <code>jlink</code>.</p></div></details>
+<details class="qa"><summary><span class="qn">Q2</span>Explain parent delegation. Why does it exist?</summary><div class="ans"><p>A class loader asks its parent first and only loads the class itself if the parent cannot. It guarantees core classes like <code>java.lang.String</code> always come from the bootstrap loader (security and consistency) and avoids loading the same class twice.</p></div></details>
+<details class="qa"><summary><span class="qn">Q3</span>Why is Java slow at startup and fast later?</summary><div class="ans"><p>At start, classes are loaded, verified and interpreted. The JIT compiles hot methods only after collecting profiles (C1 after a few hundred calls, C2 after thousands). C2 code uses speculative optimisations (inlining, escape analysis) that can beat static compilers. CDS, the AOT cache (Java 24–25) or native image reduce the startup part.</p></div></details>
+<details class="qa"><summary><span class="qn">Q4</span>What is stored on the stack vs the heap?</summary><div class="ans"><p>Stack (per thread): frames with primitive local variables and <i>references</i>. Heap (shared): all objects and arrays, including their fields. <code>int x = 5</code> in a method lives on the stack; <code>new int[5]</code> lives on the heap, its reference on the stack. The JIT may skip a heap allocation entirely via escape analysis.</p></div></details>
+<details class="qa"><summary><span class="qn">Q5</span>How does the GC decide what is garbage?</summary><div class="ans"><p>Reachability tracing from GC roots (thread stacks, static fields, JNI refs). Anything not reachable is garbage, even cyclic structures. There is no reference counting.</p></div></details>
+<details class="qa"><summary><span class="qn">Q6</span>G1 vs ZGC: when would you choose which?</summary><div class="ans"><p>G1 (default) for most services: good throughput, pauses usually 5–50 ms. ZGC when p99 latency matters or heaps are large: sub-millisecond pauses at a few percent CPU and memory cost. Parallel for batch throughput. Always decide by measuring GC logs under realistic load.</p></div></details>
+<details class="qa"><summary><span class="qn">Q7</span>My pod is OOM-killed but there is no OutOfMemoryError. Why?</summary><div class="ans"><p>The container's total memory (RSS) exceeded the limit. Heap is only part of it; metaspace, thread stacks, code cache, direct buffers and GC structures add up. Keep the heap at ~70–75 % of the limit (<code>-XX:MaxRAMPercentage=75</code>) and use Native Memory Tracking to see the rest.</p></div></details>
+<details class="qa"><summary><span class="qn">Q8</span>What is deoptimisation?</summary><div class="ans"><p>C2 compiles with assumptions (only one receiver type, a branch never taken, a class has no subclass). If an assumption breaks, the compiled code is discarded and execution falls back to the interpreter, later recompiling with the new profile.</p></div></details>
+<details class="qa"><summary><span class="qn">Q9</span>What are compact object headers?</summary><div class="ans"><p>JEP 519 (product in Java 25, off by default): object headers shrink from 12 to 8 bytes on 64-bit by merging the class pointer into the mark word. Less heap, better cache locality. Enable with <code>-XX:+UseCompactObjectHeaders</code>.</p></div></details>
+<details class="qa"><summary><span class="qn">Q10</span>CDS vs AOT cache vs native image?</summary><div class="ans"><p>CDS archives parsed class data. The AOT cache (JEP 483/514/515) also stores linked classes and method profiles from a training run; still a full JVM. GraalVM native image compiles everything ahead of time to a standalone binary: fastest start, but closed-world restrictions and longer builds.</p></div></details>
+
+<h2 id="sources">Sources and further reading</h2>
+<ul class="sources">
+<li><a href="https://docs.oracle.com/javase/specs/jvms/se25/html/index.html">The Java Virtual Machine Specification, Java SE 25</a></li>
+<li><a href="https://docs.oracle.com/en/java/javase/25/gctuning/">Oracle: HotSpot Virtual Machine Garbage Collection Tuning Guide (Java 25)</a></li>
+<li><a href="https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html">Oracle: the java command (flags reference)</a></li>
+<li><a href="https://openjdk.org/jeps/483">JEP 483: Ahead-of-Time Class Loading &amp; Linking</a>, <a href="https://openjdk.org/jeps/514">JEP 514</a>, <a href="https://openjdk.org/jeps/515">JEP 515</a></li>
+<li><a href="https://openjdk.org/jeps/519">JEP 519: Compact Object Headers</a></li>
+<li><a href="https://openjdk.org/jeps/474">JEP 474: ZGC generational by default</a>, <a href="https://openjdk.org/jeps/490">JEP 490</a>, <a href="https://openjdk.org/jeps/521">JEP 521: Generational Shenandoah</a></li>
+<li><a href="https://openjdk.org/jeps/341">JEP 341: Default CDS Archives</a>, <a href="https://openjdk.org/jeps/350">JEP 350: Dynamic CDS Archives</a></li>
+<li><a href="https://openjdk.org/projects/leyden/">OpenJDK Project Leyden</a></li>
+<li><a href="https://docs.spring.io/spring-boot/reference/packaging/class-data-sharing.html">Spring Boot reference: Class Data Sharing / AOT cache</a></li>
+<li><a href="https://www.baeldung.com/java-classloaders">Baeldung: Class Loaders in Java</a></li>
+<li><a href="https://www.baeldung.com/jvm-tiered-compilation">Baeldung: Tiered Compilation in JVM</a></li>
+</ul>
+</main>
+</body>
+</html>

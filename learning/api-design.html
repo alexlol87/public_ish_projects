@@ -1,0 +1,775 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>API design: REST, OpenAPI, gRPC and GraphQL</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/http.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"></script>
+<script src="assets/site.js"></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs></svg>
+<main>
+<h1>API design: REST, OpenAPI, gRPC and GraphQL</h1>
+<p class="lead">How to design an API (Application Programming Interface) that other teams can use without asking you questions: resources and HTTP semantics, errors, pagination, versioning, safe retries, contracts with OpenAPI, and when gRPC, GraphQL or messaging fit better than REST. Examples use Spring Boot 4 / Spring Framework 7.</p>
+<div class="tldr"><b>In 30 seconds</b><ul>
+<li>An API is a <b>contract</b>. Good ones are predictable (same patterns everywhere), hard to misuse, and evolve without breaking clients.</li>
+<li>REST over HTTP: nouns in URLs (<code>/orders/42</code>), verbs are HTTP methods, results are status codes. Errors use <b>RFC 9457 Problem Details</b> (<code>application/problem+json</code>).</li>
+<li>Make retries safe: PUT/DELETE are idempotent by definition, POST needs an <b>Idempotency-Key</b>. Stop lost updates with <b>ETag + If-Match</b>.</li>
+<li>Paginate with a <b>cursor</b> for big or changing data, version only on breaking changes (Spring 7 has built-in API versioning), and describe everything in <b>OpenAPI 3.1</b>.</li>
+<li><b>gRPC</b> for fast service-to-service calls with a strict schema, <b>GraphQL</b> when many different clients need different shapes of data, <b>async APIs</b> (Kafka, webhooks) when the caller should not wait.</li>
+</ul></div>
+
+<h2 id="good">What makes a good API <span class="lvl l1">Basics</span></h2>
+<p>Think of an API like the controls of a car: anyone who has driven one car can drive another, because the pedals are always in the same place. A good API is <b>boring in the best way</b>: once you have used one endpoint you can guess the rest.</p>
+<div class="grid2">
+<div class="card"><h4>Good API traits</h4><ul>
+<li><b>Consistent</b>: same naming, paging, error format on every endpoint.</li>
+<li><b>Consumer-centred</b>: models the client's use cases, not your database tables.</li>
+<li><b>Hard to misuse</b>: clear required fields, validation with useful messages, safe defaults.</li>
+<li><b>Evolvable</b>: you can add things without breaking old clients.</li>
+<li><b>Documented</b>: a machine-readable contract (OpenAPI) plus examples.</li>
+<li><b>Observable and secure</b>: correlation IDs, auth, rate limits.</li>
+</ul></div>
+<div class="card"><h4>Common smells</h4><ul>
+<li>Leaking internals: JPA entities serialized directly, column names like <code>usr_nm</code>.</li>
+<li>Verbs in URLs: <code>/getOrders</code>, <code>/createUser</code>.</li>
+<li><code>200 OK</code> with <code>{"error": "..."}</code> inside.</li>
+<li>Every endpoint returns errors in a different shape.</li>
+<li>Unbounded lists (<code>GET /orders</code> returns 2 million rows).</li>
+<li>Breaking changes shipped without a new version or a warning.</li>
+</ul></div>
+</div>
+<div class="callout"><b class="t">Big style guides worth copying</b>
+You do not have to invent rules. Pick one of the public guidelines and follow it: <b>Google AIP</b> (API Improvement Proposals, google.aip.dev), <b>Microsoft REST API Guidelines</b>, or <b>Zalando RESTful API Guidelines</b>. Zalando's is very practical for JSON/HTTP teams; Google AIP is the deepest on resource-oriented design.</div>
+
+<h2 id="rest">REST and the Richardson maturity model <span class="lvl l1">Basics</span></h2>
+<p><b>REST</b> (REpresentational State Transfer) is an architectural style from Roy Fielding's 2000 dissertation. In plain words: the server exposes <b>resources</b> (things with an address, a URL), clients move <b>representations</b> of them (usually JSON) using a small fixed set of <b>methods</b> (GET, PUT, POST, DELETE...).</p>
+<table>
+<tr><th>REST constraint</th><th>Meaning in practice</th></tr>
+<tr><td>Client-server</td><td>UI and data storage evolve separately.</td></tr>
+<tr><td>Stateless</td><td>Each request carries everything needed (token, IDs). No server-side session needed to understand it, so any instance can serve it.</td></tr>
+<tr><td>Cacheable</td><td>Responses say whether they can be cached (<code>Cache-Control</code>, <code>ETag</code>).</td></tr>
+<tr><td>Uniform interface</td><td>Resources identified by URIs (Uniform Resource Identifiers), standard methods, self-descriptive messages (media types), hypermedia links (HATEOAS).</td></tr>
+<tr><td>Layered system</td><td>Client cannot tell if it talks to the server, a gateway, or a CDN (Content Delivery Network).</td></tr>
+</table>
+<p>Leonard Richardson described how "RESTful" an API is as four levels (popularised by Martin Fowler). Most good real-world APIs sit at <b>level 2</b>.</p>
+<figure><svg viewBox="0 0 640 260" role="img" aria-label="Richardson maturity model staircase">
+<rect class="box" x="10" y="200" width="150" height="50" rx="6"/><text x="85" y="222" text-anchor="middle">Level 0</text><text class="muted" x="85" y="240" text-anchor="middle" font-size="12">one URL, POST everything</text>
+<rect class="box2" x="165" y="145" width="150" height="105" rx="6"/><text x="240" y="167" text-anchor="middle">Level 1</text><text class="muted" x="240" y="185" text-anchor="middle" font-size="12">resources: /orders/42</text>
+<rect class="box3" x="320" y="90" width="150" height="160" rx="6"/><text x="395" y="112" text-anchor="middle">Level 2</text><text class="muted" x="395" y="130" text-anchor="middle" font-size="12">HTTP verbs + status</text><text class="muted" x="395" y="146" text-anchor="middle" font-size="12">(most real APIs)</text>
+<rect class="box4" x="475" y="35" width="150" height="215" rx="6"/><text x="550" y="57" text-anchor="middle">Level 3</text><text class="muted" x="550" y="75" text-anchor="middle" font-size="12">hypermedia links</text><text class="muted" x="550" y="91" text-anchor="middle" font-size="12">(HATEOAS)</text>
+<path class="line" d="M40 190 C 120 120, 300 40, 470 25" marker-end="url(#ah)" fill="none"/>
+<text class="muted" x="230" y="70" font-size="12">"Glory of REST"</text>
+</svg><figcaption>Richardson maturity model: each level adds one idea on top of the previous one.</figcaption></figure>
+<table>
+<tr><th>Level</th><th>Example</th></tr>
+<tr><td>0 – "Swamp of POX" (Plain Old XML)</td><td><code>POST /api</code> with <code>{"action":"getOrder","id":42}</code>. HTTP is just a tunnel (SOAP, classic RPC).</td></tr>
+<tr><td>1 – Resources</td><td><code>POST /orders/42/get</code>: separate URLs, but still one verb.</td></tr>
+<tr><td>2 – HTTP verbs</td><td><code>GET /orders/42</code> → <code>200</code>, <code>DELETE /orders/42</code> → <code>204</code>, <code>404</code> if missing.</td></tr>
+<tr><td>3 – Hypermedia</td><td>Response contains <code>"_links": {"cancel": {"href": "/orders/42/cancellation"}}</code>; the client follows links instead of building URLs.</td></tr>
+</table>
+
+<h2 id="naming">Resource naming <span class="lvl l1">Basics</span></h2>
+<p>URLs are <b>nouns</b> (things), HTTP methods are the <b>verbs</b> (actions). Like a filing cabinet: drawers are collections, folders are items.</p>
+<pre><code class="language-http">GET    /customers                      # collection
+POST   /customers                      # create in collection
+GET    /customers/c-81                 # one item
+GET    /customers/c-81/orders          # sub-collection (orders belong to customer)
+GET    /orders?customerId=c-81         # same data as a filter (often better for many-to-many)
+POST   /orders/42/cancellation         # an action modelled as a noun ("create a cancellation")
+POST   /orders/42:cancel               # Google AIP custom-method style, also fine if consistent</code></pre>
+<div class="grid2">
+<div class="card"><h4>Do</h4><ul>
+<li>Plural nouns: <code>/orders</code>, <code>/orders/{id}</code>.</li>
+<li>Lowercase, kebab-case paths: <code>/shipping-addresses</code>.</li>
+<li>One JSON property style everywhere (Zalando and Google use <code>snake_case</code>, many Java shops use <code>camelCase</code>; pick one).</li>
+<li>Opaque, stable IDs (UUIDs, ULIDs or prefixed IDs like <code>ord_8f3k</code>), not auto-increment numbers if you do not want people to guess them.</li>
+<li>Nest at most 2 levels deep.</li>
+</ul></div>
+<div class="card"><h4>Don't</h4><ul>
+<li><code>/getAllOrders</code>, <code>/order/delete?id=4</code>.</li>
+<li>File extensions for format (<code>/orders.json</code>); use the <code>Accept</code> header.</li>
+<li><code>/customers/1/orders/2/items/3/discounts/4</code>.</li>
+<li>Trailing slashes that mean something different (Spring 6+ no longer matches them by default).</li>
+<li>Exposing table names or internal service names.</li>
+</ul></div>
+</div>
+
+<h2 id="methods">HTTP methods: safe and idempotent <span class="lvl l1">Basics</span></h2>
+<p><b>Safe</b> means "read only, the client did not ask for any change". <b>Idempotent</b> means "doing it twice has the same effect as doing it once", like pressing an elevator button twice. Both are defined in RFC 9110 (HTTP Semantics), and they tell clients, proxies and retry libraries what is OK to repeat after a timeout.</p>
+<table>
+<tr><th>Method</th><th>Use for</th><th>Safe</th><th>Idempotent</th><th>Request body</th><th>Typical success</th></tr>
+<tr><td><code>GET</code></td><td>Read a resource or list</td><td>yes</td><td>yes</td><td>no (undefined)</td><td>200</td></tr>
+<tr><td><code>HEAD</code></td><td>Like GET, headers only (exists? size? ETag?)</td><td>yes</td><td>yes</td><td>no</td><td>200</td></tr>
+<tr><td><code>OPTIONS</code></td><td>Which methods are allowed, CORS preflight</td><td>yes</td><td>yes</td><td>rarely</td><td>204/200</td></tr>
+<tr><td><code>PUT</code></td><td>Replace the whole resource (or create at a client-chosen URL)</td><td>no</td><td>yes</td><td>yes</td><td>200 / 204, 201 if created</td></tr>
+<tr><td><code>DELETE</code></td><td>Remove</td><td>no</td><td>yes</td><td>no</td><td>204 (or 202)</td></tr>
+<tr><td><code>POST</code></td><td>Create in a collection, run an action</td><td>no</td><td><b>no</b></td><td>yes</td><td>201 + <code>Location</code>, or 200/202</td></tr>
+<tr><td><code>PATCH</code></td><td>Partial update (RFC 5789)</td><td>no</td><td><b>not guaranteed</b></td><td>yes</td><td>200 / 204</td></tr>
+</table>
+<div class="callout warn"><b class="t">Idempotent is about the server state, not the response</b>
+The second <code>DELETE /orders/42</code> may return <code>404</code> instead of <code>204</code>. That is fine: the state of the server (order gone) is the same. "Idempotent" never means "same response".</div>
+<p><b>PATCH formats</b>: <i>JSON Merge Patch</i> (RFC 7396, <code>application/merge-patch+json</code>) sends a partial object; <code>null</code> means "remove the field". Simple and usually enough. <i>JSON Patch</i> (RFC 6902, <code>application/json-patch+json</code>) sends a list of operations (<code>add</code>, <code>remove</code>, <code>replace</code>, <code>test</code>), useful for arrays and conditional edits.</p>
+<pre><code class="language-http">PATCH /customers/c-81
+Content-Type: application/merge-patch+json
+
+{ "email": "new@example.com", "nickname": null }</code></pre>
+
+<h2 id="status">Status codes: which one when <span class="lvl l1">Basics</span></h2>
+<p>Status codes are the traffic lights of HTTP: <b>2xx</b> worked, <b>3xx</b> look elsewhere, <b>4xx</b> the client did something wrong (do not retry the same request unchanged), <b>5xx</b> the server failed (a retry may help).</p>
+<pre class="mermaid">
+flowchart TD
+  A[Request arrives] --> B{"Authenticated?"}
+  B -- no --> E401["401 Unauthorized"]
+  B -- yes --> C{"Allowed?"}
+  C -- no --> E403["403 Forbidden (or 404 to hide it)"]
+  C -- yes --> D{"Body / params valid?"}
+  D -- "malformed JSON" --> E400["400 Bad Request"]
+  D -- "valid JSON, bad values" --> E422["422 Unprocessable Content"]
+  D -- yes --> F{"Resource exists?"}
+  F -- no --> E404["404 Not Found"]
+  F -- yes --> G{"State conflict or stale ETag?"}
+  G -- "conflict" --> E409["409 Conflict"]
+  G -- "If-Match failed" --> E412["412 Precondition Failed"]
+  G -- ok --> OK["2xx"]
+</pre>
+<table>
+<tr><th>Code</th><th>Use when</th></tr>
+<tr><td><b>200 OK</b></td><td>GET success, PUT/PATCH returning the updated resource, an action returning a result.</td></tr>
+<tr><td><b>201 Created</b></td><td>POST/PUT created something. Add <code>Location: /orders/42</code> and usually the body.</td></tr>
+<tr><td><b>202 Accepted</b></td><td>Work queued, not done yet (long-running operation). Point to a status resource.</td></tr>
+<tr><td><b>204 No Content</b></td><td>Success with no body (DELETE, PUT without echo).</td></tr>
+<tr><td><b>304 Not Modified</b></td><td>Conditional GET with <code>If-None-Match</code> and the ETag still matches.</td></tr>
+<tr><td><b>400 Bad Request</b></td><td>Syntax wrong: unparsable JSON, wrong type, missing required query param.</td></tr>
+<tr><td><b>401 Unauthorized</b></td><td>Really "unauthenticated": no or invalid credentials. Send <code>WWW-Authenticate</code>.</td></tr>
+<tr><td><b>403 Forbidden</b></td><td>Authenticated, but not allowed.</td></tr>
+<tr><td><b>404 Not Found</b></td><td>Resource does not exist (or you hide that it exists).</td></tr>
+<tr><td><b>405 Method Not Allowed</b></td><td>e.g. DELETE on a collection. Send <code>Allow</code> header.</td></tr>
+<tr><td><b>409 Conflict</b></td><td>Business state clash: duplicate unique key, order already shipped, idempotency key reused with a different body.</td></tr>
+<tr><td><b>412 Precondition Failed</b></td><td><code>If-Match</code> ETag did not match (someone else changed it).</td></tr>
+<tr><td><b>428 Precondition Required</b></td><td>You require <code>If-Match</code> and the client did not send it.</td></tr>
+<tr><td><b>422 Unprocessable Content</b></td><td>JSON is fine but fails validation ("quantity must be &gt; 0"). Many teams use 400 for this too; be consistent.</td></tr>
+<tr><td><b>429 Too Many Requests</b></td><td>Rate limit hit. Add <code>Retry-After</code>.</td></tr>
+<tr><td><b>500</b></td><td>Unexpected bug. Never leak stack traces.</td></tr>
+<tr><td><b>502 / 503 / 504</b></td><td>Bad upstream response / overloaded or in maintenance (with <code>Retry-After</code>) / upstream timeout.</td></tr>
+</table>
+
+<h2 id="payloads">Request and response design <span class="lvl l1">Basics</span></h2>
+<p>Design the JSON for the reader, like a well-labelled form: clear names, explicit units, no surprises.</p>
+<pre><code class="language-json">{
+  "id": "ord_8f3k2",
+  "status": "PAID",
+  "customerId": "c-81",
+  "total": { "amount": "129.90", "currency": "EUR" },
+  "createdAt": "2026-11-28T09:15:00Z",
+  "items": [ { "sku": "BOOK-1", "quantity": 2 } ]
+}</code></pre>
+<ul>
+<li><b>Dates</b>: ISO 8601 / RFC 3339 strings in UTC (<code>2026-11-28T09:15:00Z</code>), never epoch numbers without saying so.</li>
+<li><b>Money</b>: decimal as string (or integer minor units) + ISO 4217 currency code. Never <code>double</code>.</li>
+<li><b>Enums</b>: UPPER_SNAKE strings. Document that new values may appear (clients must tolerate unknown ones).</li>
+<li><b>Top-level object</b>, not a bare array: <code>{"items":[...], "nextCursor": "..."}</code> leaves room to add fields later.</li>
+<li><b>Separate DTOs</b> (Data Transfer Objects, Java <code>record</code>s work great) from JPA entities. Separate create/update request types from the response type, so clients cannot set <code>id</code> or <code>createdAt</code>.</li>
+<li>Omit or <code>null</code>? Pick one rule (e.g. Jackson <code>NON_NULL</code>) and keep it.</li>
+</ul>
+<pre><code class="language-java">public record CreateOrderRequest(
+        @NotBlank String customerId,
+        @NotEmpty List&lt;@Valid OrderLine&gt; items) {}
+
+public record OrderLine(@NotBlank String sku, @Positive int quantity) {}
+
+// Controller: @PostMapping create(@Valid @RequestBody CreateOrderRequest req)
+// returns ResponseEntity.created(location).body(created)  -&gt; 201 + Location</code></pre>
+<p>More on controllers, validation and message converters in <a href="spring-web.html">spring-web.html</a>.</p>
+
+<h2 id="errors">Errors with RFC 9457 Problem Details <span class="lvl l2">How it works</span></h2>
+<p>Every error should look the same, like a standard incident form: what kind of problem, a short title, details for this case. <b>RFC 9457</b> (2023, replaces RFC 7807) defines exactly that: the <code>application/problem+json</code> media type.</p>
+<pre><code class="language-http">HTTP/1.1 422 Unprocessable Content
+Content-Type: application/problem+json
+
+{
+  "type": "https://api.example.com/problems/validation-error",
+  "title": "Request validation failed",
+  "status": 422,
+  "detail": "2 fields are invalid",
+  "instance": "/orders",
+  "traceId": "4bf92f3577b34da6a3ce929d0e0e4736",
+  "errors": [
+    { "pointer": "#/items/0/quantity", "detail": "must be greater than 0" },
+    { "pointer": "#/customerId",       "detail": "must not be blank" }
+  ]
+}</code></pre>
+<table>
+<tr><th>Member</th><th>Meaning</th></tr>
+<tr><td><code>type</code></td><td>URI identifying the problem kind (the primary key clients switch on). Defaults to <code>about:blank</code>. Ideally a page explaining it.</td></tr>
+<tr><td><code>title</code></td><td>Short human summary of the <i>type</i>; should not change per occurrence.</td></tr>
+<tr><td><code>status</code></td><td>HTTP status code (advisory copy).</td></tr>
+<tr><td><code>detail</code></td><td>Human explanation of <i>this</i> occurrence. Clients should not parse it.</td></tr>
+<tr><td><code>instance</code></td><td>URI for this specific occurrence.</td></tr>
+<tr><td>extensions</td><td>Any extra members (<code>errors</code>, <code>traceId</code>, <code>balance</code>...). RFC 9457 shows a validation-errors example using JSON Pointer to the bad field.</td></tr>
+</table>
+<p>Spring has built-in support since Framework 6: <code>ProblemDetail</code>, <code>ErrorResponse</code>, <code>ErrorResponseException</code> and <code>ResponseEntityExceptionHandler</code>. In Boot, set <code>spring.mvc.problemdetails.enabled=true</code> (WebFlux: <code>spring.webflux.problemdetails.enabled</code>; both default to <code>false</code>) so Spring's own exceptions (404, 405, validation) are rendered as Problem Details.</p>
+<pre><code class="language-java">@RestControllerAdvice
+class ApiExceptionHandler extends ResponseEntityExceptionHandler {
+
+    @ExceptionHandler(OrderAlreadyShippedException.class)
+    ProblemDetail alreadyShipped(OrderAlreadyShippedException ex) {
+        ProblemDetail pd = ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT,
+                "Order " + ex.orderId() + " was shipped and cannot be changed");
+        pd.setType(URI.create("https://api.example.com/problems/order-already-shipped"));
+        pd.setTitle("Order already shipped");
+        pd.setProperty("orderId", ex.orderId());       // extension member
+        return pd;
+    }
+}</code></pre>
+<div class="callout bad"><b class="t">Anti-patterns</b>
+<code>200 OK</code> with <code>{"success": false}</code>; stack traces or SQL in <code>detail</code>; different error JSON per team; messages that are the only machine-readable signal (clients end up string-matching English text).</div>
+
+<h2 id="pagination">Pagination: offset vs cursor <span class="lvl l2">How it works</span></h2>
+<p>Never return an unbounded list. <b>Offset</b> paging is like "open the book at page 50": easy, but the database still has to count past the first 49 pages, and if someone inserts a row the pages shift. <b>Cursor (keyset)</b> paging is like a bookmark: "continue after the last thing I saw".</p>
+<div class="grid2">
+<div class="card"><h4>Offset / page number</h4>
+<pre><code class="language-http">GET /orders?page=3&amp;size=50
+GET /orders?offset=150&amp;limit=50</code></pre>
+<pre><code class="language-sql">SELECT * FROM orders ORDER BY created_at DESC, id DESC
+LIMIT 50 OFFSET 150;</code></pre>
+<ul><li>+ Jump to any page, show "page 3 of 40".</li>
+<li>− Slow for deep pages (DB reads and discards the offset rows).</li>
+<li>− Duplicates/missed rows when data changes between requests.</li>
+<li>− Total count (<code>COUNT(*)</code>) can be expensive.</li></ul></div>
+<div class="card"><h4>Cursor / keyset</h4>
+<pre><code class="language-http">GET /orders?limit=50
+GET /orders?limit=50&amp;cursor=eyJjIjoiMjAyNi0xMS0yOFQwOToxNVoiLCJpIjo0Mn0</code></pre>
+<pre><code class="language-sql">SELECT * FROM orders
+WHERE (created_at, id) &lt; (:lastCreatedAt, :lastId)
+ORDER BY created_at DESC, id DESC
+LIMIT 50;</code></pre>
+<ul><li>+ Constant speed with an index on <code>(created_at, id)</code>.</li>
+<li>+ Stable under inserts; ideal for feeds and infinite scroll.</li>
+<li>− No "jump to page 17"; cursor is opaque (base64 of the last key).</li></ul></div>
+</div>
+<p>The cursor must contain a <b>unique tiebreaker</b> (the <code>id</code>), otherwise rows with the same timestamp get skipped. Treat cursors as opaque to clients (encode, maybe sign) so you can change their contents later. Google AIP-158 calls these <code>page_token</code> / <code>next_page_token</code>. Spring Data supports keyset scrolling via <code>Window&lt;T&gt;</code> and <code>ScrollPosition.keyset()</code> (since Spring Data 3.1); see <a href="sql-performance.html">sql-performance.html</a> for the index side.</p>
+<pre><code class="language-json">{
+  "items": [ { "id": "ord_1" }, { "id": "ord_2" } ],
+  "nextCursor": "eyJjIjoiMjAyNi0xMS0yOFQwOToxNVoiLCJpIjo0Mn0",
+  "hasMore": true
+}</code></pre>
+<p>Alternatively (or additionally), put navigation in the <b>Link header</b> (RFC 8288 Web Linking), as GitHub does:</p>
+<pre><code class="language-http">Link: &lt;https://api.example.com/orders?cursor=abc&amp;limit=50&gt;; rel="next",
+      &lt;https://api.example.com/orders?limit=50&gt;; rel="first"</code></pre>
+
+<h2 id="filtering">Filtering, sorting and field selection <span class="lvl l2">How it works</span></h2>
+<p>Give clients a small, documented query language instead of one endpoint per use case.</p>
+<pre><code class="language-http">GET /orders?status=PAID&amp;customerId=c-81&amp;createdAfter=2026-11-01T00:00:00Z
+GET /orders?sort=-createdAt,total            # "-" = descending (Zalando style)
+GET /orders?fields=id,status,total           # sparse fieldsets: smaller payloads
+GET /orders/42?expand=customer               # embed a related resource
+GET /orders?filter=status%3D%22PAID%22       # AIP-160 style filter expression (advanced)</code></pre>
+<ul>
+<li>Only allow sorting/filtering on <b>indexed</b> fields you documented; otherwise someone will sort 10 M rows by an unindexed column.</li>
+<li>Validate and whitelist field names (never concatenate them into SQL: injection risk).</li>
+<li>Very complex searches: <code>POST /orders/search</code> with a JSON body.</li>
+<li>If clients constantly need different shapes, that is a sign GraphQL may fit (see below).</li>
+</ul>
+
+<h2 id="versioning">Versioning strategies and Spring 7 support <span class="lvl l2">How it works</span></h2>
+<p>Versioning is like publishing a new edition of a book: you only do it when old readers' page references would break. Most changes should be <b>additive</b> and need no version at all.</p>
+<table>
+<tr><th>Strategy</th><th>Example</th><th>Pros</th><th>Cons</th></tr>
+<tr><td>URI path</td><td><code>/v2/orders</code></td><td>Visible, easy to route in gateways, easy to test in a browser</td><td>"Same resource, two URLs"; tends to version the whole API at once</td></tr>
+<tr><td>Request header</td><td><code>API-Version: 2</code></td><td>Clean URLs, per-request</td><td>Invisible in logs/links unless you log it; caches need <code>Vary: API-Version</code></td></tr>
+<tr><td>Query param</td><td><code>/orders?version=2</code></td><td>Simple</td><td>Mixes with filters; caching quirks</td></tr>
+<tr><td>Media type</td><td><code>Accept: application/json;version=2</code> or <code>application/vnd.acme.order.v2+json</code></td><td>Most "RESTful": versions the representation</td><td>Hardest for clients and tooling</td></tr>
+<tr><td>Date-based</td><td><code>Stripe-Version: 2026-10-01</code> style</td><td>Fine-grained, pinned per account</td><td>Needs a translation layer on the server</td></tr>
+</table>
+<p><b>Spring Framework 7 / Boot 4 add first-class API versioning</b> to Spring MVC, WebFlux and the HTTP clients. You choose <b>one</b> strategy (header, path segment, query param or media type parameter), then put a <code>version</code> attribute on mappings. A version like <code>"1.2+"</code> is a baseline: it matches 1.2 and every later version, so you only add a new mapping when an endpoint actually changes.</p>
+<pre><code class="language-java">@Configuration
+class WebConfig implements WebMvcConfigurer {
+    @Override
+    public void configureApiVersioning(ApiVersionConfigurer configurer) {
+        configurer.useRequestHeader("API-Version")    // or usePathSegment(1), useQueryParam("version"),
+                                                      // useMediaTypeParameter(MediaType.APPLICATION_JSON, "version")
+                  .addSupportedVersions("1.0", "1.1", "2.0")
+                  .setDefaultVersion("1.0");            // used when the client sends none
+    }
+}
+
+@RestController
+@RequestMapping("/accounts")
+class AccountController {
+    @GetMapping(path = "/{id}", version = "1.0+")   // 1.0, 1.1 (and later, unless overridden)
+    AccountV1 get(@PathVariable String id) { ... }
+
+    @GetMapping(path = "/{id}", version = "2.0")    // new shape from 2.0
+    AccountV2 getV2(@PathVariable String id) { ... }
+}</code></pre>
+<p>Spring Boot 4 offers the same via properties: <code>spring.mvc.apiversion.use.header=API-Version</code>, <code>spring.mvc.apiversion.supported=1.0,1.1,2.0</code>, <code>spring.mvc.apiversion.default=1.0</code>.</p>
+<p>Unsupported versions (<code>InvalidApiVersionException</code>) are rejected with <code>400</code>; so is a missing version, because once versioning is on a version is required unless you set a default or make it optional. A <b>deprecation handler</b> (<code>StandardApiVersionDeprecationHandler</code>) can add the <code>Deprecation</code> (RFC 9745), <code>Sunset</code> (RFC 8594) and <code>Link</code> headers for old versions, so clients get warned before you remove them. On the client side:</p>
+<pre><code class="language-java">RestClient client = RestClient.builder()
+        .baseUrl("https://accounts.internal")
+        .apiVersionInserter(ApiVersionInserter.useHeader("API-Version"))
+        .build();
+
+Account a = client.get().uri("/accounts/{id}", 1).apiVersion("1.1").retrieve().body(Account.class);
+
+// HTTP interface clients: @GetExchange(url = "/{id}", version = "1.1")</code></pre>
+<div class="callout"><b class="t">For path versioning</b>
+the version must be a URI variable such as <code>/api/{version}/...</code>; Spring recommends adding it as a common prefix via path-matching configuration rather than repeating it on every controller.</div>
+
+<h2 id="compat">Backwards compatibility rules <span class="lvl l2">How it works</span></h2>
+<p>The golden rule (Postel's law, applied to APIs): <b>be conservative in what you send, liberal in what you accept</b>. Clients must ignore unknown fields ("tolerant reader"); servers must never remove or change the meaning of something clients rely on.</p>
+<div class="grid2">
+<div class="card"><h4>Safe (non-breaking)</h4><ul>
+<li>Add a new endpoint or resource.</li>
+<li>Add an <b>optional</b> request field or query param.</li>
+<li>Add a response field.</li>
+<li>Add a new error <code>type</code> for a new situation.</li>
+<li>Make a required input optional.</li>
+<li>Add enum values <i>only if</i> clients were told to expect unknown values (Zalando: use <code>x-extensible-enum</code>).</li>
+</ul></div>
+<div class="card"><h4>Breaking</h4><ul>
+<li>Remove or rename a field, endpoint or param.</li>
+<li>Change a type (<code>"42"</code> → <code>42</code>), format, or unit.</li>
+<li>Make an optional input required.</li>
+<li>Change the meaning of a status code or default value.</li>
+<li>Tighten validation (shorter max length).</li>
+<li>Change URL structure or auth scheme.</li>
+</ul></div>
+</div>
+<p>On the Java client side, make sure Jackson ignores unknown properties (Spring Boot configures <code>FAIL_ON_UNKNOWN_PROPERTIES=false</code> by default). Detect breaking changes in CI by diffing OpenAPI documents (tools such as <code>oasdiff</code> or <code>openapi-diff</code>) and with contract tests.</p>
+<p>Lifecycle of a breaking change: ship v2 next to v1, mark v1 deprecated (headers + docs), watch v1 traffic per client, contact stragglers, and after the sunset date return <code>410 Gone</code>.</p>
+
+<h2 id="idempotency">Idempotency keys <span class="lvl l2">How it works</span></h2>
+<p>Scenario: the client POSTs a payment, the network times out. Did it go through? If the client retries, the customer may pay twice. An <b>idempotency key</b> is like a numbered ticket: the client generates a unique key per logical operation and sends it on every retry; the server remembers the result for that key and replays it instead of doing the work again. Stripe made this popular; the IETF httpapi working group is standardising the <code>Idempotency-Key</code> header (still an Internet-Draft, revision -09 as of Nov 2026, not yet an RFC).</p>
+<pre class="mermaid">
+sequenceDiagram
+  participant C as Client
+  participant A as API
+  participant S as Key store (DB or Redis)
+  C->>A: POST /payments, Idempotency-Key k1
+  A->>S: insert k1 as IN_PROGRESS (unique)
+  A->>A: charge card
+  A->>S: save k1 = 201 + body + request hash
+  A--xC: response lost (timeout)
+  C->>A: retry POST /payments, Idempotency-Key k1
+  A->>S: lookup k1
+  S-->>A: COMPLETED, stored 201 response
+  A-->>C: replay 201 (no second charge)
+</pre>
+<ul>
+<li>Key store needs a <b>unique constraint</b> on the key (scoped per client/tenant) so two concurrent retries cannot both start. A concurrent duplicate while the first is in progress gets <code>409 Conflict</code>.</li>
+<li>Store a <b>hash of the request body</b>; same key + different body = client bug → <code>422</code> or <code>409</code>.</li>
+<li>Write the key and the business change in the <b>same database transaction</b> where possible.</li>
+<li>Expire keys after e.g. 24 h. Do not cache 5xx results that are safe to retry.</li>
+</ul>
+<p>Related: idempotent <i>consumers</i> in messaging (<a href="arch-messaging.html">arch-messaging.html</a>), retries and backoff (<a href="resilience.html">resilience.html</a>).</p>
+
+<h2 id="etag">Concurrency control with ETag and If-Match <span class="lvl l2">How it works</span></h2>
+<p>Two people edit the same document: Alice saves, then Bob saves his older copy and silently wipes Alice's change (the <b>lost update</b>). An <b>ETag</b> (entity tag) is a version fingerprint of the resource. With <b>If-Match</b> the client says "only apply my change if the version is still the one I read". This is optimistic locking over HTTP.</p>
+<pre class="mermaid">
+sequenceDiagram
+  participant A as Alice
+  participant B as Bob
+  participant S as API
+  A->>S: GET /orders/42
+  S-->>A: 200, ETag "v7"
+  B->>S: GET /orders/42
+  S-->>B: 200, ETag "v7"
+  A->>S: PUT /orders/42, If-Match "v7"
+  S-->>A: 200, ETag "v8"
+  B->>S: PUT /orders/42, If-Match "v7"
+  S-->>B: 412 Precondition Failed (reload and merge)
+</pre>
+<p>Map the ETag to your JPA <code>@Version</code> column (see <a href="jpa-hibernate.html">jpa-hibernate.html</a>):</p>
+<pre><code class="language-java">@GetMapping("/{id}")
+ResponseEntity&lt;OrderResponse&gt; get(@PathVariable String id) {
+    Order o = service.find(id);
+    return ResponseEntity.ok().eTag(String.valueOf(o.getVersion())).body(OrderResponse.from(o));
+}
+
+@PutMapping("/{id}")
+ResponseEntity&lt;OrderResponse&gt; replace(@PathVariable String id,
+        @RequestHeader(HttpHeaders.IF_MATCH) String ifMatch,      // missing header: return 428 in a handler
+        @Valid @RequestBody UpdateOrderRequest req) {
+    long expected = Long.parseLong(ifMatch.replace("\"", ""));
+    Order o = service.update(id, expected, req);                  // throws if version differs -&gt; 412
+    return ResponseEntity.ok().eTag(String.valueOf(o.getVersion())).body(OrderResponse.from(o));
+}</code></pre>
+<p>The same header pair works for caching: <code>If-None-Match: "v7"</code> on GET → <code>304 Not Modified</code> with no body. Spring's <code>ShallowEtagHeaderFilter</code> generates ETags from the response body hash; that saves bandwidth but not server work and does not help with <code>If-Match</code> on writes.</p>
+
+<h2 id="lro">Long-running operations <span class="lvl l2">How it works</span></h2>
+<p>Some work takes minutes (a report, a video encode, a bulk import). Holding the HTTP connection open that long is fragile. Instead, give the client a <b>receipt</b>: <code>202 Accepted</code> plus a URL where it can check progress, like a dry cleaner's ticket.</p>
+<pre class="mermaid">
+sequenceDiagram
+  participant C as Client
+  participant A as API
+  participant W as Worker
+  C->>A: POST /reports
+  A->>W: enqueue job r-9
+  A-->>C: 202 Accepted, Location /operations/r-9
+  C->>A: GET /operations/r-9
+  A-->>C: 200 status RUNNING, progress 40, Retry-After 5
+  W->>A: job done
+  C->>A: GET /operations/r-9
+  A-->>C: 200 status SUCCEEDED, result /reports/r-9
+</pre>
+<pre><code class="language-json">{
+  "id": "r-9",
+  "status": "SUCCEEDED",
+  "createdAt": "2026-11-28T09:00:00Z",
+  "completedAt": "2026-11-28T09:02:11Z",
+  "result": { "href": "/reports/r-9" },
+  "error": null
+}</code></pre>
+<ul>
+<li>States: <code>PENDING → RUNNING → SUCCEEDED | FAILED | CANCELLED</code>. On failure, put a Problem Details object in <code>error</code>.</li>
+<li>Instead of polling, let the client register a <b>webhook</b> or subscribe to an event. Google AIP-151 and the Microsoft guidelines both describe this "operation resource" pattern.</li>
+<li>The operation resource should outlive the job for a while (e.g. 24 h) so slow clients can still read the result.</li>
+</ul>
+
+<h2 id="bulk">Bulk operations <span class="lvl l2">How it works</span></h2>
+<p>Creating 1 000 items with 1 000 POSTs is slow (round trips) and rate-limit-heavy. A batch endpoint is like handing the clerk a stack of forms at once.</p>
+<pre><code class="language-http">POST /orders:batchCreate
+Content-Type: application/json
+
+{ "requests": [ { "customerId": "c-1", "items": [...] }, { "customerId": "c-2", "items": [...] } ] }</code></pre>
+<ul>
+<li>Decide and document: <b>all-or-nothing</b> (one transaction, 200 or a single error) or <b>partial success</b>. For partial success, return per-item results (Zalando suggests <code>207 Multi-Status</code> with a status per item; many APIs use 200 with an array of <code>{index, status, id | problem}</code>).</li>
+<li>Cap the batch size (e.g. 100 or 1 000) and reject larger ones with 413 or 400.</li>
+<li>Very large imports: make it a long-running operation (upload file, get 202).</li>
+</ul>
+
+<h2 id="hateoas">HATEOAS and Spring HATEOAS <span class="lvl l2">How it works</span></h2>
+<p><b>HATEOAS</b> (Hypermedia As The Engine Of Application State) means the response tells the client what it can do next, like buttons on a web page, instead of the client hard-coding URLs and rules ("can I cancel? only if status is PAID").</p>
+<pre><code class="language-json">{
+  "id": "ord_42",
+  "status": "PAID",
+  "_links": {
+    "self":   { "href": "https://api.example.com/orders/ord_42" },
+    "cancel": { "href": "https://api.example.com/orders/ord_42/cancellation" },
+    "customer": { "href": "https://api.example.com/customers/c-81" }
+  }
+}</code></pre>
+<p>That is <b>HAL</b> (Hypertext Application Language) format, the default of <b>Spring HATEOAS</b> (<code>spring-boot-starter-hateoas</code>):</p>
+<p>In Spring HATEOAS you wrap a DTO in <code>EntityModel.of(dto, linkTo(methodOn(OrderController.class).get(id)).withSelfRel())</code> and add links conditionally (e.g. <code>cancel</code> only when the order is PAID).</p>
+<div class="callout"><b class="t">Reality check</b>
+Few public APIs are fully level 3; most clients are generated from OpenAPI and ignore links. Links are still cheap and useful for pagination (<code>next</code>), discoverability, and state-dependent actions.</div>
+
+<h2 id="openapi">API-first vs code-first with OpenAPI 3.1 <span class="lvl l2">How it works</span></h2>
+<p><b>OpenAPI</b> (formerly Swagger) is a YAML/JSON description of your HTTP API: paths, parameters, schemas, errors, security. It is the blueprint that docs, client generators, mock servers, linters and tests all read. Version <b>3.1</b> aligned its schemas fully with JSON Schema 2020-12 (e.g. <code>type: [string, "null"]</code> instead of <code>nullable: true</code>) and added top-level <code>webhooks</code>; 3.2 followed in 2025 with smaller additions (e.g. the <code>QUERY</code> method, streaming media types).</p>
+<div class="grid2">
+<div class="card"><h4>API-first (design-first)</h4>
+<p>Write the OpenAPI file, review it with consumers, then generate server interfaces and clients (<b>OpenAPI Generator</b>, <code>openapi-generator-maven-plugin</code> with the <code>spring</code> generator and <code>interfaceOnly=true</code>).</p>
+<ul><li>+ Consumers can start in parallel (mock servers).</li><li>+ Review the contract before code exists.</li><li>− Needs discipline: spec is the source of truth.</li></ul></div>
+<div class="card"><h4>Code-first</h4>
+<p>Write controllers, generate the spec at runtime with <b>springdoc-openapi</b>. Serves <code>/v3/api-docs</code> and Swagger UI at <code>/swagger-ui.html</code>.</p>
+<ul><li>+ Fast, spec never drifts from code.</li><li>− Easy to leak internals; design happens accidentally.</li><li>Starter <code>springdoc-openapi-starter-webmvc-ui</code>: 3.x for Boot 4, 2.x for Boot 3.</li></ul></div>
+</div>
+<pre><code class="language-yaml">openapi: 3.1.0
+info: { title: Orders API, version: 1.4.0 }
+paths:
+  /orders/{id}:
+    get:
+      operationId: getOrder
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: The order
+          headers: { ETag: { schema: { type: string } } }
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Order" } }
+        "404":
+          description: Not found
+          content:
+            application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } }
+components:
+  schemas:
+    Order:
+      type: object
+      required: [id, status]
+      properties:
+        id: { type: string }
+        status: { type: string, enum: [PENDING, PAID, SHIPPED] }
+        note: { type: [string, "null"] }       # 3.1 / JSON Schema style nullable</code></pre>
+<p><b>Generating clients</b>: from the same spec you can generate TypeScript, Kotlin or Java clients (OpenAPI Generator), or in Spring write a small <code>@HttpExchange</code> interface by hand and back it with <code>RestClient</code>. Lint specs in CI with <b>Spectral</b> or Zalando's <b>Zally</b> to enforce your style guide.</p>
+
+<h2 id="docs">Documentation <span class="lvl l2">How it works</span></h2>
+<ul>
+<li><b>Reference</b> (generated from OpenAPI: Swagger UI, Redoc, Scalar) plus <b>guides</b> ("how to take a payment end to end") plus a <b>changelog</b> with deprecations.</li>
+<li>Real examples for every request and every error <code>type</code>; a page per problem type URI.</li>
+<li>Document limits: max page size, rate limits, payload size, timeouts, idempotency window.</li>
+<li>Spring REST Docs is an alternative that builds docs from passing tests (docs cannot lie). See <a href="spring-testing.html">spring-testing.html</a>.</li>
+</ul>
+
+<h2 id="security">Security headers and auth summary <span class="lvl l3">Deep dive</span></h2>
+<p>Security is covered in depth on <a href="net-auth.html">net-auth.html</a> (OAuth 2.0, OIDC, JWT), <a href="net-crypto-tokens.html">net-crypto-tokens.html</a> and <a href="spring-security.html">spring-security.html</a>. The API-design checklist:</p>
+<ul>
+<li><b>HTTPS only</b> (TLS, Transport Layer Security) plus <code>Strict-Transport-Security</code> (HSTS). See <a href="net-http-tls.html">net-http-tls.html</a>.</li>
+<li><b>Auth</b>: OAuth 2.0 bearer tokens (<code>Authorization: Bearer ...</code>) for users and service accounts, scopes per operation; mTLS (mutual TLS) or client credentials between services; API keys only for identifying low-risk callers, never in the URL.</li>
+<li><b>Object-level authorization</b> on every ID: OWASP API Security Top 10 #1 is BOLA (Broken Object Level Authorization): <code>GET /orders/43</code> must check the order belongs to the caller.</li>
+<li>Response headers: <code>Content-Type</code> always set, <code>X-Content-Type-Options: nosniff</code>, <code>Cache-Control: no-store</code> for sensitive data. Spring Security adds most of these by default.</li>
+<li><b>CORS</b> (Cross-Origin Resource Sharing): explicit allowed origins, never <code>*</code> with credentials.</li>
+<li>Validate input size and types at the edge; no mass assignment (separate request DTOs).</li>
+<li>Do not leak whether a resource exists to unauthorised callers (prefer 404 over 403 where that matters).</li>
+</ul>
+
+<h2 id="ratelimits">Rate limit headers <span class="lvl l3">Deep dive</span></h2>
+<p>Rate limits protect your service like a bouncer at a club door. Tell clients their budget so they can slow down before hitting the wall.</p>
+<pre><code class="language-http">HTTP/1.1 429 Too Many Requests
+Retry-After: 30
+Content-Type: application/problem+json
+
+{ "type": "https://api.example.com/problems/rate-limited", "title": "Too many requests", "status": 429 }</code></pre>
+<table>
+<tr><th>Header</th><th>Status</th></tr>
+<tr><td><code>Retry-After</code></td><td>Standard (RFC 9110): seconds or HTTP date. Use on 429 and 503.</td></tr>
+<tr><td><code>X-RateLimit-Limit</code> / <code>-Remaining</code> / <code>-Reset</code></td><td>De-facto convention (GitHub and others), not standardised.</td></tr>
+<tr><td><code>RateLimit-Policy</code> / <code>RateLimit</code></td><td>IETF httpapi working-group draft ("RateLimit header fields for HTTP", revision -12 as of Nov 2026, not yet an RFC; also defines <code>RateLimit-Partition</code>). The syntax changed between revisions, so check the current one before adopting.</td></tr>
+</table>
+<p>Implement limits at the gateway (Spring Cloud Gateway <code>RequestRateLimiter</code> with Redis, Kong, Apigee) or in-app with Bucket4j / Resilience4j <code>RateLimiter</code>. Algorithms (token bucket, sliding window) are on <a href="resilience.html">resilience.html</a> and <a href="redis.html">redis.html</a>.</p>
+
+<h2 id="webhooks">Webhooks design <span class="lvl l3">Deep dive</span></h2>
+<p>A webhook is a "reverse API": instead of the client polling "anything new?", your server calls the client's URL when an event happens, like a courier ringing your doorbell instead of you checking the post office.</p>
+<pre class="mermaid">
+sequenceDiagram
+  participant P as Provider (you)
+  participant R as Receiver (customer)
+  P->>P: event order.paid, store in outbox
+  P->>R: POST /hooks with webhook-id, webhook-timestamp, webhook-signature
+  R->>R: verify HMAC, check timestamp, dedupe by id
+  R-->>P: 2xx quickly, then process async
+  Note over P,R: on timeout or non-2xx, retry with exponential backoff, e.g. 1m, 5m, 30m, 2h ... for up to 3 days
+</pre>
+<ul>
+<li><b>Sign</b> every delivery with HMAC (Hash-based Message Authentication Code) SHA-256 over <code>id.timestamp.body</code> using a per-subscriber secret. Receivers recompute and compare in <b>constant time</b>; reject old timestamps (e.g. &gt; 5 min) to stop replays. The open <b>Standard Webhooks</b> spec defines the <code>webhook-id</code>/<code>webhook-timestamp</code>/<code>webhook-signature</code> headers.</li>
+<li><b>At-least-once</b> delivery: receivers must dedupe by event ID. Events may arrive out of order: include a timestamp or sequence and consider "thin" events (<code>{"type":"order.paid","id":"ord_42"}</code>) the receiver re-fetches.</li>
+<li>Retries with exponential backoff and jitter; after repeated failures disable the endpoint and notify. Offer a replay/redeliver API and a delivery log.</li>
+<li>Use the <b>transactional outbox</b> so you never send an event for a rolled-back change (<a href="arch-messaging.html">arch-messaging.html</a>).</li>
+<li>SSRF (Server-Side Request Forgery) risk: validate subscriber URLs, block internal IP ranges.</li>
+</ul>
+<pre><code class="language-java">// Receiver side: verify the signature (Java standard library only)
+static boolean verify(String secret, String id, String ts, byte[] body, String sigHeader) throws Exception {
+    Mac mac = Mac.getInstance("HmacSHA256");
+    // Standard Webhooks secrets look like "whsec_&lt;base64&gt;": the key is the base64-decoded part after the prefix
+    byte[] key = Base64.getDecoder().decode(secret.replaceFirst("^whsec_", ""));
+    mac.init(new SecretKeySpec(key, "HmacSHA256"));
+    mac.update((id + "." + ts + ".").getBytes(StandardCharsets.UTF_8));
+    byte[] expected = mac.doFinal(body);
+    byte[] given = Base64.getDecoder().decode(sigHeader.replaceFirst("^v1,", "")); // header may hold several space-separated sigs: check each
+    return MessageDigest.isEqual(expected, given);    // constant-time compare
+}</code></pre>
+
+<h2 id="grpc">gRPC <span class="lvl l3">Deep dive</span></h2>
+<p><b>gRPC</b> (a Google-originated RPC, Remote Procedure Call, framework, now a CNCF project) feels like calling a method on a local object, but the object lives in another service. You describe services in <b>Protocol Buffers</b> (protobuf, a compact binary format), generate code for both sides, and talk over <b>HTTP/2</b> (one connection, many parallel streams, binary framing, header compression).</p>
+<pre><code class="language-plaintext">syntax = "proto3";
+package orders.v1;
+option java_multiple_files = true;
+option java_package = "com.example.orders.v1";
+
+service OrderService {
+  rpc GetOrder (GetOrderRequest) returns (Order);                       // unary
+  rpc WatchOrders (WatchRequest) returns (stream OrderEvent);           // server streaming
+  rpc UploadItems (stream Item) returns (UploadSummary);                // client streaming
+  rpc Chat (stream ChatMessage) returns (stream ChatMessage);           // bidirectional
+}
+
+message GetOrderRequest { string id = 1; }
+message Order {
+  string id = 1;
+  string status = 2;
+  int64 total_minor = 3;      // field numbers are the wire contract: never reuse them
+  reserved 4;                 // a removed field stays reserved forever
+}</code></pre>
+<ul>
+<li><b>Compatibility</b>: add fields with new numbers; never change a number or type; unknown fields are ignored by old readers. Tools like <code>buf breaking</code> check this in CI.</li>
+<li><b>Errors</b>: gRPC status codes (<code>NOT_FOUND</code>, <code>INVALID_ARGUMENT</code>, <code>UNAVAILABLE</code>...) plus rich details (<code>google.rpc.Status</code>), not HTTP codes.</li>
+<li><b>Deadlines</b>: every call should set one; they propagate across services.</li>
+<li><b>Browsers</b> cannot speak raw gRPC: use gRPC-Web, Connect, or JSON transcoding at a gateway.</li>
+<li>Long-lived HTTP/2 connections defeat L4 load balancers: balance per request (L7, Envoy, mesh) or client-side.</li>
+</ul>
+<p><b>Spring gRPC</b> (spring-projects/spring-grpc) reached <b>1.0.0 GA in December 2025</b> for Spring Boot 4 / Framework 7. In <b>1.1.0 (June 2026)</b> the auto-configuration moved into <b>Spring Boot 4.1</b>. A service is just a bean implementing the generated base class (a <code>BindableService</code>); the server starts on port 9090 by default; clients get channels from a <code>GrpcChannelFactory</code>.</p>
+<pre><code class="language-java">@Service
+class OrderGrpcService extends OrderServiceGrpc.OrderServiceImplBase {
+    @Override
+    public void getOrder(GetOrderRequest req, StreamObserver&lt;Order&gt; out) {
+        out.onNext(Order.newBuilder().setId(req.getId()).setStatus("PAID").build());
+        out.onCompleted();
+    }
+}
+
+// client side, with spring.grpc.client.channels.orders.address=orders:9090
+@Bean
+OrderServiceGrpc.OrderServiceBlockingStub orders(GrpcChannelFactory channels) {
+    return OrderServiceGrpc.newBlockingStub(channels.createChannel("orders"));
+}</code></pre>
+
+<h2 id="graphql">GraphQL and Spring for GraphQL <span class="lvl l3">Deep dive</span></h2>
+<p><b>GraphQL</b> (from Facebook, 2015) is like ordering à la carte instead of fixed menus: one endpoint (<code>POST /graphql</code>), and the client writes a query that says exactly which fields it wants across related objects. The server publishes a typed <b>schema</b>.</p>
+<pre><code class="language-graphql">type Query {
+  order(id: ID!): Order
+  orders(first: Int = 20, after: String): OrderConnection!
+}
+type Mutation {
+  cancelOrder(id: ID!, reason: String): Order!
+}
+type Order { id: ID!  status: OrderStatus!  customer: Customer!  items: [Item!]! }
+type Customer { id: ID!  name: String! }
+enum OrderStatus { PENDING PAID SHIPPED CANCELLED }</code></pre>
+<pre><code class="language-graphql">query {
+  orders(first: 10) {
+    edges { node { id status customer { name } } }
+    pageInfo { hasNextPage endCursor }
+  }
+}</code></pre>
+<ul>
+<li><b>Queries</b> read, <b>mutations</b> write, <b>subscriptions</b> stream updates (usually over WebSocket).</li>
+<li>Responses are usually <code>200</code> with an <code>errors</code> array next to <code>data</code> (partial results are possible), so HTTP-level monitoring needs care.</li>
+<li>Evolve by adding fields and marking old ones <code>@deprecated(reason: "...")</code>; versioning is rarely needed.</li>
+<li>Risks: expensive nested queries (limit depth/complexity, use persisted queries), HTTP caching is harder (everything is POST), and authorization must be per field/object.</li>
+</ul>
+<h3>The N+1 problem and DataLoader</h3>
+<p>Naively, loading 10 orders and then the <code>customer</code> of each fires 1 query for orders + 10 for customers. <b>DataLoader</b> (batch loading) collects all customer IDs requested in one round and loads them with one call.</p>
+<pre class="mermaid">
+flowchart LR
+  Q["query orders with customer"] --> O["1 call: load 10 orders"]
+  O --> N["naive: 10 calls, one per customer"]
+  O --> B["batched: collect 10 customer ids"]
+  B --> C["1 call: load customers by ids"]
+</pre>
+<p><b>Spring for GraphQL</b> (built on GraphQL Java, <code>spring-boot-starter-graphql</code>) maps schema fields to annotated controller methods. <code>@BatchMapping</code> gives you DataLoader batching with no boilerplate:</p>
+<pre><code class="language-java">@Controller
+class OrderGraphqlController {
+    private final OrderService orders;
+    private final CustomerClient customers;
+    OrderGraphqlController(OrderService orders, CustomerClient customers) {
+        this.orders = orders; this.customers = customers;
+    }
+
+    @QueryMapping                                    // Query.order
+    Order order(@Argument String id) { return orders.get(id); }
+
+    @MutationMapping                                 // Mutation.cancelOrder
+    Order cancelOrder(@Argument String id, @Argument String reason) { return orders.cancel(id, reason); }
+
+    @BatchMapping                                    // Order.customer, batched: one call for all orders
+    Map&lt;Order, Customer&gt; customer(List&lt;Order&gt; orderList) {
+        Map&lt;String, Customer&gt; byId = customers.findByIds(
+            orderList.stream().map(Order::customerId).distinct().toList());
+        return orderList.stream().collect(Collectors.toMap(o -&gt; o, o -&gt; byId.get(o.customerId())));
+    }
+}</code></pre>
+<p>Schema files live in <code>src/main/resources/graphql/*.graphqls</code>; GraphiQL (an in-browser IDE) can be enabled with <code>spring.graphql.graphiql.enabled=true</code>. Spring for GraphQL also supports cursor pagination (Connection types), Querydsl/Query by Example data fetchers, and <code>HttpGraphQlTester</code> for tests.</p>
+
+<h2 id="compare">REST vs gRPC vs GraphQL vs async APIs <span class="lvl l3">Deep dive</span></h2>
+<table>
+<tr><th></th><th>REST (HTTP/JSON)</th><th>gRPC</th><th>GraphQL</th><th>Async (Kafka, AMQP, webhooks)</th></tr>
+<tr><td>Style</td><td>Resources + HTTP verbs</td><td>Typed RPC methods</td><td>Client-shaped queries on a typed graph</td><td>Events / commands on channels</td></tr>
+<tr><td>Contract</td><td>OpenAPI</td><td>.proto (mandatory)</td><td>GraphQL SDL (Schema Definition Language)</td><td>AsyncAPI, schema registry (Avro/Protobuf)</td></tr>
+<tr><td>Transport / format</td><td>HTTP/1.1 or 2, JSON</td><td>HTTP/2, binary protobuf</td><td>HTTP (usually POST), JSON</td><td>Broker protocol, any format</td></tr>
+<tr><td>Streaming</td><td>SSE (Server-Sent Events), chunked</td><td>Native, 4 modes</td><td>Subscriptions</td><td>Native</td></tr>
+<tr><td>Caching</td><td>Excellent (HTTP caches, ETag)</td><td>None built in</td><td>Hard (client caches like Apollo)</td><td>n/a</td></tr>
+<tr><td>Browser support</td><td>Native</td><td>Needs gRPC-Web/proxy</td><td>Native</td><td>Via WebSocket/SSE bridge</td></tr>
+<tr><td>Performance</td><td>Good</td><td>Very good (small payloads, multiplexing)</td><td>Good, fewer round trips; server cost varies per query</td><td>High throughput, higher latency per item</td></tr>
+<tr><td>Coupling</td><td>Temporal (caller waits)</td><td>Temporal + tight schema</td><td>Temporal</td><td>Decoupled in time</td></tr>
+<tr><td>Best for</td><td>Public APIs, CRUD, broad tooling</td><td>Internal service-to-service, low latency, polyglot</td><td>Many UIs with different data needs, BFF (Backend For Frontend)</td><td>Notifications, workflows, fan-out, integration</td></tr>
+</table>
+<div class="callout ok"><b class="t">Typical combination</b>
+REST/OpenAPI at the public edge, gRPC between internal services that call each other a lot, GraphQL as a BFF aggregating for web and mobile, and Kafka events for everything that does not need an immediate answer (<a href="kafka.html">kafka.html</a>, <a href="arch-microservices.html">arch-microservices.html</a>).</div>
+
+<h2 id="asyncapi">AsyncAPI <span class="lvl l3">Deep dive</span></h2>
+<p><b>AsyncAPI</b> is "OpenAPI for messages": a YAML document describing channels (topics/queues), operations (send/receive), and message payload schemas, for Kafka, AMQP, MQTT, WebSocket and more. Version 3.0 (Dec 2023) separated channels from operations. It enables docs, code generation and contract checks for event-driven systems.</p>
+
+<h2 id="gateway">API gateways <span class="lvl l3">Deep dive</span></h2>
+<p>An API gateway is the reception desk of your system: one entry point that checks badges, directs visitors, and keeps count, so each service does not have to.</p>
+<pre class="mermaid">
+flowchart LR
+  C1[Web app] --> G
+  C2[Mobile app] --> G
+  C3[Partner] --> G
+  G["API gateway: TLS, auth, rate limit, routing, CORS, logging"] --> S1[Orders service]
+  G --> S2[Customers service]
+  G --> S3[GraphQL BFF]
+</pre>
+<ul>
+<li>Typical jobs: TLS termination, token validation, rate limiting and quotas, routing and canary releases, request/response transformation, CORS, metrics and tracing, API keys and developer portal.</li>
+<li>Products: Spring Cloud Gateway (reactive, or Server MVC variant), Kong, NGINX, Envoy-based gateways and the Kubernetes Gateway API (<a href="arch-kubernetes.html">arch-kubernetes.html</a>), Google Apigee / Cloud API Gateway (<a href="gcp.html">gcp.html</a>), AWS API Gateway.</li>
+<li>Keep business logic <b>out</b> of the gateway; it should be thin. Still do authorization checks inside services (zero trust).</li>
+</ul>
+
+<h2 id="contract">Contract testing <span class="lvl l3">Deep dive</span></h2>
+<p>Integration tests that spin up every service are slow and flaky. A <b>contract test</b> checks the agreement in isolation, like both sides signing the same document: the consumer's expectations are recorded, and the provider is verified against them in its own build.</p>
+<pre class="mermaid">
+flowchart LR
+  subgraph Consumer build
+    CT["Consumer test against a stub"] --> PACT["contract file"]
+  end
+  PACT --> BR[("Pact Broker or artifact repo")]
+  subgraph Provider build
+    BR --> PV["Replay contract against real provider"]
+  end
+  PV --> OK{"Can I deploy?"}
+</pre>
+<div class="grid2">
+<div class="card"><h4>Spring Cloud Contract</h4>
+<ul><li>Typically <b>provider-driven</b>: contracts (Groovy/YAML DSL) live with the provider.</li>
+<li>Generates provider tests automatically and publishes <b>WireMock stubs</b> as a JAR.</li>
+<li>Consumers use <code>@AutoConfigureStubRunner</code> to run against those stubs.</li>
+<li>Best when both sides are JVM/Spring.</li></ul></div>
+<div class="card"><h4>Pact</h4>
+<ul><li><b>Consumer-driven</b>: consumer tests produce a pact file.</li>
+<li>Provider verifies with <code>@Provider</code> + <code>@PactBroker</code> (pact-jvm JUnit 5).</li>
+<li>Pact Broker / PactFlow tracks versions and answers "can-i-deploy".</li>
+<li>Polyglot (JS, Go, .NET, Python...).</li></ul></div>
+</div>
+<p>Combine with OpenAPI diff checks and schema validation of responses in tests. More testing tools in <a href="spring-testing.html">spring-testing.html</a>.</p>
+
+<h2 id="cheatsheet">Cheat sheet and interview questions <span class="lvl l3">Deep dive</span></h2>
+<table>
+<tr><th>Need</th><th>Answer</th></tr>
+<tr><td>Create</td><td><code>POST /things</code> → 201 + Location (+ Idempotency-Key)</td></tr>
+<tr><td>Replace / partial update</td><td><code>PUT</code> (idempotent) / <code>PATCH</code> merge-patch, both with <code>If-Match</code></td></tr>
+<tr><td>Errors</td><td>RFC 9457 <code>application/problem+json</code>, stable <code>type</code> URIs</td></tr>
+<tr><td>Lists</td><td>Cursor pagination, max page size, <code>nextCursor</code> or <code>Link: rel="next"</code></td></tr>
+<tr><td>Slow work</td><td>202 + operation resource (or webhook)</td></tr>
+<tr><td>Breaking change</td><td>New version + Deprecation/Sunset headers; Spring 7 <code>version</code> attribute</td></tr>
+<tr><td>Too many requests</td><td>429 + <code>Retry-After</code></td></tr>
+<tr><td>Contract</td><td>OpenAPI 3.1 (springdoc or generator), lint + diff in CI, contract tests</td></tr>
+</table>
+<details class="qa"><summary><span class="qn">Q1</span>What is the difference between safe and idempotent? Give examples.</summary><div class="ans">Safe: no state change requested (GET, HEAD, OPTIONS). Idempotent: repeating has the same effect on server state as doing it once (all safe methods plus PUT and DELETE). POST and PATCH are not guaranteed idempotent. Responses may differ (second DELETE returns 404) while still being idempotent.</div></details>
+<details class="qa"><summary><span class="qn">Q2</span>401 vs 403? 400 vs 422? 409 vs 412?</summary><div class="ans">401: not authenticated (send WWW-Authenticate). 403: authenticated but not allowed. 400: malformed request; 422: well-formed but semantically invalid (teams often use 400 for both). 409: conflicts with current business state; 412: a client precondition such as If-Match failed.</div></details>
+<details class="qa"><summary><span class="qn">Q3</span>Why cursor pagination over offset?</summary><div class="ans">Offset requires the DB to scan and discard rows (slow for deep pages) and shifts when rows are inserted or deleted, causing duplicates or gaps. Keyset/cursor uses <code>WHERE (sort_key, id) &lt; (last values)</code> on an index: constant time and stable. Cost: no random page jumps.</div></details>
+<details class="qa"><summary><span class="qn">Q4</span>How do you implement idempotency keys correctly?</summary><div class="ans">Client sends a unique key per logical operation. Server inserts the key with a unique constraint (scoped per client) before doing work, stores the final status and body with a request hash, and replays it on retries. Concurrent duplicates get 409, same key with a different payload is rejected, keys expire after a window. Ideally the key and the business write commit in one transaction.</div></details>
+<details class="qa"><summary><span class="qn">Q5</span>How do you prevent lost updates in a REST API?</summary><div class="ans">Optimistic concurrency: return an ETag (e.g. the JPA @Version) on GET, require If-Match on PUT/PATCH/DELETE, return 412 if it no longer matches and 428 if it is missing. The client re-reads and merges.</div></details>
+<details class="qa"><summary><span class="qn">Q6</span>Which API versioning strategies exist and how does Spring 7 support them?</summary><div class="ans">URI path, header, query parameter, media type parameter (and date-based). Spring Framework 7 lets you configure one via <code>ApiVersionConfigurer</code> (or <code>spring.mvc.apiversion.*</code> in Boot 4) and add <code>version = "1.1"</code> or baseline <code>"1.1+"</code> to mappings. It validates supported versions, can set a default, and a deprecation handler emits Deprecation/Sunset/Link headers. RestClient/WebClient have an <code>ApiVersionInserter</code>, HTTP interfaces a <code>version</code> attribute.</div></details>
+<details class="qa"><summary><span class="qn">Q7</span>When would you pick gRPC or GraphQL over REST?</summary><div class="ans">gRPC: internal, latency-sensitive, high-volume service-to-service calls, streaming, polyglot teams wanting generated typed stubs. GraphQL: several clients (web, mobile) needing different field sets from many related resources, a BFF layer. REST: public APIs, simple CRUD, HTTP caching and the broadest tooling. Async messaging when the caller does not need an immediate answer.</div></details>
+<details class="qa"><summary><span class="qn">Q8</span>What is the N+1 problem in GraphQL and how does Spring for GraphQL solve it?</summary><div class="ans">Resolving a nested field per parent item fires one query per item. DataLoader batches all keys requested in one execution level into a single load. In Spring for GraphQL, <code>@BatchMapping</code> on a method taking <code>List&lt;Parent&gt;</code> and returning <code>Map&lt;Parent, Child&gt;</code> registers a batch loader automatically.</div></details>
+
+<h2 id="sources">Sources and further reading</h2>
+<ul class="sources">
+<li><a href="https://www.rfc-editor.org/rfc/rfc9110">RFC 9110: HTTP Semantics (methods, status codes, conditional requests)</a></li>
+<li><a href="https://www.rfc-editor.org/rfc/rfc9457">RFC 9457: Problem Details for HTTP APIs</a></li>
+<li><a href="https://www.rfc-editor.org/rfc/rfc8288">RFC 8288: Web Linking</a></li>
+<li><a href="https://google.aip.dev/">Google API Improvement Proposals (AIP)</a></li>
+<li><a href="https://github.com/microsoft/api-guidelines">Microsoft REST API Guidelines</a></li>
+<li><a href="https://opensource.zalando.com/restful-api-guidelines/">Zalando RESTful API Guidelines</a></li>
+<li><a href="https://martinfowler.com/articles/richardsonMaturityModel.html">Martin Fowler: Richardson Maturity Model</a></li>
+<li><a href="https://spec.openapis.org/oas/v3.1.0">OpenAPI Specification 3.1</a></li>
+<li><a href="https://spring.io/blog/2025/09/16/api-versioning-in-spring/">Spring blog: API Versioning in Spring</a>, <a href="https://docs.spring.io/spring-framework/reference/web/webmvc-versioning.html">Spring Framework reference: API Versioning</a></li>
+<li><a href="https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-ann-rest-exceptions.html">Spring Framework reference: Error Responses (ProblemDetail)</a></li>
+<li><a href="https://springdoc.org/">springdoc-openapi</a></li>
+<li><a href="https://grpc.io/docs/what-is-grpc/core-concepts/">gRPC core concepts</a></li>
+<li><a href="https://spring.io/blog/2025/12/04/spring-grpc-1/">Spring gRPC 1.0.0 goes GA</a>, <a href="https://spring.io/blog/2026/06/10/spring-grpc-1-1-0-available-now/">Spring gRPC 1.1.0</a>, <a href="https://docs.spring.io/spring-grpc/reference/1.0/getting-started.html">Spring gRPC getting started</a></li>
+<li><a href="https://docs.spring.io/spring-graphql/reference/">Spring for GraphQL reference</a>, <a href="https://graphql.org/learn/">graphql.org: Learn</a></li>
+<li><a href="https://www.standardwebhooks.com/">Standard Webhooks</a>, <a href="https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/">IETF draft: Idempotency-Key header</a>, <a href="https://datatracker.ietf.org/doc/draft-ietf-httpapi-ratelimit-headers/">IETF draft: RateLimit header fields</a></li>
+<li><a href="https://docs.spring.io/spring-cloud-contract/reference/">Spring Cloud Contract reference</a>, <a href="https://docs.pact.io/">Pact documentation</a></li>
+<li><a href="https://owasp.org/API-Security/">OWASP API Security Top 10</a></li>
+<li><a href="https://www.baeldung.com/spring-rest-openapi-documentation">Baeldung: Documenting a Spring REST API using OpenAPI</a>, <a href="https://www.baeldung.com/spring-graphql">Baeldung: Getting started with GraphQL and Spring Boot</a></li>
+</ul>
+</main>
+</body>
+</html>

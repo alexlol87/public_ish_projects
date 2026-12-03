@@ -1,0 +1,648 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kubernetes for developers</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"></script>
+<script src="assets/site.js"></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs></svg>
+<main>
+<h1>Kubernetes for developers</h1>
+<p class="lead">What Kubernetes (K8s) does, how a cluster is built, and every object a Spring Boot developer meets: Pods, Deployments, Services, Ingress and Gateway API, ConfigMaps and Secrets, volumes, StatefulSets, Jobs, resources, probes, autoscaling, namespaces, RBAC and network policies. Ends with a complete deployment YAML, the kubectl commands you will actually type, and the path a request takes to your pod.</p>
+<div class="tldr"><b>In 30 seconds</b><ul>
+<li>Kubernetes runs containers on a pool of machines and keeps them in the <b>desired state</b> you declare in YAML: "3 copies of image X, reachable as service Y".</li>
+<li>You create a <b>Deployment</b> (manages Pods and rolling updates) and a <b>Service</b> (stable name and load balancing). Ingress or Gateway API exposes HTTP to the outside.</li>
+<li>Config goes in <b>ConfigMaps</b> and <b>Secrets</b>, not in the image.</li>
+<li>Set <b>resource requests/limits</b> and wire <b>readiness/liveness probes</b> to Spring Boot Actuator, or rollouts and autoscaling won't behave.</li>
+<li>Everything is an API object; controllers loop forever comparing desired and actual state and fixing the difference.</li>
+</ul></div>
+<p>Container images themselves are covered in <a href="devops-docker.html">Docker</a>, pipelines in <a href="devops-cicd.html">CI/CD</a>, managed GKE (Google Kubernetes Engine) in <a href="gcp.html">GCP</a>.</p>
+
+<h2 id="why">What problem it solves <span class="lvl l1">Basics</span></h2>
+<p>Docker runs a container on one machine. In production you have 30 services × 3 copies on 10 machines, machines die, versions roll out, traffic spikes. Kubernetes is the harbor master: you say which ships should be in port, and it finds berths, replaces sunk ships and reroutes cargo, all on its own.</p>
+<table>
+<tr><th>Without an orchestrator</th><th>Kubernetes gives you</th></tr>
+<tr><td>SSH in, <code>docker run</code>, pick a free machine by hand</td><td><b>Scheduling</b>: places containers on nodes with enough CPU/memory</td></tr>
+<tr><td>Container crashes at 3 a.m., stays dead</td><td><b>Self-healing</b>: restarts crashed containers, replaces pods on dead nodes</td></tr>
+<tr><td>Hard-coded IPs, manual load balancer config</td><td><b>Service discovery and load balancing</b> by DNS name</td></tr>
+<tr><td>Deploy scripts, downtime during upgrades</td><td><b>Rolling updates and rollback</b> with zero downtime</td></tr>
+<tr><td>Manual scaling</td><td><b>Horizontal autoscaling</b> on CPU or custom metrics</td></tr>
+<tr><td>Config files copied around, secrets in scripts</td><td><b>ConfigMaps and Secrets</b> injected at runtime</td></tr>
+</table>
+<div class="callout"><b class="t">Declarative, not imperative</b>You don't say "start 3 containers". You say "there should be 3" (<code>replicas: 3</code>). If one dies, the actual state (2) differs from desired (3) and a controller starts a new one. This <b>reconciliation loop</b> is the core idea behind every Kubernetes feature.</div>
+<div class="callout warn"><b class="t">Not always worth it</b>Kubernetes has real operational cost. A handful of services may be better off on a PaaS (Platform as a Service) like Cloud Run or a managed cluster (GKE Autopilot, EKS, AKS) where someone else runs the control plane.</div>
+
+<h2 id="architecture">Cluster architecture <span class="lvl l1">Basics</span></h2>
+<p>A cluster has a <b>control plane</b> (the brain that stores and decides) and <b>worker nodes</b> (the muscle that runs your containers). You only ever talk to the API server; everything else watches the API server and reacts.</p>
+<figure>
+<svg viewBox="0 0 760 360" role="img" aria-label="Control plane with API server, etcd, scheduler, controller manager; worker nodes with kubelet, kube-proxy, container runtime and pods">
+  <rect class="box" x="10" y="10" width="300" height="340" rx="12"/>
+  <text x="160" y="34" text-anchor="middle" font-weight="700">Control plane</text>
+  <rect class="box3" x="30" y="50" width="260" height="56" rx="8"/><text x="160" y="74" text-anchor="middle" font-weight="600">kube-apiserver</text><text x="160" y="94" text-anchor="middle" font-size="12">REST API, auth, validation, the only door</text>
+  <rect class="box2" x="30" y="126" width="120" height="56" rx="8"/><text x="90" y="150" text-anchor="middle" font-weight="600">etcd</text><text x="90" y="170" text-anchor="middle" font-size="12">key-value store</text>
+  <rect class="box2" x="170" y="126" width="120" height="56" rx="8"/><text x="230" y="150" text-anchor="middle" font-weight="600">scheduler</text><text x="230" y="170" text-anchor="middle" font-size="12">picks a node</text>
+  <rect class="box2" x="30" y="202" width="260" height="56" rx="8"/><text x="160" y="226" text-anchor="middle" font-weight="600">kube-controller-manager</text><text x="160" y="246" text-anchor="middle" font-size="12">Deployment, ReplicaSet, Node, Job… loops</text>
+  <rect class="box2" x="30" y="278" width="260" height="52" rx="8"/><text x="160" y="300" text-anchor="middle" font-weight="600">cloud-controller-manager</text><text x="160" y="318" text-anchor="middle" font-size="12">load balancers, disks (cloud only)</text>
+  <path class="line" d="M90,126 L90,108" marker-end="url(#ah)"/>
+  <path class="line" d="M230,126 L230,108" marker-end="url(#ah)"/>
+
+  <rect class="box" x="400" y="10" width="350" height="160" rx="12"/>
+  <text x="575" y="34" text-anchor="middle" font-weight="700">Worker node 1</text>
+  <rect class="box2" x="415" y="48" width="100" height="44" rx="8"/><text x="465" y="75" text-anchor="middle" font-size="13">kubelet</text>
+  <rect class="box2" x="525" y="48" width="100" height="44" rx="8"/><text x="575" y="75" text-anchor="middle" font-size="13">kube-proxy</text>
+  <rect class="box2" x="635" y="48" width="100" height="44" rx="8"/><text x="685" y="68" text-anchor="middle" font-size="12">containerd</text><text x="685" y="84" text-anchor="middle" font-size="11">(runtime, CRI)</text>
+  <rect class="box4" x="415" y="106" width="100" height="50" rx="8"/><text x="465" y="136" text-anchor="middle" font-size="13">Pod A</text>
+  <rect class="box4" x="525" y="106" width="100" height="50" rx="8"/><text x="575" y="136" text-anchor="middle" font-size="13">Pod B</text>
+  <rect class="box4" x="635" y="106" width="100" height="50" rx="8"/><text x="685" y="136" text-anchor="middle" font-size="13">Pod C</text>
+
+  <rect class="box" x="400" y="190" width="350" height="160" rx="12"/>
+  <text x="575" y="214" text-anchor="middle" font-weight="700">Worker node 2</text>
+  <rect class="box2" x="415" y="228" width="100" height="44" rx="8"/><text x="465" y="255" text-anchor="middle" font-size="13">kubelet</text>
+  <rect class="box2" x="525" y="228" width="100" height="44" rx="8"/><text x="575" y="255" text-anchor="middle" font-size="13">kube-proxy</text>
+  <rect class="box2" x="635" y="228" width="100" height="44" rx="8"/><text x="685" y="248" text-anchor="middle" font-size="12">containerd</text><text x="685" y="264" text-anchor="middle" font-size="11">(runtime, CRI)</text>
+  <rect class="box4" x="415" y="286" width="100" height="50" rx="8"/><text x="465" y="316" text-anchor="middle" font-size="13">Pod A'</text>
+  <rect class="box4" x="525" y="286" width="100" height="50" rx="8"/><text x="575" y="316" text-anchor="middle" font-size="13">Pod D</text>
+
+  <path class="dash" d="M290,78 L413,70" marker-end="url(#ah)"/>
+  <path class="dash" d="M290,78 L413,250" marker-end="url(#ah)"/>
+  <text x="350" y="160" text-anchor="middle" font-size="12" class="muted">kubelets watch</text>
+  <text x="350" y="176" text-anchor="middle" font-size="12" class="muted">the API server</text>
+</svg>
+<figcaption>Only the API server talks to etcd. The scheduler, controllers and every kubelet watch the API server for changes and write their results back through it.</figcaption>
+</figure>
+<table>
+<tr><th>Component</th><th>Job</th></tr>
+<tr><td><b>kube-apiserver</b></td><td>The front door: REST API for all objects, authentication, authorization (RBAC), admission (validation/mutation), persistence to etcd</td></tr>
+<tr><td><b>etcd</b></td><td>Consistent, replicated key-value store (Raft consensus) holding the whole cluster state. Back it up!</td></tr>
+<tr><td><b>kube-scheduler</b></td><td>Assigns each new Pod to a node: filters nodes (enough resources, taints, affinity), then scores them</td></tr>
+<tr><td><b>kube-controller-manager</b></td><td>Runs controllers: Deployment, ReplicaSet, Job, Node lifecycle, EndpointSlice, ServiceAccount…</td></tr>
+<tr><td><b>kubelet</b></td><td>Agent on each node: starts the Pod's containers via the runtime, runs probes, reports status</td></tr>
+<tr><td><b>kube-proxy</b></td><td>Programs iptables/IPVS/nftables rules so Service virtual IPs reach pod IPs (some CNI plugins like Cilium replace it with eBPF)</td></tr>
+<tr><td><b>Container runtime</b></td><td>containerd or CRI-O, talking to kubelet over CRI (Container Runtime Interface). Docker Engine support (dockershim) was removed in 1.24; Docker-built images still run fine</td></tr>
+<tr><td>CNI plugin</td><td>CNI (Container Network Interface) gives each Pod an IP and connects pods across nodes (Calico, Cilium, cloud CNIs)</td></tr>
+</table>
+<h3>What happens on <code>kubectl apply</code></h3>
+<pre class="mermaid">
+sequenceDiagram
+  participant U as kubectl
+  participant API as API server
+  participant E as etcd
+  participant DC as Deployment controller
+  participant S as Scheduler
+  participant K as kubelet (node 2)
+  U->>API: apply Deployment replicas 3
+  API->>E: store Deployment
+  DC->>API: watch, sees new Deployment
+  DC->>API: create ReplicaSet, which creates 3 Pods
+  S->>API: watch, sees unscheduled Pods
+  S->>API: bind Pod to node 2
+  K->>API: watch, sees Pod bound to me
+  K->>K: pull image, start container, run probes
+  K->>API: Pod status Running and Ready
+</pre>
+
+<h2 id="pods">Pods <span class="lvl l1">Basics</span></h2>
+<p>A Pod is the smallest thing Kubernetes runs: one or more containers that share an IP address, a network namespace and volumes, and are always scheduled together. Think of it as one "logical host" for your app. Usually one Pod = one Spring Boot container.</p>
+<ul>
+<li>Pods are <b>ephemeral</b> (cattle, not pets): they get a new name and IP when replaced. Never address a Pod directly; use a Service.</li>
+<li><b>Init containers</b> run to completion before the app starts (wait for DB, run a migration).</li>
+<li><b>Sidecar containers</b> run beside the app (log shipper, proxy). Native sidecars (init containers with <code>restartPolicy: Always</code>) are stable since Kubernetes 1.33 and start before and stop after the app.</li>
+<li>You almost never create bare Pods; a controller (Deployment, StatefulSet, Job) creates them so they are replaced on failure.</li>
+</ul>
+<pre class="mermaid">
+stateDiagram-v2
+  [*] --> Pending: accepted, not yet scheduled or pulling image
+  Pending --> Running: containers started
+  Running --> Succeeded: all containers exit 0
+  Running --> Failed: a container exits non-zero, not restarted
+  Running --> Running: container restarted (CrashLoopBackOff if repeated)
+  Succeeded --> [*]
+  Failed --> [*]
+</pre>
+
+<h2 id="deployments">ReplicaSets and Deployments <span class="lvl l1">Basics</span></h2>
+<p>A <b>ReplicaSet</b> keeps N identical Pods running. A <b>Deployment</b> manages ReplicaSets to roll out new versions: it creates a new ReplicaSet for the new image and gradually shifts Pods from old to new. You work with Deployments; ReplicaSets are an implementation detail.</p>
+<pre class="mermaid">
+flowchart TB
+  D["Deployment orders (replicas 3, image v2)"] --> RS1["ReplicaSet v1 (scaling 3 to 0)"]
+  D --> RS2["ReplicaSet v2 (scaling 0 to 3)"]
+  RS1 --> P1[pod v1]
+  RS2 --> P2[pod v2]
+  RS2 --> P3[pod v2]
+  RS2 --> P4[pod v2]
+</pre>
+<h3>Rolling update and rollback</h3>
+<table>
+<tr><th>Setting</th><th>Meaning</th></tr>
+<tr><td><code>strategy.type: RollingUpdate</code></td><td>Default. Replace pods gradually. <code>Recreate</code> kills all old pods first (downtime, but never two versions at once)</td></tr>
+<tr><td><code>maxSurge: 25%</code></td><td>How many extra pods above <code>replicas</code> may exist during the update</td></tr>
+<tr><td><code>maxUnavailable: 25%</code></td><td>How many pods may be not-ready during the update. Set <code>0</code> for no capacity loss</td></tr>
+<tr><td><code>minReadySeconds</code></td><td>Pod must be ready this long before it counts as available</td></tr>
+<tr><td><code>revisionHistoryLimit: 10</code></td><td>Old ReplicaSets kept for rollback</td></tr>
+</table>
+<pre><code class="language-bash">kubectl set image deployment/orders app=registry.example.com/orders:1.4.2   # or change YAML and apply
+kubectl rollout status deployment/orders     # waits; fails if new pods never become ready
+kubectl rollout history deployment/orders
+kubectl rollout undo deployment/orders                    # back to the previous revision
+kubectl rollout undo deployment/orders --to-revision=3
+kubectl rollout restart deployment/orders                 # new pods with same spec (e.g. to reload a Secret)</code></pre>
+<div class="callout warn"><b class="t">Readiness drives rollouts</b>The rollout only moves on when new pods are <b>ready</b>. Without a readiness probe a pod is "ready" the moment the JVM starts, long before Spring has connected to the database, and traffic hits a half-started app. Two versions also run side by side during a rollout: APIs and database migrations must be backward compatible.</div>
+
+<h2 id="services">Services <span class="lvl l1">Basics</span></h2>
+<p>A Service is a stable name and virtual IP in front of a changing set of Pods, selected by labels. It is the reception desk number that stays the same while the staff behind it change shifts.</p>
+<table>
+<tr><th>Type</th><th>Reachable from</th><th>Use</th></tr>
+<tr><td><b>ClusterIP</b> (default)</td><td>Inside the cluster only, at <code>orders.shop.svc.cluster.local</code> (or just <code>orders</code> in the same namespace)</td><td>Service-to-service calls</td></tr>
+<tr><td><b>NodePort</b></td><td>Every node's IP on a port 30000–32767</td><td>Testing, bare-metal, behind an external LB</td></tr>
+<tr><td><b>LoadBalancer</b></td><td>A cloud load balancer with a public or internal IP, provisioned automatically</td><td>Exposing a TCP service or an ingress controller</td></tr>
+<tr><td><b>Headless</b> (<code>clusterIP: None</code>)</td><td>DNS returns the individual pod IPs, no virtual IP</td><td>StatefulSets, client-side load balancing, gRPC</td></tr>
+<tr><td>ExternalName</td><td>DNS CNAME to an external host</td><td>Alias for an outside database</td></tr>
+</table>
+<pre class="mermaid">
+flowchart LR
+  C[Caller pod] -->|"http://orders:80"| SVC["Service orders (ClusterIP 10.96.12.7)"]
+  SVC -->|"selector app=orders, port 8080"| P1["pod 10.244.1.5"]
+  SVC --> P2["pod 10.244.2.9"]
+  SVC -.->|"not ready, excluded"| P3["pod 10.244.3.4"]
+</pre>
+<p>The control plane keeps <b>EndpointSlices</b> listing the <i>ready</i> pod IPs for each Service; kube-proxy turns them into routing rules. A pod that fails readiness simply drops out of the list. Note that kube-proxy balances per <b>connection</b>, so long-lived HTTP/2 or gRPC connections stick to one pod (use a headless Service with client-side balancing, or a mesh).</p>
+
+<h2 id="ingress">Ingress and Gateway API <span class="lvl l2">How it works</span></h2>
+<p>Services give you L4 (TCP) access. For HTTP routing by host and path, TLS certificates and one shared public IP for many services, you use an L7 entry point: the older <b>Ingress</b> API or its successor, the <b>Gateway API</b>. Both need a controller (NGINX, Envoy Gateway, Traefik, Istio, cloud LBs) that implements them.</p>
+<div class="grid2">
+<div class="card"><h4>Ingress (stable, frozen)</h4>
+<pre><code class="language-yaml">apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: shop
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts: [shop.example.com]
+      secretName: shop-tls
+  rules:
+    - host: shop.example.com
+      http:
+        paths:
+          - path: /api/orders
+            pathType: Prefix
+            backend:
+              service: { name: orders, port: { number: 80 } }</code></pre>
+<p>Simple, but anything beyond host/path (rewrites, timeouts, canaries) lives in controller-specific annotations.</p></div>
+<div class="card"><h4>Gateway API (the successor)</h4>
+<pre><code class="language-yaml">apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: orders
+spec:
+  parentRefs:
+    - name: public-gateway     # Gateway owned by the platform team
+  hostnames: [shop.example.com]
+  rules:
+    - matches:
+        - path: { type: PathPrefix, value: /api/orders }
+      backendRefs:
+        - name: orders
+          port: 80
+          weight: 90
+        - name: orders-canary
+          port: 80
+          weight: 10           # canary split, no annotations</code></pre>
+<p>Role-oriented: <code>GatewayClass</code> (infra provider), <code>Gateway</code> (platform team: listeners, TLS), <code>HTTPRoute</code>/<code>GRPCRoute</code> (app teams). GA since v1.0 (Oct 2023).</p></div>
+</div>
+<div class="callout warn"><b class="t">ingress-nginx is retired</b>The community ingress-nginx controller was retired by Kubernetes SIG Network in March 2026 (no more fixes, including security fixes). The Ingress API itself still works with other controllers, but new setups should use the Gateway API.</div>
+
+<h2 id="config">ConfigMaps and Secrets <span class="lvl l2">How it works</span></h2>
+<p>A ConfigMap holds non-secret configuration; a Secret holds passwords, tokens and keys. Both are injected into Pods as environment variables or mounted files, so one image runs in every environment.</p>
+<pre><code class="language-yaml">apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: orders-config
+data:
+  SPRING_PROFILES_ACTIVE: prod
+  application.yml: |
+    orders:
+      max-items: 50
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: orders-db
+type: Opaque
+stringData:                   # written as plain text, stored base64-encoded
+  DB_USER: orders
+  DB_PASSWORD: change-me</code></pre>
+<ul>
+<li><b>Env vars</b> (<code>envFrom</code>) are read once at startup; changes need a pod restart (<code>kubectl rollout restart</code>).</li>
+<li><b>Mounted files</b> are updated in place after a short delay (not for <code>subPath</code> mounts). Spring Boot reads them with <code>spring.config.import=optional:configtree:/etc/secrets/</code> (each file name becomes a property) or as an extra <code>application.yml</code> via <code>spring.config.additional-location</code>.</li>
+</ul>
+<div class="callout bad"><b class="t">Secrets are not encrypted by default</b>Base64 is encoding, not encryption. Anyone who can read Secrets in the namespace (RBAC) or the etcd backup can read them. Enable encryption at rest, restrict RBAC, and prefer an external secret manager (Vault, GCP Secret Manager) via the External Secrets Operator or the Secrets Store CSI driver. Never commit Secret YAML with real values; use Sealed Secrets or SOPS for GitOps.</div>
+
+<h2 id="volumes">Volumes, PersistentVolumes and PVCs <span class="lvl l2">How it works</span></h2>
+<p>A container's filesystem is wiped on restart. Volumes give it storage that lives longer: <code>emptyDir</code> lives as long as the Pod, a PersistentVolume lives independently of any Pod.</p>
+<pre class="mermaid">
+flowchart LR
+  POD[Pod] -->|"volumes: claimName data"| PVC["PersistentVolumeClaim: 10Gi, ReadWriteOnce"]
+  PVC -->|bound| PV["PersistentVolume (a cloud disk)"]
+  SC["StorageClass: standard-rwo"] -.->|"dynamically provisions"| PV
+</pre>
+<table>
+<tr><th>Object</th><th>Who writes it</th><th>Meaning</th></tr>
+<tr><td>PersistentVolumeClaim (PVC)</td><td>Developer</td><td>"I need 10 GiB of fast disk, mounted read-write by one node"</td></tr>
+<tr><td>StorageClass</td><td>Platform team</td><td>How to create disks (provisioner, type, reclaim policy)</td></tr>
+<tr><td>PersistentVolume (PV)</td><td>Usually created automatically</td><td>The actual disk, bound to one claim</td></tr>
+</table>
+<p>Access modes: <code>ReadWriteOnce</code> (one node), <code>ReadWriteOncePod</code> (one pod), <code>ReadOnlyMany</code>, <code>ReadWriteMany</code> (needs a shared filesystem like NFS). Stateless Spring services should need none of this: store files in object storage instead.</p>
+
+<h2 id="workloads">StatefulSets, DaemonSets, Jobs and CronJobs <span class="lvl l2">How it works</span></h2>
+<p>Deployments are for interchangeable, stateless pods. Other controllers cover the other shapes of work.</p>
+<table>
+<tr><th>Controller</th><th>Guarantees</th><th>Use for</th></tr>
+<tr><td><b>Deployment</b></td><td>N interchangeable pods, random names, rolling updates</td><td>Spring Boot APIs, workers</td></tr>
+<tr><td><b>StatefulSet</b></td><td>Stable names (<code>kafka-0</code>, <code>kafka-1</code>), stable DNS via a headless Service, one PVC per pod that follows it, ordered start/stop</td><td>Databases, Kafka, ZooKeeper, Elasticsearch</td></tr>
+<tr><td><b>DaemonSet</b></td><td>Exactly one pod per (matching) node</td><td>Log collectors, node monitoring agents, CNI, storage drivers</td></tr>
+<tr><td><b>Job</b></td><td>Runs pods to successful completion, retries up to <code>backoffLimit</code></td><td>Migrations, batch imports, one-off admin tasks</td></tr>
+<tr><td><b>CronJob</b></td><td>Creates Jobs on a cron schedule</td><td>Nightly reports, cleanup</td></tr>
+</table>
+<pre><code class="language-yaml">apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: cleanup-outbox
+spec:
+  schedule: "0 3 * * *"            # 03:00 every day
+  timeZone: Europe/Berlin
+  concurrencyPolicy: Forbid        # don't start if the previous run is still going
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      ttlSecondsAfterFinished: 86400
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: cleanup
+              image: registry.example.com/orders:1.4.2
+              args: ["--spring.main.web-application-type=none", "--job=outbox-cleanup"]</code></pre>
+<div class="callout"><b class="t">Replace <code>@Scheduled</code> on many replicas</b>With 3 replicas, a Spring <code>@Scheduled</code> job runs 3 times. Either use a lock (ShedLock) or move it to a CronJob that runs once.</div>
+
+<h2 id="resources">Resource requests, limits and QoS <span class="lvl l2">How it works</span></h2>
+<p><b>Requests</b> are what the scheduler reserves for your container (the seat you booked). <b>Limits</b> are the hard ceiling (the fire marshal's maximum). CPU over the limit is throttled (slow); memory over the limit gets the container <b>OOMKilled</b> (out of memory, killed).</p>
+<pre><code class="language-yaml">resources:
+  requests:
+    cpu: "500m"        # half a core, used for scheduling and HPA percentages
+    memory: "768Mi"
+  limits:
+    memory: "768Mi"    # = request: predictable memory, not evicted ahead of pods using more than they requested
+    # no CPU limit: avoids throttling during JVM startup and GC; many teams prefer this
+    # (without a CPU limit the pod is Burstable, not Guaranteed)</code></pre>
+<table>
+<tr><th>QoS (Quality of Service) class</th><th>When</th><th>Evicted under node pressure</th></tr>
+<tr><td>Guaranteed</td><td>Every container has CPU and memory limits equal to requests</td><td>Last</td></tr>
+<tr><td>Burstable</td><td>At least one request or limit set, not Guaranteed</td><td>Middle</td></tr>
+<tr><td>BestEffort</td><td>No requests or limits at all</td><td>First</td></tr>
+</table>
+<div class="callout warn"><b class="t">The JVM and container memory</b>The memory limit covers heap <i>plus</i> metaspace, thread stacks, direct buffers and code cache. The JVM is container-aware (since Java 10, backported to 8u191) and sizes the default heap at 25% of the limit; set <code>-XX:MaxRAMPercentage=75</code> (via <code>JAVA_TOOL_OPTIONS</code>) to use more, leaving the rest for non-heap. See <a href="java-performance.html">Java performance</a> and <a href="java-jvm.html">JVM</a>.</div>
+<p>CPU affects the JVM too: <code>Runtime.availableProcessors()</code> follows the CPU limit (or the request-derived shares on some setups), which sizes GC threads, the common ForkJoinPool and Netty event loops.</p>
+
+<h2 id="probes">Probes wired to Spring Boot Actuator <span class="lvl l2">How it works</span></h2>
+<p>Probes are the kubelet's health questions. <b>Startup</b>: "have you finished booting?" <b>Readiness</b>: "can you take traffic right now?" <b>Liveness</b>: "are you stuck and need a restart?" Getting them wrong causes either traffic to broken pods or endless restarts.</p>
+<table>
+<tr><th>Probe</th><th>On failure</th><th>Actuator endpoint</th><th>Should check</th></tr>
+<tr><td>startupProbe</td><td>Keeps waiting until <code>failureThreshold × periodSeconds</code>, then restarts. Liveness/readiness don't run until it passes</td><td><code>/actuator/health/liveness</code></td><td>App has started (protects slow JVM starts)</td></tr>
+<tr><td>readinessProbe</td><td>Pod removed from Service endpoints (no restart)</td><td><code>/actuator/health/readiness</code></td><td>Ready to serve; Spring sets <code>REFUSING_TRAFFIC</code> while starting and during shutdown</td></tr>
+<tr><td>livenessProbe</td><td>Container <b>restarted</b></td><td><code>/actuator/health/liveness</code></td><td>Only the app's own internal state. <b>Never</b> the database</td></tr>
+</table>
+<p>Spring Boot exposes these availability groups automatically when it detects it runs on Kubernetes (the <code>KUBERNETES_SERVICE_HOST</code> env var); set <code>management.endpoint.health.probes.enabled=true</code> to get them locally too.</p>
+<pre><code class="language-yaml"># application.yml
+server:
+  shutdown: graceful                 # default since Boot 3.4: finish in-flight requests on SIGTERM
+spring:
+  lifecycle:
+    timeout-per-shutdown-phase: 20s
+management:
+  endpoint:
+    health:
+      probes:
+        enabled: true
+      group:
+        readiness:
+          include: readinessState,db  # optional: add critical dependencies to READINESS only
+  server:
+    port: 8081                        # keep actuator off the public port</code></pre>
+<div class="callout warn"><b class="t">Probes on a separate management port</b>With <code>management.server.port</code> set, the probe endpoints run on a separate web server, so they can report UP while the main app's Tomcat is stuck. Spring Boot's docs suggest also exposing them on the main port with <code>management.endpoint.health.probes.add-additional-paths=true</code> (gives <code>/livez</code> and <code>/readyz</code> on port 8080) and pointing the probes there.</div>
+<div class="callout bad"><b class="t">Database in the liveness probe</b>If the database blips, every pod's liveness fails, Kubernetes restarts all of them at once, and the restart storm makes the outage worse. Restarting your app does not fix the database. Put external dependencies (if anywhere) in readiness, and think twice even there.</div>
+<pre class="mermaid">
+sequenceDiagram
+  participant K as Kubernetes
+  participant P as Pod (Spring Boot)
+  participant S as Service endpoints
+  K->>P: SIGTERM (pod deleting)
+  K->>S: remove pod (in parallel, takes a moment to propagate)
+  P->>P: preStop sleep 10s keeps serving while routing updates
+  P->>P: readiness REFUSING_TRAFFIC, graceful shutdown drains requests
+  P->>P: context closed, exit 0
+  Note over K,P: SIGKILL only if terminationGracePeriodSeconds (default 30s) runs out
+</pre>
+
+<h2 id="hpa">HPA autoscaling <span class="lvl l3">Deep dive</span></h2>
+<p>The HPA (HorizontalPodAutoscaler) adds or removes pods to keep a metric near a target, like opening more checkout lanes when queues get long. It works on <b>requests</b>: 70% CPU means 70% of the requested CPU.</p>
+<pre><code class="language-yaml">apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: orders
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: orders }
+  minReplicas: 3
+  maxReplicas: 20
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: { type: Utilization, averageUtilization: 70 }
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300   # wait 5 min before shrinking (avoid flapping)</code></pre>
+<p>Formula: <code>desired = ceil(current × currentMetric / target)</code>. 4 pods at 105% CPU with target 70% → ceil(4 × 1.5) = 6 pods. Needs metrics-server; custom metrics (requests/s, queue lag) need an adapter such as Prometheus Adapter or <b>KEDA</b> (Kubernetes Event-Driven Autoscaling, scales on Kafka lag, RabbitMQ depth, even to zero).</p>
+<ul>
+<li><b>VPA</b> (Vertical Pod Autoscaler) recommends or sets requests; don't let it and HPA fight over CPU.</li>
+<li><b>Cluster Autoscaler</b> / Karpenter / GKE Autopilot add nodes when pods are Pending for lack of room.</li>
+<li>JVM caveat: high CPU during startup (JIT) can trigger scale-ups; startup probes and <code>behavior</code> settings help. Also define a <b>PodDisruptionBudget</b> (<code>minAvailable: 2</code>) so node drains don't take all replicas at once.</li>
+</ul>
+
+<h2 id="namespaces">Namespaces, RBAC and network policies <span class="lvl l3">Deep dive</span></h2>
+<p><b>Namespaces</b> are folders inside a cluster: per team or per environment. <b>RBAC</b> (Role-Based Access Control) says who may do what in them. <b>NetworkPolicies</b> are the firewall between pods.</p>
+<ul>
+<li>Namespaces scope names, RBAC, ResourceQuotas and LimitRanges. Nodes, PVs and StorageClasses are cluster-wide. Namespaces do <b>not</b> isolate network traffic by themselves.</li>
+<li>RBAC: a <code>Role</code> (namespaced) or <code>ClusterRole</code> lists verbs on resources; a <code>RoleBinding</code> grants it to a user, group or <b>ServiceAccount</b> (the identity your pod runs as).</li>
+</ul>
+<pre class="mermaid">
+flowchart LR
+  SA["ServiceAccount orders"] --> RB["RoleBinding read-config"]
+  RB --> R["Role: get, list, watch on configmaps"]
+  POD[orders pod] -->|"runs as"| SA
+  POD -->|"token"| API[API server]
+</pre>
+<pre><code class="language-yaml">apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: read-config, namespace: shop }
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: orders-read-config, namespace: shop }
+subjects:
+  - kind: ServiceAccount
+    name: orders
+    namespace: shop
+roleRef: { kind: Role, name: read-config, apiGroup: rbac.authorization.k8s.io }
+---
+# NetworkPolicy: only the gateway may call orders on 8080; everything else is denied
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: orders-ingress, namespace: shop }
+spec:
+  podSelector: { matchLabels: { app: orders } }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: { matchLabels: { app: gateway } }
+      ports:
+        - port: 8080</code></pre>
+<p>Pods without any NetworkPolicy selecting them accept all traffic. NetworkPolicies only work if the CNI plugin enforces them (Calico, Cilium, most cloud CNIs do). Most apps need no API access at all: set <code>automountServiceAccountToken: false</code>.</p>
+
+<h2 id="helm">Helm and Kustomize <span class="lvl l3">Deep dive</span></h2>
+<p>Raw YAML gets repetitive across 3 environments and 20 services. Helm and Kustomize are two ways to avoid copy-paste.</p>
+<div class="grid2">
+<div class="card"><h4>Helm: templates + values</h4>
+<p>A <b>chart</b> is a package of Go-templated YAML plus <code>values.yaml</code>. Install with different values per environment; Helm tracks <b>releases</b> and can roll back.</p>
+<pre><code class="language-bash">helm install orders ./chart -f values-prod.yaml -n shop
+helm upgrade orders ./chart --set image.tag=1.4.2
+helm rollback orders 3
+helm template ./chart -f values-prod.yaml   # render locally</code></pre>
+<p>Great for distributing software (install Postgres, Prometheus, Kafka from public charts). Templates can get hard to read.</p></div>
+<div class="card"><h4>Kustomize: base + overlays</h4>
+<p>Plain YAML base, then per-environment <b>patches</b>. No templating language; built into <code>kubectl</code>.</p>
+<pre><code class="language-yaml"># overlays/prod/kustomization.yaml
+resources:
+  - ../../base
+images:
+  - name: registry.example.com/orders
+    newTag: "1.4.2"
+replicas:
+  - name: orders
+    count: 5
+patches:
+  - path: memory-patch.yaml</code></pre>
+<pre><code class="language-bash">kubectl apply -k overlays/prod</code></pre></div>
+</div>
+<p>Typical setup: Helm for third-party software, Kustomize (or a small in-house Helm chart) for your own services, applied by a GitOps tool (Argo CD, Flux) that syncs the cluster to a Git repo. See <a href="devops-cicd.html">CI/CD</a>.</p>
+
+<h2 id="full-yaml">A complete Spring Boot deployment <span class="lvl l3">Deep dive</span></h2>
+<p>Everything above in one file: ServiceAccount, ConfigMap, Deployment with probes, resources, graceful shutdown and security context, Service, and an HPA. Secret <code>orders-db</code> is created separately (never committed).</p>
+<pre><code class="language-yaml">apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: orders
+  namespace: shop
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: orders-config
+  namespace: shop
+data:
+  SPRING_PROFILES_ACTIVE: "prod"
+  DB_URL: "jdbc:postgresql://orders-db:5432/orders"
+  JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=75 -XX:+ExitOnOutOfMemoryError"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders
+  namespace: shop
+  labels: { app: orders }
+spec:
+  replicas: 3
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels: { app: orders }
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxSurge: 1, maxUnavailable: 0 }
+  template:
+    metadata:
+      labels: { app: orders }
+    spec:
+      serviceAccountName: orders
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        runAsNonRoot: true                # image must set a numeric non-root USER, or the pod won't start
+        seccompProfile: { type: RuntimeDefault }
+      topologySpreadConstraints:          # spread replicas across zones
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector: { matchLabels: { app: orders } }
+      containers:
+        - name: app
+          image: registry.example.com/orders:1.4.2   # immutable tag, never :latest
+          ports:
+            - { name: http, containerPort: 8080 }
+            - { name: management, containerPort: 8081 }
+          envFrom:
+            - configMapRef: { name: orders-config }
+            - secretRef: { name: orders-db }        # DB_USER, DB_PASSWORD
+          resources:
+            requests: { cpu: "500m", memory: "768Mi" }
+            limits: { memory: "768Mi" }
+          startupProbe:
+            httpGet: { path: /actuator/health/liveness, port: management }
+            periodSeconds: 5
+            failureThreshold: 30                    # up to 150 s to start
+          readinessProbe:
+            httpGet: { path: /actuator/health/readiness, port: management }
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet: { path: /actuator/health/liveness, port: management }
+            periodSeconds: 10
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              sleep: { seconds: 10 }   # native sleep action (beta since 1.30, stable since 1.34); let endpoints update
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }        # Tomcat needs a writable temp dir
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: orders
+  namespace: shop
+spec:
+  type: ClusterIP
+  selector: { app: orders }
+  ports:
+    - { name: http, port: 80, targetPort: http }
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: orders
+  namespace: shop
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: orders }
+  minReplicas: 3
+  maxReplicas: 15
+  metrics:
+    - type: Resource
+      resource: { name: cpu, target: { type: Utilization, averageUtilization: 70 } }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: orders
+  namespace: shop
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels: { app: orders }</code></pre>
+<pre><code class="language-bash">kubectl create secret generic orders-db -n shop \
+  --from-literal=DB_USER=orders --from-literal=DB_PASSWORD="$(pass show orders-db)"
+kubectl apply -f orders.yaml
+kubectl rollout status deployment/orders -n shop</code></pre>
+
+<h2 id="kubectl">Useful kubectl commands <span class="lvl l3">Deep dive</span></h2>
+<table>
+<tr><th>Command</th><th>What for</th></tr>
+<tr><td><code>kubectl config get-contexts</code> / <code>use-context prod</code></td><td>Which cluster am I talking to? (check before every destructive command)</td></tr>
+<tr><td><code>kubectl config set-context --current --namespace=shop</code></td><td>Default namespace for the current context</td></tr>
+<tr><td><code>kubectl get pods -o wide</code></td><td>Pods with node and IP</td></tr>
+<tr><td><code>kubectl get all,ingress,httproute</code></td><td>Overview of a namespace</td></tr>
+<tr><td><code>kubectl describe pod orders-7d9f…</code></td><td><b>Events</b> at the bottom: image pull errors, failed probes, OOMKilled, unschedulable</td></tr>
+<tr><td><code>kubectl logs deploy/orders -f --since=10m</code></td><td>Follow logs (picks one pod)</td></tr>
+<tr><td><code>kubectl logs orders-7d9f… --previous</code></td><td>Logs of the crashed container before the restart</td></tr>
+<tr><td><code>kubectl exec -it orders-7d9f… -- sh</code></td><td>Shell in the container (if the image has one)</td></tr>
+<tr><td><code>kubectl debug -it orders-7d9f… --image=busybox --target=app</code></td><td>Ephemeral debug container for distroless images</td></tr>
+<tr><td><code>kubectl port-forward svc/orders 8080:80</code></td><td>Call a ClusterIP service from your laptop</td></tr>
+<tr><td><code>kubectl get events --sort-by=.lastTimestamp</code></td><td>What happened recently</td></tr>
+<tr><td><code>kubectl top pods</code></td><td>CPU/memory usage (needs metrics-server)</td></tr>
+<tr><td><code>kubectl diff -f orders.yaml</code></td><td>What would change before applying</td></tr>
+<tr><td><code>kubectl explain deployment.spec.strategy</code></td><td>Built-in API documentation</td></tr>
+<tr><td><code>kubectl auth can-i list secrets --as=system:serviceaccount:shop:orders</code></td><td>Test RBAC</td></tr>
+</table>
+<h3>Reading pod problems</h3>
+<table>
+<tr><th>Status</th><th>Usual cause</th></tr>
+<tr><td><code>Pending</code></td><td>No node has enough requested CPU/memory, or a PVC can't bind; see <code>describe</code> events</td></tr>
+<tr><td><code>ImagePullBackOff</code></td><td>Wrong image name/tag or missing registry credentials (<code>imagePullSecrets</code>)</td></tr>
+<tr><td><code>CrashLoopBackOff</code></td><td>App exits on startup: missing config, can't reach DB; check <code>logs --previous</code></td></tr>
+<tr><td><code>OOMKilled</code> (exit 137)</td><td>Memory limit too low for heap + non-heap</td></tr>
+<tr><td>Running but <code>0/1 READY</code></td><td>Readiness probe failing: wrong port/path, dependency down</td></tr>
+</table>
+
+<h2 id="request-path">How a request reaches a pod <span class="lvl l3">Deep dive</span></h2>
+<p>From the browser to your <code>@RestController</code>, a request crosses several layers. Knowing them tells you where to look when something times out.</p>
+<pre class="mermaid">
+flowchart LR
+  B[Browser] -->|"1 DNS shop.example.com"| DNS[(Public DNS)]
+  B -->|"2 HTTPS"| LB["Cloud load balancer (L4 or L7)"]
+  LB -->|"3"| GW["Gateway / ingress controller pods (Envoy, NGINX)"]
+  GW -->|"4 HTTPRoute match, pick endpoint"| EP["EndpointSlice of Service orders"]
+  EP -->|"5 pod IP:8080 via CNI"| POD["orders pod: Tomcat, DispatcherServlet"]
+  POD -->|"6 http://catalog (cluster DNS + kube-proxy)"| CAT[catalog pod]
+</pre>
+<ol>
+<li>The client resolves the public hostname to the cloud load balancer's IP.</li>
+<li>The load balancer (created by a <code>LoadBalancer</code> Service or the Gateway controller) terminates or passes through TLS and forwards to the gateway/ingress controller pods (or, with container-native load balancing on GKE, directly to pod IPs).</li>
+<li>The controller matches host and path against the Ingress/HTTPRoute rules.</li>
+<li>It picks one of the ready endpoints of the backend Service (controllers usually go straight to pod IPs from EndpointSlices, bypassing the ClusterIP).</li>
+<li>The packet travels over the pod network (CNI) to the node and into the pod; Tomcat accepts it and Spring's <code>DispatcherServlet</code> takes over (<a href="spring-basics.html">Spring basics</a>).</li>
+<li>For calls to other services, the app resolves <code>catalog</code> via CoreDNS to the Service ClusterIP; kube-proxy's rules on the node rewrite it to a ready pod IP.</li>
+</ol>
+
+<h2 id="questions">Interview questions <span class="lvl l3">Deep dive</span></h2>
+<details class="qa"><summary><span class="qn">Q1</span>What is the difference between a Pod, a ReplicaSet and a Deployment?</summary><div class="ans">A Pod runs one or more co-located containers with a shared IP. A ReplicaSet keeps N identical Pods alive. A Deployment manages ReplicaSets to provide declarative rolling updates and rollback; it is what you create for stateless apps.</div></details>
+<details class="qa"><summary><span class="qn">Q2</span>Readiness vs liveness vs startup probe?</summary><div class="ans">Readiness failing removes the pod from Service endpoints (no traffic, no restart). Liveness failing restarts the container. Startup delays the other two until the app has booted, protecting slow starts. In Spring Boot use <code>/actuator/health/readiness</code> and <code>/liveness</code>, and never put external dependencies in liveness.</div></details>
+<details class="qa"><summary><span class="qn">Q3</span>ClusterIP vs NodePort vs LoadBalancer vs headless?</summary><div class="ans">ClusterIP: internal virtual IP and DNS name. NodePort: also open on each node's port. LoadBalancer: also provisions an external cloud LB. Headless (<code>clusterIP: None</code>): no virtual IP, DNS returns pod IPs directly; used by StatefulSets and client-side balancing.</div></details>
+<details class="qa"><summary><span class="qn">Q4</span>Requests vs limits? What happens on exceeding them?</summary><div class="ans">Requests are reserved capacity used for scheduling and HPA percentages; limits are hard caps. CPU above the limit is throttled; memory above the limit gets the container OOMKilled. Requests = limits for all resources gives the Guaranteed QoS class.</div></details>
+<details class="qa"><summary><span class="qn">Q5</span>How do you achieve zero-downtime deployments of a Spring Boot app?</summary><div class="ans">RollingUpdate with <code>maxUnavailable: 0</code>, a correct readiness probe, graceful shutdown (<code>server.shutdown=graceful</code>) plus a short preStop sleep so endpoint removal propagates before the app stops accepting, enough <code>terminationGracePeriodSeconds</code>, a PodDisruptionBudget, and backward-compatible APIs and DB migrations.</div></details>
+<details class="qa"><summary><span class="qn">Q6</span>Deployment vs StatefulSet?</summary><div class="ans">Deployment pods are interchangeable with random names and shared or no storage. StatefulSet pods have stable ordinal names, stable DNS through a headless Service, their own PVC each that follows them across rescheduling, and ordered rollout; for databases and brokers.</div></details>
+<details class="qa"><summary><span class="qn">Q7</span>Ingress vs Gateway API?</summary><div class="ans">Both describe L7 HTTP routing for a controller to implement. Ingress is simple but frozen, with advanced features in vendor annotations. Gateway API (GA 2023) is role-oriented (GatewayClass, Gateway, HTTPRoute), portable, and supports header matching, traffic splitting and more protocols natively; it is the recommended path, especially since ingress-nginx was retired in 2026.</div></details>
+<details class="qa"><summary><span class="qn">Q8</span>Are Kubernetes Secrets secure?</summary><div class="ans">Only as secure as your RBAC and etcd: they are base64-encoded, not encrypted, unless encryption at rest is configured. Restrict access, enable encryption, and prefer external secret managers synced via External Secrets Operator or the CSI driver.</div></details>
+<details class="qa"><summary><span class="qn">Q9</span>A pod is in CrashLoopBackOff. What do you do?</summary><div class="ans"><code>kubectl describe pod</code> for events and the last exit code (137 = OOMKilled), <code>kubectl logs --previous</code> for the crash output, check config/secrets and env vars, check that the probes aren't killing a slow start (add a startup probe), and reproduce locally with the same image and config.</div></details>
+
+<h2 id="sources">Sources and further reading</h2>
+<ul class="sources">
+<li><a href="https://kubernetes.io/docs/concepts/overview/components/">Kubernetes docs: Cluster components</a></li>
+<li><a href="https://kubernetes.io/docs/concepts/workloads/controllers/deployment/">Kubernetes docs: Deployments</a></li>
+<li><a href="https://kubernetes.io/docs/concepts/services-networking/service/">Kubernetes docs: Service</a> and <a href="https://kubernetes.io/docs/concepts/services-networking/gateway/">Gateway API</a></li>
+<li><a href="https://kubernetes.io/blog/2025/11/11/ingress-nginx-retirement/">Kubernetes blog: Ingress NGINX retirement (Nov 2025)</a></li>
+<li><a href="https://kubernetes.io/docs/concepts/configuration/secret/">Kubernetes docs: Secrets</a></li>
+<li><a href="https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/">Kubernetes docs: Resource management for pods and containers</a> and <a href="https://kubernetes.io/docs/concepts/workloads/pods/pod-qos/">Pod QoS classes</a></li>
+<li><a href="https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/">Kubernetes docs: Configure liveness, readiness and startup probes</a></li>
+<li><a href="https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/">Kubernetes docs: Horizontal Pod Autoscaling</a></li>
+<li><a href="https://kubernetes.io/docs/concepts/services-networking/network-policies/">Kubernetes docs: Network policies</a> and <a href="https://kubernetes.io/docs/reference/access-authn-authz/rbac/">RBAC</a></li>
+<li><a href="https://gateway-api.sigs.k8s.io/">Gateway API project site</a></li>
+<li><a href="https://docs.spring.io/spring-boot/how-to/deployment/cloud.html#howto.deployment.cloud.kubernetes">Spring Boot: Deploying to Kubernetes</a> and <a href="https://docs.spring.io/spring-boot/reference/actuator/endpoints.html#actuator.endpoints.kubernetes-probes">Actuator Kubernetes probes</a></li>
+<li><a href="https://www.baeldung.com/spring-boot-kubernetes-self-healing-apps">Baeldung: Self-healing applications with Kubernetes and Spring Boot</a></li>
+<li><a href="https://helm.sh/docs/">Helm documentation</a> and <a href="https://kubectl.docs.kubernetes.io/references/kustomize/">Kustomize reference</a></li>
+</ul>
+</main>
+</body>
+</html>

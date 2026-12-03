@@ -1,0 +1,728 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Observability: logs, metrics and traces</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/http.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"></script>
+<script src="assets/site.js"></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs></svg>
+<main>
+<h1>Observability: logs, metrics and traces</h1>
+<p class="lead">How to see what a running Spring Boot service is doing: logs, metrics, traces and profiles, the tools that collect them (OpenTelemetry, Prometheus, Grafana, Loki, Tempo), and how to turn the data into SLOs, alerts and dashboards. When you finish you should be able to wire up a Boot 3.5 or 4.0 service end to end and explain every piece of it in an interview.</p>
+<div class="tldr"><b>In 30 seconds</b><ul>
+<li><b>Monitoring</b> answers questions you knew to ask ("is CPU above 90%?"). <b>Observability</b> lets you answer new questions from the outside ("why are only Android users in Poland slow?").</li>
+<li>There are three main signal types: <b>logs</b> (what happened), <b>metrics</b> (how much and how often), <b>traces</b> (where the time went across services). <b>Profiles</b> (which code burns CPU or memory) are the fourth.</li>
+<li>In Spring Boot, <b>Micrometer</b> is the instrumentation layer. One <code>Observation</code> produces a metric <em>and</em> a span. <b>Actuator</b> exposes health, metrics and info over HTTP (HyperText Transfer Protocol).</li>
+<li><b>OpenTelemetry (OTel)</b> is the vendor-neutral standard and wire protocol (OTLP). Apps send to an OTel Collector, which forwards to Prometheus, Loki, Tempo, or Google Cloud.</li>
+<li>Measure what users feel (<b>RED</b>: rate, errors, duration), set <b>SLOs</b> with an error budget, and alert on symptoms rather than causes.</li>
+</ul></div>
+
+<h2 id="why">Monitoring vs observability <span class="lvl l1">Basics</span></h2>
+<p>Think of a car. <b>Monitoring</b> is the dashboard warning lights: someone decided in advance which things to watch. <b>Observability</b> is the mechanic's diagnostic port: you can ask the car new questions without taking the engine apart. A system is <em>observable</em> when you can work out its internal state from the data it emits.</p>
+<div class="grid2">
+<div class="card"><h4>Monitoring</h4>
+<ul><li>Known unknowns: "alert if error rate &gt; 1%".</li>
+<li>Pre-built dashboards and thresholds.</li>
+<li>Good at telling you <em>that</em> something is broken.</li></ul></div>
+<div class="card"><h4>Observability</h4>
+<ul><li>Unknown unknowns: questions you did not plan for.</li>
+<li>Rich, correlated data (trace IDs in logs, tags on metrics).</li>
+<li>Good at telling you <em>why</em> and <em>where</em>.</li></ul></div>
+</div>
+<p>You need both. Monitoring wakes you up, observability helps you fix the problem. In microservices (see <a href="arch-microservices.html">Microservices</a>) observability is not optional: one user click can touch ten services, and without tracing you cannot tell which one was slow.</p>
+
+<h2 id="pillars">The three pillars, plus profiles <span class="lvl l1">Basics</span></h2>
+<p>Each signal answers a different question. Use them together: a metric shows <em>that</em> latency jumped, a trace shows <em>which</em> service caused it, and the logs of that span show <em>why</em>.</p>
+<table>
+<tr><th>Signal</th><th>Question it answers</th><th>Shape</th><th>Cost</th><th>Typical tools</th></tr>
+<tr><td><b>Logs</b></td><td>What exactly happened at 10:42:03?</td><td>Timestamped events, ideally structured JSON (JavaScript Object Notation)</td><td>High (volume grows with traffic)</td><td>Logback, Loki, ELK (Elasticsearch, Logstash, Kibana), Cloud Logging</td></tr>
+<tr><td><b>Metrics</b></td><td>How many, how fast, how full, over time?</td><td>Numbers aggregated over time, with tags</td><td>Low and predictable (if cardinality is controlled)</td><td>Micrometer, Prometheus, Grafana, Cloud Monitoring</td></tr>
+<tr><td><b>Traces</b></td><td>Where did the time of <em>this</em> request go across services?</td><td>A tree of spans with timings</td><td>Medium (usually sampled)</td><td>Micrometer Tracing, OpenTelemetry, Tempo, Jaeger, Zipkin, Cloud Trace</td></tr>
+<tr><td><b>Profiles</b></td><td>Which methods use the CPU, memory or locks?</td><td>Stack samples (flame graphs)</td><td>Low with sampling profilers</td><td>JFR (Java Flight Recorder), async-profiler, Pyroscope, Cloud Profiler</td></tr>
+</table>
+<pre class="mermaid">flowchart LR
+  M["Metric: p99 latency spiked at 10:42"] --&gt; T["Trace: 1.8 s spent in payment-service"]
+  T --&gt; L["Logs with that traceId: connection pool exhausted"]
+  L --&gt; P["Profile: lock contention in HikariPool"]
+</pre>
+<div class="callout"><b class="t">Correlation is the point</b>The magic is the <b>trace ID</b>. If the same ID appears in the span, in every log line and as an exemplar on the metric, you can jump between signals in one click. Most of the setup work on this page exists to make that ID flow everywhere.</div>
+
+<h2 id="stack">A typical stack <span class="lvl l1">Basics</span></h2>
+<p>Your app should not know where the data ends up. It speaks one protocol, <b>OTLP</b> (OpenTelemetry Protocol, over gRPC or HTTP), to a <b>Collector</b>. The Collector is like a post office: it receives, batches, filters, adds labels and forwards to whatever back ends you use.</p>
+<figure>
+<svg viewBox="0 0 760 330" role="img" aria-label="Spring Boot apps send OTLP to the OpenTelemetry Collector, which forwards metrics to Prometheus, logs to Loki, traces to Tempo, all shown in Grafana. Alternative: Google Cloud Operations.">
+  <rect class="box" x="10" y="40" width="160" height="70" rx="10"/>
+  <text x="90" y="68" text-anchor="middle" font-weight="700">order-service</text>
+  <text x="90" y="90" text-anchor="middle" font-size="12">Boot + Micrometer</text>
+  <rect class="box" x="10" y="150" width="160" height="70" rx="10"/>
+  <text x="90" y="178" text-anchor="middle" font-weight="700">payment-service</text>
+  <text x="90" y="200" text-anchor="middle" font-size="12">Boot + OTel agent</text>
+  <rect class="box2" x="250" y="80" width="170" height="110" rx="10"/>
+  <text x="335" y="110" text-anchor="middle" font-weight="700">OTel Collector</text>
+  <text x="335" y="132" text-anchor="middle" font-size="12">receivers: otlp</text>
+  <text x="335" y="150" text-anchor="middle" font-size="12">processors: batch,</text>
+  <text x="335" y="166" text-anchor="middle" font-size="12">tail sampling, redact</text>
+  <text x="335" y="182" text-anchor="middle" font-size="12">exporters: ...</text>
+  <path class="line" d="M170,75 L248,115" marker-end="url(#ah)"/>
+  <path class="line" d="M170,185 L248,160" marker-end="url(#ah)"/>
+  <text x="200" y="135" font-size="11" class="muted">OTLP</text>
+  <rect class="box3" x="490" y="20" width="130" height="50" rx="8"/>
+  <text x="555" y="42" text-anchor="middle" font-weight="600">Prometheus</text>
+  <text x="555" y="60" text-anchor="middle" font-size="11">metrics</text>
+  <rect class="box3" x="490" y="110" width="130" height="50" rx="8"/>
+  <text x="555" y="132" text-anchor="middle" font-weight="600">Loki / ELK</text>
+  <text x="555" y="150" text-anchor="middle" font-size="11">logs</text>
+  <rect class="box3" x="490" y="200" width="130" height="50" rx="8"/>
+  <text x="555" y="222" text-anchor="middle" font-weight="600">Tempo / Jaeger</text>
+  <text x="555" y="240" text-anchor="middle" font-size="11">traces</text>
+  <path class="line" d="M420,110 L488,48" marker-end="url(#ah)"/>
+  <path class="line" d="M420,135 L488,135" marker-end="url(#ah)"/>
+  <path class="line" d="M420,160 L488,222" marker-end="url(#ah)"/>
+  <rect class="box4" x="660" y="70" width="90" height="140" rx="10"/>
+  <text x="705" y="130" text-anchor="middle" font-weight="700">Grafana</text>
+  <text x="705" y="150" text-anchor="middle" font-size="11">dashboards</text>
+  <text x="705" y="166" text-anchor="middle" font-size="11">alerts</text>
+  <path class="line" d="M620,45 L658,100" marker-end="url(#ah)"/>
+  <path class="line" d="M620,135 L658,140" marker-end="url(#ah)"/>
+  <path class="line" d="M620,225 L658,180" marker-end="url(#ah)"/>
+  <path class="dash" d="M90,40 C90,0 470,0 488,30" marker-end="url(#ah)"/>
+  <text x="300" y="16" font-size="11" class="muted">or: Prometheus scrapes /actuator/prometheus directly</text>
+  <rect class="box" x="250" y="270" width="500" height="50" rx="8"/>
+  <text x="500" y="292" text-anchor="middle" font-weight="600">Alternative: Google Cloud Operations</text>
+  <text x="500" y="310" text-anchor="middle" font-size="12">Collector exports to Cloud Monitoring, Cloud Logging, Cloud Trace, Cloud Profiler</text>
+  <path class="dash" d="M335,190 L335,268" marker-end="url(#ah)"/>
+</svg>
+<figcaption>A common open-source setup (often called the "LGTM" stack: Loki, Grafana, Tempo, Mimir/Prometheus). On GCP (Google Cloud Platform) the Collector can export to Google Cloud Operations instead; see <a href="gcp.html">GCP</a>.</figcaption>
+</figure>
+<ul>
+<li><b>Prometheus</b> stores time series. It normally <em>pulls</em> (scrapes) metrics from your app every 15-60 s. It can also receive OTLP pushes (native OTLP receiver, Prometheus 3.x).</li>
+<li><b>Loki</b> stores logs and only indexes labels (service, level), not the full text, so it is cheap. <b>ELK</b> indexes everything, so search is powerful but storage is expensive.</li>
+<li><b>Tempo</b> and <b>Jaeger</b> store traces. <b>Grafana</b> queries all of them and links them via trace ID.</li>
+<li>For local development, Boot's Docker Compose support (<code>spring-boot-docker-compose</code>) recognises the <code>grafana/otel-lgtm</code> image and sets the OTLP endpoints for you.</li>
+</ul>
+
+<h2 id="logging">Logging basics: SLF4J, Logback, levels <span class="lvl l1">Basics</span></h2>
+<p>A log is the diary of your app. <b>SLF4J</b> (Simple Logging Facade for Java) is the API you code against; <b>Logback</b> is the default implementation Spring Boot ships with (Log4j2 is the alternative). The facade means you can swap the engine without touching code.</p>
+<pre><code class="language-java">import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+@Service
+class OrderService {
+    private static final Logger log = LoggerFactory.getLogger(OrderService.class);
+
+    Order place(OrderRequest req) {
+        log.info("Placing order for customer={} items={}", req.customerId(), req.items().size());
+        try {
+            return repository.save(Order.from(req));
+        } catch (DataAccessException e) {
+            log.error("Could not save order for customer={}", req.customerId(), e); // exception last: stack trace is logged
+            throw e;
+        }
+    }
+}</code></pre>
+<table>
+<tr><th>Level</th><th>Use it for</th><th>Example</th></tr>
+<tr><td>ERROR</td><td>Something failed and needs attention</td><td>Payment provider returned 500 after retries</td></tr>
+<tr><td>WARN</td><td>Unexpected but handled</td><td>Retrying call, cache miss fallback, deprecated config</td></tr>
+<tr><td>INFO</td><td>Important business or lifecycle events</td><td>Order placed, app started, job finished</td></tr>
+<tr><td>DEBUG</td><td>Detail for developers, off in prod</td><td>Computed discount, SQL parameters</td></tr>
+<tr><td>TRACE</td><td>Very fine-grained flow</td><td>Every loop iteration, raw payloads</td></tr>
+</table>
+<pre><code class="language-yaml">logging:
+  level:
+    root: INFO
+    com.example.orders: DEBUG
+    org.hibernate.SQL: DEBUG     # show SQL statements
+  group:
+    web: org.springframework.web, org.springframework.http</code></pre>
+<div class="grid2">
+<div class="card"><h4>Good</h4>
+<ul><li>Placeholders: <code>log.info("id={}", id)</code>. No string building when the level is off.</li>
+<li>Pass the exception as the last argument to keep the stack trace.</li>
+<li>Log once, at the place that handles the error.</li></ul></div>
+<div class="card"><h4>Bad</h4>
+<ul><li><code>log.debug("x=" + expensive())</code>: work done even when DEBUG is off.</li>
+<li>Log and rethrow at every layer: one error becomes five log lines.</li>
+<li>Logging passwords, tokens, card numbers or full personal data.</li></ul></div>
+</div>
+<div class="callout ok"><b class="t">Change levels at runtime</b>The Actuator <code>loggers</code> endpoint lets you switch one package to DEBUG in production without a restart: <code>POST /actuator/loggers/com.example.orders</code> with body <code>{"configuredLevel":"DEBUG"}</code>. Remember to switch it back.</div>
+
+<h2 id="structured">Structured logging, MDC and trace IDs <span class="lvl l1">Basics</span></h2>
+<p>A plain text log line is written for humans. A <b>structured</b> log line is JSON, written for machines, so the aggregator can filter by <code>customerId</code> or <code>traceId</code> without fragile regexes. Since <b>Spring Boot 3.4</b> this is one property.</p>
+<pre><code class="language-yaml">logging:
+  structured:
+    format:
+      console: ecs        # ecs (Elastic Common Schema), gelf (Graylog Extended Log Format, since 3.5), or logstash
+    ecs:
+      service:
+        name: order-service
+        environment: prod</code></pre>
+<p>Output (one line per event, pretty-printed here):</p>
+<pre><code class="language-json">{
+  "@timestamp": "2026-11-28T10:42:03.120Z",
+  "log": { "level": "INFO", "logger": "com.example.orders.OrderService" },
+  "process": { "thread": { "name": "tomcat-handler-12" } },
+  "service": { "name": "order-service", "environment": "prod" },
+  "message": "Placing order for customer=c-17 items=3",
+  "traceId": "4bf92f3577b34da6a3ce929d0e0e4736",
+  "spanId": "00f067aa0ba902b7",
+  "customerId": "c-17",
+  "ecs": { "version": "8.11" }
+}</code></pre>
+<h3>MDC: context that sticks to every line</h3>
+<p><b>MDC</b> (Mapped Diagnostic Context) is a per-thread map. Whatever you put there is added to every log line on that thread, like a name tag you wear all day. Structured formats write all MDC entries as JSON fields.</p>
+<pre><code class="language-java">try (var ignored = MDC.putCloseable("customerId", req.customerId())) {
+    orderService.place(req);   // every log line inside has customerId
+}                              // removed again: threads are pooled, never leak MDC</code></pre>
+<p>SLF4J 2 also has a fluent API that adds key-values to one event only: <code>log.atInfo().addKeyValue("orderId", id).log("Order placed")</code>.</p>
+<h3>Trace IDs in logs</h3>
+<p>When Micrometer Tracing is on the classpath, Boot puts <code>traceId</code> and <code>spanId</code> into the MDC automatically. In plain-text logs the default pattern includes them via <code>logging.pattern.correlation</code>, like <code>[4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7]</code>. In structured logs they are JSON fields.</p>
+<div class="callout warn"><b class="t">MDC is a ThreadLocal</b>MDC and the current span live in <code>ThreadLocal</code>s (see <a href="multithreading.html#threadlocal">ThreadLocal</a>). They do not follow your work to another thread. For <code>@Async</code> and executors register a <code>ContextPropagatingTaskDecorator</code> bean; for Reactor see <a href="#reactive">tracing reactive code</a>.</div>
+<h3>Log aggregation</h3>
+<pre class="mermaid">flowchart LR
+  A["App writes JSON to stdout"] --&gt; B["Node agent: Alloy, Fluent Bit, OTel Collector"]
+  B --&gt; C["Loki or Elasticsearch or Cloud Logging"]
+  C --&gt; D["Grafana or Kibana: search by traceId"]
+</pre>
+<p>In containers, follow the twelve-factor rule: <b>write logs to stdout</b>, not files. The platform (Kubernetes, Cloud Run) collects them. The alternative is exporting logs over OTLP from the app (Boot 4 supports this with an OpenTelemetry Logback appender; see <a href="#boot4">below</a>). In Loki, keep labels few (service, namespace, level) and put high-cardinality values like <code>traceId</code> in the log body, not in labels.</p>
+
+<h2 id="micrometer">Metrics with Micrometer <span class="lvl l2">How it works</span></h2>
+<p><b>Micrometer</b> is "SLF4J for metrics": you record numbers through one API, and a <code>MeterRegistry</code> implementation sends them to Prometheus, OTLP, Datadog, Google Cloud Monitoring and others. Spring Boot Actuator auto-configures the registry and many meters for you (HTTP server requests, JVM, Hikari, caches, executors).</p>
+<pre class="mermaid">classDiagram
+  class MeterRegistry
+  class Meter {
+    name
+    tags
+  }
+  MeterRegistry o-- Meter
+  Meter &lt;|-- Counter
+  Meter &lt;|-- Gauge
+  Meter &lt;|-- Timer
+  Meter &lt;|-- DistributionSummary
+  MeterRegistry &lt;|-- PrometheusMeterRegistry
+  MeterRegistry &lt;|-- OtlpMeterRegistry
+</pre>
+<table>
+<tr><th>Meter</th><th>What it is</th><th>Analogy</th><th>Example</th></tr>
+<tr><td><b>Counter</b></td><td>Value that only goes up</td><td>Car odometer</td><td>orders placed, errors</td></tr>
+<tr><td><b>Gauge</b></td><td>Current value, can go up and down; sampled when read</td><td>Fuel gauge</td><td>queue size, active sessions, heap used</td></tr>
+<tr><td><b>Timer</b></td><td>Count + total time + max (+ optional histogram) of events</td><td>Stopwatch with a notebook</td><td>HTTP latency, DB call time</td></tr>
+<tr><td><b>DistributionSummary</b></td><td>Like Timer but for non-time values</td><td>Scale at a post office</td><td>payload size in bytes, items per order</td></tr>
+<tr><td>LongTaskTimer</td><td>Measures tasks <em>while</em> they run</td><td>Timer on a running oven</td><td>batch job in progress</td></tr>
+</table>
+<pre><code class="language-java">@Component
+class OrderMetrics {
+    private final Counter placed;
+    private final Timer checkout;
+    private final DistributionSummary basketSize;
+
+    OrderMetrics(MeterRegistry registry, OrderQueue queue) {
+        this.placed = Counter.builder("orders.placed")
+                .description("Orders successfully placed")
+                .tag("channel", "web")
+                .register(registry);
+        this.checkout = Timer.builder("orders.checkout")
+                .publishPercentileHistogram()           // buckets for Prometheus histogram_quantile
+                .serviceLevelObjectives(Duration.ofMillis(300))
+                .register(registry);
+        this.basketSize = DistributionSummary.builder("orders.basket.size")
+                .baseUnit("items")
+                .register(registry);
+        // Gauge holds a weak reference to queue: keep queue strongly referenced elsewhere
+        Gauge.builder("orders.queue.size", queue, OrderQueue::size).register(registry);
+    }
+
+    Order record(Supplier&lt;Order&gt; work) {
+        Order o = checkout.record(work);
+        placed.increment();
+        basketSize.record(o.items().size());
+        return o;
+    }
+}</code></pre>
+<p>Micrometer names use dots (<code>orders.placed</code>). The Prometheus registry converts them to its convention: <code>orders_placed_total</code>, <code>orders_checkout_seconds_count</code>, <code>orders_checkout_seconds_bucket</code>.</p>
+
+<h3>Tags and cardinality</h3>
+<p>A <b>tag</b> (Prometheus calls it a label) splits a metric into dimensions: <code>http.server.requests{method="GET", uri="/orders/{id}", status="200"}</code>. Every unique combination of tag values is a separate <b>time series</b> that the back end must store. The number of combinations is the <b>cardinality</b>.</p>
+<div class="callout bad"><b class="t">Cardinality explosion</b>Never tag with unbounded values: user ID, order ID, email, full URL with IDs (<code>/orders/123</code>), exception message, timestamp. 1 million users times 5 endpoints times 4 statuses = 20 million series, and your Prometheus falls over. Spring uses the URI <em>template</em> (<code>/orders/{id}</code>) for exactly this reason. Put high-cardinality values in traces or logs instead.</div>
+<pre><code class="language-yaml">management:
+  metrics:
+    tags:
+      application: ${spring.application.name}   # common tag on every meter
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
+      slo:
+        http.server.requests: 100ms, 300ms, 1s</code></pre>
+
+<h3>Percentiles vs histograms</h3>
+<p>The <b>average</b> lies: 99 requests at 10 ms and one at 10 s average to 110 ms, which nobody experienced. Use <b>percentiles</b>: p99 = 99% of requests were faster than this. There are two ways to get them.</p>
+<div class="grid2">
+<div class="card"><h4>Client-side percentiles (<code>publishPercentiles(0.95, 0.99)</code>)</h4>
+<ul><li>Computed inside each app instance.</li>
+<li>Exact for that instance, cheap to query.</li>
+<li><b>Cannot be aggregated</b>: averaging the p99 of 10 pods is mathematically meaningless.</li></ul></div>
+<div class="card"><h4>Histograms (<code>publishPercentileHistogram()</code>)</h4>
+<ul><li>App publishes bucket counters (<code>le="0.1"</code>, <code>le="0.3"</code>...).</li>
+<li>Server computes percentiles with <code>histogram_quantile</code> across all pods.</li>
+<li>Approximate, more series. <b>Preferred</b> for multi-instance services.</li></ul></div>
+</div>
+
+<h2 id="prometheus">Prometheus scraping and PromQL <span class="lvl l2">How it works</span></h2>
+<p>Prometheus is a time-series database that visits each app on a schedule and reads its current numbers, like a meter reader going house to house. Add <code>io.micrometer:micrometer-registry-prometheus</code>, expose the endpoint, and Prometheus scrapes <code>/actuator/prometheus</code>.</p>
+<pre><code class="language-yaml"># application.yml
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health, info, prometheus, metrics
+---
+# prometheus.yml
+scrape_configs:
+  - job_name: order-service
+    metrics_path: /actuator/prometheus
+    scrape_interval: 15s
+    static_configs:
+      - targets: ["order-service:8080"]   # in Kubernetes use kubernetes_sd_configs or a ServiceMonitor</code></pre>
+<pre><code class="language-http">GET /actuator/prometheus
+
+# HELP http_server_requests_seconds
+# TYPE http_server_requests_seconds histogram
+http_server_requests_seconds_bucket{method="GET",status="200",uri="/orders/{id}",le="0.1"} 9120
+http_server_requests_seconds_bucket{method="GET",status="200",uri="/orders/{id}",le="0.3"} 9870
+http_server_requests_seconds_count{method="GET",status="200",uri="/orders/{id}"} 10000
+http_server_requests_seconds_sum{method="GET",status="200",uri="/orders/{id}"} 812.4</code></pre>
+<h3>PromQL examples</h3>
+<p><b>PromQL</b> (Prometheus Query Language) works on time series. The key function is <code>rate()</code>: counters only go up, so you ask "how fast did it go up per second over the last 5 minutes".</p>
+<pre><code class="language-bash"># Requests per second, per endpoint (Rate)
+sum by (uri) (rate(http_server_requests_seconds_count{application="order-service"}[5m]))
+
+# Error ratio: share of 5xx responses (Errors)
+sum(rate(http_server_requests_seconds_count{status=~"5.."}[5m]))
+  / sum(rate(http_server_requests_seconds_count[5m]))
+
+# p99 latency across all pods, from histogram buckets (Duration)
+histogram_quantile(0.99,
+  sum by (le) (rate(http_server_requests_seconds_bucket{uri="/orders/{id}"}[5m])))
+
+# Share of requests faster than 300 ms (needs the 0.3 SLO bucket)
+sum(rate(http_server_requests_seconds_bucket{le="0.3"}[5m]))
+  / sum(rate(http_server_requests_seconds_count[5m]))
+
+# Heap usage ratio per pod
+sum by (pod) (jvm_memory_used_bytes{area="heap"})
+  / sum by (pod) (jvm_memory_max_bytes{area="heap"})</code></pre>
+<div class="callout warn"><b class="t">Common PromQL mistakes</b><code>rate()</code> first, then <code>sum()</code>, never the other way round (counter resets break). Use a range at least 4 times the scrape interval. Don't graph raw counters; they only show a line going up.</div>
+
+<h2 id="methods">RED, USE and the four golden signals <span class="lvl l2">How it works</span></h2>
+<p>These are checklists so you do not have to invent what to measure. RED is for things that serve requests, USE is for resources, and the golden signals from Google's SRE (Site Reliability Engineering) book combine both.</p>
+<table>
+<tr><th>Method</th><th>For</th><th>Signals</th><th>Spring example</th></tr>
+<tr><td><b>RED</b> (Tom Wilkie)</td><td>Services, endpoints</td><td><b>R</b>ate, <b>E</b>rrors, <b>D</b>uration</td><td><code>http.server.requests</code> count, status 5xx, histogram</td></tr>
+<tr><td><b>USE</b> (Brendan Gregg)</td><td>Resources: CPU, memory, pools, disks</td><td><b>U</b>tilization, <b>S</b>aturation, <b>E</b>rrors</td><td><code>hikaricp.connections.active</code> / max, <code>hikaricp.connections.pending</code>, timeouts</td></tr>
+<tr><td><b>Golden signals</b> (Google SRE)</td><td>User-facing systems</td><td>Latency, Traffic, Errors, Saturation</td><td>RED + "how full": queue depth, thread pool busy, heap</td></tr>
+</table>
+<div class="callout"><b class="t">Saturation is the early warning</b>Utilization says "the pool is 80% busy". Saturation says "12 requests are waiting for a connection". Waiting work is what turns into latency, so <code>pending</code> and queue sizes often warn you before errors appear.</div>
+<p>Measure latency of successful and failed requests separately: a fast 500 error can make your latency graph look great while users suffer.</p>
+
+<h2 id="slo">SLIs, SLOs, SLAs and error budgets <span class="lvl l2">How it works</span></h2>
+<p>An <b>SLI</b> (Service Level Indicator) is a measurement, an <b>SLO</b> (Service Level Objective) is the target you set for it, and an <b>SLA</b> (Service Level Agreement) is a contract with a penalty if you miss it. Like a pizza shop: SLI = delivery time, SLO = "95% within 30 min", SLA = "late pizza is free".</p>
+<table>
+<tr><th>Term</th><th>Example</th><th>Who cares</th></tr>
+<tr><td>SLI</td><td>Ratio of <code>GET /orders</code> requests that return non-5xx in under 300 ms</td><td>Engineers</td></tr>
+<tr><td>SLO</td><td>99.9% of requests good, measured over 30 days</td><td>Team + product</td></tr>
+<tr><td>SLA</td><td>99.5% availability or customer gets a credit</td><td>Business, legal</td></tr>
+</table>
+<p>The SLA should be looser than the SLO, so you notice and react before you owe money.</p>
+<h3>Error budget</h3>
+<p>The <b>error budget</b> is 100% minus the SLO: the amount of failure you are <em>allowed</em>. With a 99.9% SLO over 30 days you may "spend" 0.1% of requests, or about <b>43 minutes</b> of full downtime. While budget remains, ship features fast. When it is used up, freeze risky releases and fix reliability. It turns "reliability vs speed" from an argument into a number.</p>
+<table>
+<tr><th>SLO</th><th>Allowed downtime per 30 days</th></tr>
+<tr><td>99%</td><td>7 h 12 min</td></tr>
+<tr><td>99.9%</td><td>43 min</td></tr>
+<tr><td>99.95%</td><td>21.6 min</td></tr>
+<tr><td>99.99%</td><td>4.3 min</td></tr>
+</table>
+<h3>Burn-rate alerts</h3>
+<p><b>Burn rate</b> is how fast you spend the budget. Burn rate 1 spends exactly the budget in 30 days; burn rate 14.4 spends 2% of a 30-day budget in one hour. The SRE Workbook recommends multi-window alerts: page when the burn rate is high over both a long and a short window (for example 14.4x over 1 h <em>and</em> 5 min), which catches fast outages but stops paging as soon as they recover.</p>
+<pre><code class="language-yaml"># Prometheus alerting rule, SLO 99.9% (error budget 0.001)
+groups:
+  - name: order-slo
+    rules:
+      - alert: OrderErrorBudgetFastBurn
+        expr: |
+          (sum(rate(http_server_requests_seconds_count{application="order-service",status=~"5.."}[1h]))
+            / sum(rate(http_server_requests_seconds_count{application="order-service"}[1h]))) &gt; (14.4 * 0.001)
+          and
+          (sum(rate(http_server_requests_seconds_count{application="order-service",status=~"5.."}[5m]))
+            / sum(rate(http_server_requests_seconds_count{application="order-service"}[5m]))) &gt; (14.4 * 0.001)
+        labels:
+          severity: page
+        annotations:
+          summary: "order-service is burning its error budget 14x too fast"
+          runbook: "https://wiki.example.com/runbooks/order-service-errors"</code></pre>
+
+<h2 id="tracing">Distributed tracing: traces, spans, propagation <span class="lvl l2">How it works</span></h2>
+<p>A <b>trace</b> is the whole journey of one request, like a parcel's tracking history. Each hop is a <b>span</b>: a named, timed operation with a start, a duration, tags and a parent. All spans share one <b>trace ID</b>; each has its own <b>span ID</b> and remembers its parent span ID, which forms a tree.</p>
+<figure>
+<svg viewBox="0 0 760 230" role="img" aria-label="Waterfall view of a trace: gateway span, order-service span, child database span, payment-service span which is the longest">
+  <text x="10" y="20" font-weight="700">Trace 4bf92f35... (total 1 950 ms)</text>
+  <path class="dash" d="M200,30 L200,220"/><path class="dash" d="M720,30 L720,220"/>
+  <text x="200" y="222" font-size="11" class="muted">0 ms</text><text x="680" y="222" font-size="11" class="muted">1950 ms</text>
+  <text x="10" y="54" font-size="13">GET /checkout (gateway)</text>
+  <rect class="box" x="200" y="40" width="520" height="22" rx="4"/>
+  <text x="26" y="88" font-size="13">POST /orders (order)</text>
+  <rect class="box2" x="210" y="74" width="500" height="22" rx="4"/>
+  <text x="42" y="122" font-size="13">SELECT stock (db)</text>
+  <rect class="box3" x="215" y="108" width="40" height="22" rx="4"/>
+  <text x="42" y="156" font-size="13">POST /pay (payment)</text>
+  <rect class="box4" x="260" y="142" width="440" height="22" rx="4"/>
+  <text x="480" y="158" text-anchor="middle" font-size="12">1 800 ms: here is the problem</text>
+  <text x="58" y="190" font-size="13">publish OrderPlaced</text>
+  <rect class="box3" x="700" y="176" width="10" height="22" rx="2"/>
+</svg>
+<figcaption>A trace viewer (Tempo, Jaeger, Cloud Trace) shows spans as a waterfall. Indentation is the parent-child relationship; bar length is time.</figcaption>
+</figure>
+<h3>Context propagation and the W3C traceparent header</h3>
+<p>How does payment-service know it belongs to the same trace? The caller adds the trace context to the outgoing request as a header. The standard is <b>W3C Trace Context</b>, which Boot uses by default (B3 from Zipkin is the older alternative).</p>
+<pre><code class="language-http">traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
+             │  │                                │                └ flags: 01 = sampled
+             │  │                                └ parent span ID (16 hex = 8 bytes)
+             │  └ trace ID (32 hex = 16 bytes)
+             └ version
+tracestate: vendor1=opaque-value        (optional, vendor specific)
+baggage: tenant=acme                     (optional W3C Baggage: app key-values that travel along)</code></pre>
+<pre class="mermaid">sequenceDiagram
+  participant G as Gateway
+  participant O as order-service
+  participant P as payment-service
+  participant K as Kafka
+  G-&gt;&gt;O: POST /orders with traceparent 00-4bf9...-a1-01
+  Note over O: new span b2, parent a1, same trace ID
+  O-&gt;&gt;P: POST /pay with traceparent 00-4bf9...-b2-01
+  P--&gt;&gt;O: 200 OK
+  O-&gt;&gt;K: OrderPlaced, traceparent as message header
+  O--&gt;&gt;G: 201 Created
+</pre>
+<p>Spring instruments <code>RestClient</code>, <code>RestTemplate</code>, <code>WebClient</code>, Kafka, RabbitMQ and JDBC (Java Database Connectivity) through observations, but <b>only if you build clients from the injected builders</b> (<code>RestClient.Builder</code>, <code>WebClient.Builder</code>). A client made with <code>RestClient.create()</code> bypasses instrumentation, and the trace breaks. Kafka templates need <code>setObservationEnabled(true)</code> (or <code>spring.kafka.template.observation-enabled=true</code>).</p>
+<h3>Sampling</h3>
+<p>Recording every span of every request is expensive. <b>Sampling</b> keeps a subset.</p>
+<ul>
+<li><b>Head sampling</b>: the decision is made at the first span and travels in the <code>01</code> flag, so the whole trace is kept or dropped together. Boot's default is <b>10%</b>: <code>management.tracing.sampling.probability=0.1</code>. Set <code>1.0</code> in dev.</li>
+<li><b>Tail sampling</b>: the Collector buffers whole traces and decides after they finish, for example "keep all errors and all traces over 1 s, plus 5% of the rest". Much more useful, but needs memory in the Collector.</li>
+</ul>
+<div class="callout warn"><b class="t">Sampled-out does not mean no trace ID</b>Even when a trace is not sampled, the IDs still exist and are still written to logs and propagated. Only the span export is skipped.</div>
+
+<h2 id="observation">Micrometer Observation API and @Observed <span class="lvl l2">How it works</span></h2>
+<p>Instead of writing a timer, a span and a log line separately, you write <b>one observation</b> and handlers turn it into whatever signals you need. Think of it as "instrument once, export many". Spring Framework 6+ and Boot 3+ use this API internally for HTTP, data access, messaging and security.</p>
+<pre class="mermaid">flowchart LR
+  OB["Observation: orders.checkout"] --&gt; R["ObservationRegistry"]
+  R --&gt; H1["DefaultMeterObservationHandler"]
+  R --&gt; H2["Tracing handler"]
+  R --&gt; H3["your ObservationHandler"]
+  H1 --&gt; M["Timer + LongTaskTimer"]
+  H2 --&gt; S["Span via Brave or OpenTelemetry"]
+  H3 --&gt; X["e.g. audit log"]
+</pre>
+<pre><code class="language-java">@Service
+class CheckoutService {
+    private final ObservationRegistry registry;
+
+    CheckoutService(ObservationRegistry registry) { this.registry = registry; }
+
+    Receipt checkout(Cart cart) {
+        return Observation.createNotStarted("orders.checkout", registry)
+                .contextualName("checkout")                       // span name
+                .lowCardinalityKeyValue("payment.method", cart.paymentMethod()) // metric tag AND span tag
+                .highCardinalityKeyValue("cart.id", cart.id())    // span tag ONLY, never a metric tag
+                .observe(() -&gt; doCheckout(cart));                 // start, scope, stop, record errors
+    }
+}</code></pre>
+<p>Low-cardinality key-values go to metrics and traces; high-cardinality key-values go only to traces. This is how the API protects you from cardinality explosions.</p>
+<h3>@Observed</h3>
+<pre><code class="language-java">@Observed(name = "orders.lookup", contextualName = "find-order",
+          lowCardinalityKeyValues = {"source", "db"})
+public Order find(String id) { ... }</code></pre>
+<pre><code class="language-yaml">management:
+  observations:
+    annotations:
+      enabled: true          # scans @Observed, @Timed, @Counted, @MeterTag, @NewSpan
+    key-values:
+      region: europe-west1    # common low-cardinality tag on every observation
+    enable:
+      spring.security: false  # switch off observations whose names start with this prefix</code></pre>
+<p>Annotations need AspectJ (<code>spring-boot-starter-aspectj</code> in Boot 4, <code>spring-boot-starter-aop</code> in Boot 3) and, like <code>@Transactional</code>, only work through the Spring proxy, so self-invocation is not observed (see <a href="spring-basics.html">proxies</a>). Don't annotate controllers or repositories that Spring already instruments, or you get duplicates.</p>
+<h3>Filtering and conventions</h3>
+<pre><code class="language-java">@Bean
+ObservationPredicate noActuator() {   // drop observations of actuator scrapes
+    return (name, context) -&gt; !(context instanceof ServerRequestObservationContext c
+            &amp;&amp; c.getCarrier().getRequestURI().startsWith("/actuator"));
+}</code></pre>
+<p>Beans of type <code>ObservationPredicate</code>, <code>ObservationFilter</code> (add or change key-values), <code>ObservationHandler</code> and <code>GlobalObservationConvention</code> (rename metrics and tags, e.g. to OpenTelemetry semantic conventions) are registered automatically.</p>
+
+<h2 id="actuator">Actuator endpoints and health checks <span class="lvl l2">How it works</span></h2>
+<p>Actuator (<code>spring-boot-starter-actuator</code>) adds operational HTTP endpoints under <code>/actuator</code>, like the service panel on a lift. Only <code>health</code> is exposed over HTTP by default.</p>
+<table>
+<tr><th>Endpoint</th><th>What it shows</th><th>Notes</th></tr>
+<tr><td><code>health</code></td><td>UP/DOWN of app and dependencies</td><td>Groups, liveness, readiness</td></tr>
+<tr><td><code>info</code></td><td>Build, git, Java, OS info</td><td><code>management.info.git.enabled</code>, <code>build-info</code> goal of the Boot plugin</td></tr>
+<tr><td><code>metrics</code></td><td>Browse meters: <code>/actuator/metrics/http.server.requests?tag=status:500</code></td><td>For humans; Prometheus uses <code>prometheus</code></td></tr>
+<tr><td><code>prometheus</code></td><td>All meters in Prometheus text format</td><td>Needs <code>micrometer-registry-prometheus</code></td></tr>
+<tr><td><code>loggers</code></td><td>View and change log levels at runtime</td><td></td></tr>
+<tr><td><code>httpexchanges</code></td><td>Last HTTP requests and responses</td><td>Needs an <code>HttpExchangeRepository</code> bean (e.g. <code>InMemoryHttpExchangeRepository</code>, dev only). Was <code>httptrace</code> before Boot 3.</td></tr>
+<tr><td><code>env</code>, <code>configprops</code>, <code>beans</code>, <code>mappings</code></td><td>Configuration and wiring</td><td>Values are masked by default; never expose publicly</td></tr>
+<tr><td><code>threaddump</code>, <code>heapdump</code></td><td>Diagnostics</td><td>Heap dumps contain secrets and personal data</td></tr>
+</table>
+<pre><code class="language-yaml">management:
+  server:
+    port: 8081                    # actuator on a separate, internal-only port
+  endpoints:
+    web:
+      exposure:
+        include: health, info, prometheus, loggers
+  endpoint:
+    health:
+      show-details: when-authorized
+      probes:
+        enabled: true             # auto-enabled on Kubernetes
+      group:
+        readiness:
+          include: readinessState, db, redis
+        custom:
+          include: db, paymentGateway
+          show-details: always
+  info:
+    env:
+      enabled: true
+info:
+  app:
+    team: checkout</code></pre>
+<h3>Liveness vs readiness</h3>
+<div class="grid2">
+<div class="card"><h4>Liveness <code>/actuator/health/liveness</code></h4>
+<p>"Is the process broken beyond repair?" If it fails, Kubernetes <b>restarts</b> the pod. Must <b>not</b> check external systems: if the database is down, restarting every pod only makes it worse.</p></div>
+<div class="card"><h4>Readiness <code>/actuator/health/readiness</code></h4>
+<p>"Can I take traffic right now?" If it fails, Kubernetes <b>removes the pod from the load balancer</b> but leaves it running. Fine to include critical dependencies, cautiously. During graceful shutdown Boot flips it to <code>REFUSING_TRAFFIC</code>.</p></div>
+</div>
+<pre><code class="language-yaml"># Kubernetes Deployment snippet (see arch-kubernetes.html)
+livenessProbe:
+  httpGet: { path: /actuator/health/liveness, port: 8081 }
+  periodSeconds: 10
+  failureThreshold: 3
+readinessProbe:
+  httpGet: { path: /actuator/health/readiness, port: 8081 }
+  periodSeconds: 5
+startupProbe:
+  httpGet: { path: /actuator/health/liveness, port: 8081 }
+  failureThreshold: 30   # up to 30 x 10 s for slow starts
+  periodSeconds: 10</code></pre>
+<h3>Custom health indicator</h3>
+<pre><code class="language-java">// Boot 4: org.springframework.boot.health.contributor.*  (Boot 3: org.springframework.boot.actuate.health.*)
+@Component("paymentGateway")   // name in the JSON and in group includes
+class PaymentGatewayHealthIndicator implements HealthIndicator {
+    private final PaymentClient client;
+
+    PaymentGatewayHealthIndicator(PaymentClient client) { this.client = client; }
+
+    @Override
+    public Health health() {
+        try {
+            Duration rt = client.ping();                    // keep it fast, with its own timeout
+            return Health.up().withDetail("responseTimeMs", rt.toMillis()).build();
+        } catch (Exception e) {
+            return Health.down(e).build();
+        }
+    }
+}</code></pre>
+<div class="callout warn"><b class="t">Health checks can cause outages</b>Health endpoints are called often by many probes. A slow check (a full DB query, a remote call without a timeout) can exhaust threads. Keep checks cheap, add timeouts, and consider caching the result. For reactive apps implement <code>ReactiveHealthIndicator</code>.</div>
+
+<h2 id="boot4">OpenTelemetry in Spring Boot 4 <span class="lvl l3">Deep dive</span></h2>
+<p><b>OpenTelemetry</b> is a CNCF (Cloud Native Computing Foundation) project that defines APIs, SDKs, semantic conventions (standard attribute names like <code>http.request.method</code>) and the OTLP protocol. Spring Boot does not replace Micrometer with it; instead Micrometer <em>bridges</em> to it. Your code still uses the Observation API, and the data leaves the app as OTLP.</p>
+<pre class="mermaid">flowchart LR
+  C["Your code and Spring instrumentation"] --&gt; O["Micrometer Observation"]
+  O --&gt; MT["Micrometer Tracing"]
+  O --&gt; MM["Micrometer metrics"]
+  MT --&gt; BR["micrometer-tracing-bridge-otel"]
+  BR --&gt; SDK["OpenTelemetry SDK"]
+  MM --&gt; OR["micrometer-registry-otlp"]
+  SDK --&gt; OTLP["OTLP to Collector"]
+  OR --&gt; OTLP
+  LB["Logback + OpenTelemetryAppender"] --&gt; SDK
+</pre>
+<h3>Boot 4: spring-boot-starter-opentelemetry</h3>
+<p>Spring Boot 4.0 introduced <code>spring-boot-starter-opentelemetry</code> ("OpenTelemetry" on start.spring.io). It brings the OpenTelemetry API and SDK, <code>micrometer-tracing-bridge-otel</code> and <code>micrometer-registry-otlp</code>.</p>
+<pre><code class="language-xml">&lt;dependency&gt;
+  &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+  &lt;artifactId&gt;spring-boot-starter-opentelemetry&lt;/artifactId&gt;
+&lt;/dependency&gt;
+&lt;dependency&gt;
+  &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+  &lt;artifactId&gt;spring-boot-starter-actuator&lt;/artifactId&gt;
+&lt;/dependency&gt;</code></pre>
+<pre><code class="language-yaml">spring:
+  application:
+    name: order-service                       # becomes service.name
+management:
+  tracing:
+    sampling:
+      probability: 1.0
+  opentelemetry:
+    resource-attributes:
+      deployment.environment.name: prod
+    tracing:
+      export:
+        otlp:
+          endpoint: http://otel-collector:4318/v1/traces
+    logging:
+      export:
+        otlp:
+          endpoint: http://otel-collector:4318/v1/logs
+  otlp:
+    metrics:
+      export:
+        url: http://otel-collector:4318/v1/metrics
+        step: 30s</code></pre>
+<p>Log export over OTLP needs one more piece, because Boot configures the SDK but does not install a log appender: add <code>io.opentelemetry.instrumentation:opentelemetry-logback-appender-1.0</code> (alpha versioned), declare <code>OpenTelemetryAppender</code> in <code>logback-spring.xml</code>, and call <code>OpenTelemetryAppender.install(openTelemetry)</code> from a bean at startup. Many teams skip this and keep "JSON to stdout + node agent".</p>
+<p>In <b>Boot 3.x</b> the equivalent is <code>micrometer-tracing-bridge-otel</code> + <code>opentelemetry-exporter-otlp</code> by hand, with properties under <code>management.otlp.tracing.*</code> (e.g. <code>management.otlp.tracing.endpoint</code>; logs: <code>management.otlp.logging.endpoint</code>). Boot 4 moved these to <code>management.opentelemetry.tracing.export.otlp.*</code> and <code>management.opentelemetry.logging.export.otlp.*</code>; the metrics properties stay under <code>management.otlp.metrics.export.*</code>. Boot 4 also offers <code>spring-boot-starter-zipkin</code> for Brave + Zipkin.</p>
+<div class="callout"><b class="t">Environment variables still work</b><code>OTEL_SERVICE_NAME</code> and <code>OTEL_RESOURCE_ATTRIBUTES</code> are merged with Boot's resource attributes (the property wins). If you define your own <code>OpenTelemetry</code> bean, Boot's auto-configuration backs off entirely.</div>
+
+<h3>Java agent vs SDK vs starter</h3>
+<table>
+<tr><th>Option</th><th>How</th><th>Pros</th><th>Cons</th></tr>
+<tr><td><b>OTel Java agent</b></td><td><code>java -javaagent:opentelemetry-javaagent.jar -jar app.jar</code></td><td>Zero code; instruments 100+ libraries (JDBC, Kafka, gRPC, Redis clients); works for non-Spring apps too</td><td>Rewrites bytecode at startup: slower start, must match library versions, awkward with GraalVM native image and AOT (Ahead-Of-Time) caches, may clash with other agents; duplicates Spring's own observations unless you disable one</td></tr>
+<tr><td><b>Spring's starter</b> (Boot 4)</td><td><code>spring-boot-starter-opentelemetry</code></td><td>Uses Spring's built-in observations; normal Boot config; native-image friendly; no agent</td><td>Only what Spring/Micrometer instruments; a few pieces (log appender, semantic-convention renaming) are manual</td></tr>
+<tr><td>OTel's own Spring Boot starter</td><td><code>io.opentelemetry.instrumentation:opentelemetry-spring-boot-starter</code></td><td>OTel-native instrumentation without an agent</td><td>The OTel project recommends the agent first; pulls alpha artifacts; overlaps with Micrometer</td></tr>
+<tr><td>Plain SDK, manual</td><td><code>Tracer tracer = openTelemetry.getTracer("orders")</code></td><td>Full control</td><td>You write and maintain everything</td></tr>
+</table>
+<div class="callout ok"><b class="t">Rule of thumb</b>New Boot 4 service: Spring's starter. Legacy app you cannot change, or a polyglot platform team that wants one standard for every language: the agent. Either way, the Collector and back ends stay the same, because OTLP is the contract.</div>
+
+<h2 id="reactive">Tracing async and reactive code <span class="lvl l3">Deep dive</span></h2>
+<p>Trace context and MDC sit in <code>ThreadLocal</code>s, so they follow the thread, not the request. In thread pools and reactive pipelines (see <a href="webflux.html">WebFlux</a> and <a href="reactive-reactor.html">Reactor</a>) the work hops between threads, and the context falls off unless something carries it across. The <b>Context Propagation</b> library (<code>io.micrometer:context-propagation</code>) does this carrying.</p>
+<pre class="mermaid">sequenceDiagram
+  participant N as Netty event loop
+  participant R as Reactor Context
+  participant B as boundedElastic thread
+  N-&gt;&gt;R: request arrives, observation stored in Reactor Context
+  R-&gt;&gt;B: publishOn switches thread
+  Note over B: with context-propagation auto, ThreadLocals restored here
+  B-&gt;&gt;B: log.info shows traceId
+</pre>
+<pre><code class="language-yaml">spring:
+  reactor:
+    context-propagation: auto   # restore ThreadLocals (MDC, span) in every operator; default is "limited" (only tap/handle)</code></pre>
+<pre><code class="language-java">// Executors and @Async: copy context into the task
+@Bean
+ContextPropagatingTaskDecorator contextPropagatingTaskDecorator() {
+    return new ContextPropagatingTaskDecorator();
+}
+
+// Reactive: observe a whole pipeline (needs reactor-core-micrometer)
+Mono&lt;Order&gt; order = orderRepository.findById(id)
+        .flatMap(this::enrich)
+        .name("orders.find")
+        .tap(Micrometer.observation(observationRegistry));</code></pre>
+<ul>
+<li><b>Virtual threads</b> (<code>spring.threads.virtual.enabled=true</code>) are still ThreadLocal-based, so the same rules apply. <code>ScopedValue</code> (final in Java 25) is not yet what Micrometer uses for context.</li>
+<li><b>Messaging</b>: Kafka and RabbitMQ carry <code>traceparent</code> in message headers; enable observation on templates and listener containers. A consumer span links to the producer span, so the trace survives the queue (see <a href="kafka.html">Kafka</a>).</li>
+<li><b>Scheduled jobs</b> start a new trace each run (Boot instruments <code>@Scheduled</code> since 3.2).</li>
+</ul>
+
+<h2 id="jvm">JVM metrics to watch <span class="lvl l3">Deep dive</span></h2>
+<p>Boot registers JVM meters automatically. These are the ones that predict trouble; see <a href="java-jvm.html">JVM internals</a> and <a href="java-performance.html">Java performance</a> for the background.</p>
+<table>
+<tr><th>Concern</th><th>Metric (Prometheus name)</th><th>Watch for</th></tr>
+<tr><td>Heap</td><td><code>jvm_memory_used_bytes{area="heap"}</code>, <code>jvm_memory_max_bytes</code></td><td>Used after GC trending up (leak); high water mark near max</td></tr>
+<tr><td>GC (Garbage Collection) pauses</td><td><code>jvm_gc_pause_seconds_*</code> (Timer, tags <code>action</code>, <code>cause</code>)</td><td>p99 pause, rate of full GCs, <code>jvm_gc_overhead</code> (share of CPU time in GC)</td></tr>
+<tr><td>Allocation</td><td><code>jvm_gc_memory_allocated_bytes_total</code>, <code>jvm_gc_memory_promoted_bytes_total</code></td><td>Sudden jumps after a release</td></tr>
+<tr><td>Threads</td><td><code>jvm_threads_live_threads</code>, <code>jvm_threads_states_threads{state="blocked"}</code></td><td>Growing count, many BLOCKED = lock contention</td></tr>
+<tr><td>Pools</td><td><code>executor_active_threads</code>, <code>executor_queued_tasks</code>, <code>hikaricp_connections_pending</code>, <code>tomcat_threads_busy_threads</code></td><td>Saturation: queued and pending above zero for long</td></tr>
+<tr><td>CPU</td><td><code>process_cpu_usage</code>, <code>system_cpu_usage</code>, <code>system_load_average_1m</code></td><td>CPU throttling in containers (check cgroup metrics too)</td></tr>
+<tr><td>Classes and code cache</td><td><code>jvm_classes_loaded_classes</code>, <code>jvm_memory_used_bytes{id="CodeHeap ..."}</code></td><td>Class count climbing = classloader leak</td></tr>
+</table>
+<h3>Virtual thread pinning via JFR</h3>
+<p>A virtual thread is <b>pinned</b> when it cannot unmount from its carrier thread while blocked, so it holds a scarce carrier. Since <b>Java 24</b> (JEP 491) <code>synchronized</code> no longer pins, but blocking inside native code or certain class initialisers still does. JFR records the <code>jdk.VirtualThreadPinned</code> event (threshold 20 ms by default); there is no standard Micrometer meter for it yet, so record and inspect it.</p>
+<pre><code class="language-bash"># Record a JFR file in production-safe "default" profile
+java -XX:StartFlightRecording=filename=app.jfr,settings=default -jar app.jar
+# Or attach to a running process
+jcmd &lt;pid&gt; JFR.start duration=120s filename=app.jfr
+# Look for pinning and their stack traces
+jfr print --events jdk.VirtualThreadPinned app.jfr
+jfr summary app.jfr</code></pre>
+<p>For continuous use, JFR event streaming (<code>RecordingStream</code>, Java 14+) lets you turn events into Micrometer counters in-process. Continuous profilers (Pyroscope, Cloud Profiler, async-profiler) give flame graphs, the fourth pillar. More on virtual threads: <a href="sync-tools.html#virtual">sync tools</a>.</p>
+
+<h2 id="alerting">Alerting and dashboards in practice <span class="lvl l3">Deep dive</span></h2>
+<p>An alert is a promise that a human must act <em>now</em>. If people learn alerts are noise, they ignore the real one. The SRE book's rule: every page should be urgent, actionable and require intelligence; if a robot could fix it, automate it.</p>
+<div class="grid2">
+<div class="card"><h4>Good alerts</h4>
+<ul><li>On <b>symptoms</b> users feel: error-budget burn, latency SLO, checkout failures.</li>
+<li>With a <code>for:</code> duration or multi-window to avoid flapping.</li>
+<li>With a runbook link, dashboard link and owner.</li>
+<li>Two severities only: <b>page</b> (now) and <b>ticket</b> (this week).</li></ul></div>
+<div class="card"><h4>Bad alerts</h4>
+<ul><li>On <b>causes</b> that may not hurt anyone: "CPU at 85%", "one pod restarted".</li>
+<li>Fire on every blip, then resolve by themselves.</li>
+<li>Same incident triggers 40 alerts (no grouping in Alertmanager).</li>
+<li>"FYI" alerts sent to a pager.</li></ul></div>
+</div>
+<pre class="mermaid">flowchart LR
+  P["Prometheus rule evaluates"] --&gt;|"firing"| A["Alertmanager: group, dedupe, silence, route"]
+  A --&gt;|"severity page"| PD["PagerDuty or Opsgenie"]
+  A --&gt;|"severity ticket"| SL["Slack channel or ticket"]
+  PD --&gt; H["On-call opens runbook and dashboard"]
+</pre>
+<h3>Dashboard layout</h3>
+<ol>
+<li><b>Top row</b>: SLO status and remaining error budget. One glance tells you if users are fine.</li>
+<li><b>RED row</b>: request rate, error ratio, p50/p95/p99 latency per endpoint.</li>
+<li><b>Saturation row</b>: Tomcat threads, Hikari pending, executor queues, Kafka consumer lag.</li>
+<li><b>JVM row</b>: heap after GC, GC pause p99, CPU, threads.</li>
+<li><b>Dependencies</b>: outbound call latency and errors (<code>http.client.requests</code>), circuit breaker state (see <a href="resilience.html">Resilience</a>).</li>
+</ol>
+<p>Use a template variable for <code>application</code> and <code>instance</code>, mark deployments as annotations, and enable <b>exemplars</b> (a trace ID attached to a histogram bucket) so a latency spike links straight to an example trace. Keep dashboards in Git as code (Grafana provisioning or Terraform).</p>
+<div class="callout bad"><b class="t">Observability anti-patterns</b>Logging every request body at INFO. Metrics tagged by user ID. 100% trace sampling on a high-traffic service without a budget. Dashboards with 60 panels nobody reads. Actuator <code>env</code> and <code>heapdump</code> exposed on the public port.</div>
+
+<h2 id="interview">Interview questions <span class="lvl l3">Deep dive</span></h2>
+<details class="qa"><summary><span class="qn">Q1</span>What is the difference between monitoring and observability?</summary><div class="ans"><p>Monitoring watches predefined signals and thresholds (known unknowns). Observability is the property that you can ask new questions about the system's internal state from its outputs (unknown unknowns), which needs rich, correlated, high-dimension data: structured logs, tagged metrics and traces linked by trace ID.</p></div></details>
+<details class="qa"><summary><span class="qn">Q2</span>Counter vs Gauge vs Timer: when do you use each?</summary><div class="ans"><p>Counter for things that only increase (requests, errors); query with <code>rate()</code>. Gauge for a current value that goes up and down (queue size, pool usage), sampled at read time. Timer for the count and duration of events (latency), optionally with histogram buckets. DistributionSummary is a Timer for non-time values such as bytes.</p></div></details>
+<details class="qa"><summary><span class="qn">Q3</span>What is cardinality and why does it matter?</summary><div class="ans"><p>The number of unique tag-value combinations of a metric; each is a stored time series. Unbounded tags (user ID, raw URL) multiply series until the metrics back end runs out of memory and queries slow down. Keep tags bounded, use URI templates, and put high-cardinality data in traces (high-cardinality key-values in the Observation API) or logs.</p></div></details>
+<details class="qa"><summary><span class="qn">Q4</span>Why prefer histograms over client-side percentiles?</summary><div class="ans"><p>Client-side percentiles are computed per instance and cannot be combined across instances. Histogram buckets are counters, so they can be summed across pods and the server computes a global percentile with <code>histogram_quantile</code>. The trade-off is approximation by bucket boundaries and more series.</p></div></details>
+<details class="qa"><summary><span class="qn">Q5</span>Explain RED, USE and the four golden signals.</summary><div class="ans"><p>RED (Rate, Errors, Duration) for request-driven services. USE (Utilization, Saturation, Errors) for resources like CPU, pools and disks. Google's golden signals (Latency, Traffic, Errors, Saturation) combine both for user-facing systems.</p></div></details>
+<details class="qa"><summary><span class="qn">Q6</span>SLI, SLO, SLA, error budget: define and give an example.</summary><div class="ans"><p>SLI: measured ratio of good events (non-5xx under 300 ms). SLO: the target (99.9% over 30 days). SLA: the contract with consequences (99.5% or credits). Error budget: 1 - SLO, here 0.1% or about 43 minutes per 30 days. When it is spent, prioritise reliability over features. Alert on burn rate with multiple windows.</p></div></details>
+<details class="qa"><summary><span class="qn">Q7</span>How does a trace survive a call from service A to service B?</summary><div class="ans"><p>A's instrumented HTTP client injects the current context into the <code>traceparent</code> header (version, 16-byte trace ID, 8-byte parent span ID, flags). B's server instrumentation extracts it and starts a child span with the same trace ID. For messaging the header goes into message headers. It breaks if a client is not instrumented (e.g. created with <code>new</code> instead of the injected builder) or context is lost on a thread hop.</p></div></details>
+<details class="qa"><summary><span class="qn">Q8</span>Head vs tail sampling?</summary><div class="ans"><p>Head sampling decides at the root span (Boot default 10% via <code>management.tracing.sampling.probability</code>) and propagates the decision; cheap but blind to whether the request will fail. Tail sampling decides in the Collector after the trace completes, so it can keep all errors and slow traces; it costs Collector memory and needs all spans of a trace to reach the same Collector instance.</p></div></details>
+<details class="qa"><summary><span class="qn">Q9</span>What does the Micrometer Observation API give you over a Timer?</summary><div class="ans"><p>One instrumentation point that handlers turn into a timer, a long task timer, a span, and anything custom. It separates low-cardinality key-values (metrics and spans) from high-cardinality ones (spans only), and supports predicates, filters and conventions for global control. Spring itself instruments HTTP, JDBC, messaging and security this way.</p></div></details>
+<details class="qa"><summary><span class="qn">Q10</span>OpenTelemetry Java agent or Spring's OpenTelemetry starter?</summary><div class="ans"><p>The agent needs no code and instruments many libraries but rewrites bytecode, slows startup, must match library versions and is awkward with native images. Spring Boot 4's <code>spring-boot-starter-opentelemetry</code> uses Spring's own observations, exports via OTLP through the Micrometer bridge and OTLP registry, and is configured like any Boot feature. Both send OTLP, so the back end does not care.</p></div></details>
+<details class="qa"><summary><span class="qn">Q11</span>Liveness vs readiness probe: what should each check?</summary><div class="ans"><p>Liveness: only whether the app itself is irrecoverably broken; failure means restart, so never include the database. Readiness: whether it can serve traffic now; failure removes it from the load balancer, so it may include critical dependencies. Boot exposes both as health groups at <code>/actuator/health/liveness</code> and <code>/readiness</code>.</p></div></details>
+<details class="qa"><summary><span class="qn">Q12</span>Trace IDs disappear from logs inside @Async methods and Reactor chains. Why and how do you fix it?</summary><div class="ans"><p>MDC and the current span are ThreadLocals and do not move with the work to another thread. Register a <code>ContextPropagatingTaskDecorator</code> for executors, set <code>spring.reactor.context-propagation=auto</code> for Reactor, and use Spring's injected client builders. The Context Propagation library captures and restores the values.</p></div></details>
+<details class="qa"><summary><span class="qn">Q13</span>Which JVM metrics do you watch and how do you find virtual thread pinning?</summary><div class="ans"><p>Heap used after GC, GC pause p99 and overhead, allocation rate, live and blocked threads, pool saturation (Tomcat busy threads, Hikari pending, executor queue), CPU and throttling. For pinning, record JFR and inspect <code>jdk.VirtualThreadPinned</code> events with <code>jfr print</code>; since Java 24 <code>synchronized</code> no longer pins, native frames still can.</p></div></details>
+<details class="qa"><summary><span class="qn">Q14</span>What makes a good alert?</summary><div class="ans"><p>It fires on a user-visible symptom (SLO burn), is actionable and urgent, has a runbook and owner, avoids flapping with windows or <code>for:</code>, and is grouped and routed by severity in Alertmanager. Cause-based signals (CPU, restarts) go on dashboards or tickets, not pagers.</p></div></details>
+
+<h2 id="sources">Sources and further reading</h2>
+<ul class="sources">
+<li><a href="https://docs.spring.io/spring-boot/4.0/reference/actuator/observability.html">Spring Boot 4.0 reference: Observability</a></li>
+<li><a href="https://docs.spring.io/spring-boot/reference/actuator/tracing.html">Spring Boot reference: Tracing</a></li>
+<li><a href="https://docs.spring.io/spring-boot/reference/actuator/endpoints.html">Spring Boot reference: Actuator endpoints and health</a></li>
+<li><a href="https://docs.spring.io/spring-boot/reference/features/logging.html">Spring Boot reference: Logging (structured logging)</a></li>
+<li><a href="https://spring.io/blog/2025/11/18/opentelemetry-with-spring-boot/">spring.io blog: OpenTelemetry with Spring Boot (Nov 2025)</a></li>
+<li><a href="https://docs.micrometer.io/micrometer/reference/concepts.html">Micrometer: concepts (meters, tags, histograms)</a></li>
+<li><a href="https://docs.micrometer.io/micrometer/reference/observation.html">Micrometer: Observation API</a></li>
+<li><a href="https://docs.micrometer.io/tracing/reference/">Micrometer Tracing reference</a></li>
+<li><a href="https://opentelemetry.io/docs/zero-code/java/agent/">OpenTelemetry: Java agent</a></li>
+<li><a href="https://opentelemetry.io/docs/collector/">OpenTelemetry Collector</a></li>
+<li><a href="https://www.w3.org/TR/trace-context/">W3C Trace Context</a></li>
+<li><a href="https://prometheus.io/docs/prometheus/latest/querying/basics/">Prometheus: querying basics</a></li>
+<li><a href="https://prometheus.io/docs/practices/histograms/">Prometheus: histograms and summaries</a></li>
+<li><a href="https://sre.google/sre-book/monitoring-distributed-systems/">Google SRE book: Monitoring distributed systems</a></li>
+<li><a href="https://sre.google/workbook/alerting-on-slos/">Google SRE workbook: Alerting on SLOs</a></li>
+<li><a href="https://openjdk.org/jeps/491">JEP 491: Synchronize virtual threads without pinning</a></li>
+<li><a href="https://www.baeldung.com/spring-boot-3-observability">Baeldung: Observability with Spring Boot 3</a></li>
+<li><a href="https://www.baeldung.com/micrometer">Baeldung: Quick guide to Micrometer</a></li>
+</ul>
+</main>
+</body>
+</html>

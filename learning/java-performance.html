@@ -1,0 +1,382 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Performance in Java</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/dockerfile.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"></script>
+<script src="assets/site.js"></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs></svg>
+<main>
+<h1>Performance in Java</h1>
+<p class="lead">How to make a Java service faster without guessing: measure with JMH (Java Microbenchmark Harness) and profilers, know the usual costs (allocation, boxing, collections), tune the GC (garbage collector) and container settings, speed up startup, and avoid the classic anti-patterns.</p>
+<div class="tldr"><b>In 30 seconds</b><ul>
+<li><b>Measure first.</b> Use a profiler (JFR (JDK Flight Recorder), async-profiler) on real load to find the hot spot; use JMH only to compare two small implementations.</li>
+<li>Most backend time goes to I/O: database queries, HTTP calls, serialization. Fix N+1 queries before you micro-optimise a loop.</li>
+<li>In code: pick the right collection, avoid boxing in hot loops, size collections up front, don't build strings with <code>+</code> in loops.</li>
+<li>In containers: set <code>-XX:MaxRAMPercentage=75</code>, keep G1 unless logs say otherwise, try ZGC for tight latency.</li>
+<li>Startup: CDS, the Java 24–25 AOT cache, or GraalVM native image. Throughput for blocking I/O: virtual threads.</li>
+</ul></div>
+
+<h2 id="measure">Measure first <span class="lvl l1">Basics</span></h2>
+<p>Optimising without measuring is like a doctor operating without an X-ray: you will cut in the wrong place. The JIT (Just-In-Time compiler) rewrites your code at runtime, so intuition about "what is slow" in Java is wrong surprisingly often.</p>
+<pre class="mermaid">flowchart LR
+  A["Define the goal: p99 under 200 ms at 500 rps"] --> B["Load test (Gatling, k6, JMeter)"]
+  B --> C["Observe: metrics, GC logs, traces"]
+  C --> D["Profile the hot spot (JFR, async-profiler)"]
+  D --> E["Change ONE thing"]
+  E --> F["Re-measure, compare"]
+  F -->|"goal not met"| C
+</pre>
+<ul>
+<li><b>Latency</b>: time per request. Look at percentiles (p50, p95, p99), never only the average.</li>
+<li><b>Throughput</b>: requests (or items) per second.</li>
+<li><b>Footprint</b>: memory and CPU used. In the cloud this is money.</li>
+<li>Know which one you are optimising; they trade against each other (ZGC lowers latency, costs some throughput).</li>
+</ul>
+<div class="callout"><b class="t">Where time really goes</b>In a typical Spring service, 80–95 % of request time is waiting: on the database, other services, locks or the network. Traces (see <a href="observability.html">observability</a>) show this in minutes. CPU profiling matters when CPU is actually high.</div>
+
+<h2 id="jmh">Microbenchmarks with JMH <span class="lvl l1">Basics</span></h2>
+<p>A naive benchmark (<code>System.nanoTime()</code> around a loop) measures the wrong thing: the code is still interpreted, or the JIT deletes it because the result is never used. JMH, written by the OpenJDK team, handles warmup, forks, dead-code elimination and statistics for you.</p>
+<pre><code class="language-bash">mvn archetype:generate -DarchetypeGroupId=org.openjdk.jmh \
+    -DarchetypeArtifactId=jmh-java-benchmark-archetype -DgroupId=demo -DartifactId=bench
+cd bench &amp;&amp; mvn package &amp;&amp; java -jar target/benchmarks.jar</code></pre>
+<pre><code class="language-java">@State(Scope.Thread)
+@BenchmarkMode(Mode.AverageTime)
+@OutputTimeUnit(TimeUnit.NANOSECONDS)
+@Warmup(iterations = 5, time = 1)
+@Measurement(iterations = 5, time = 1)
+@Fork(2)                                    // fresh JVMs: avoids profile pollution between benchmarks
+public class ConcatBenchmark {
+
+    @Param({"10", "1000"})
+    int n;
+
+    @Benchmark
+    public String plusInLoop() {
+        String s = "";
+        for (int i = 0; i &lt; n; i++) s += i;    // new String every iteration: O(n^2) copying
+        return s;                             // return value = JMH consumes it, no dead-code removal
+    }
+
+    @Benchmark
+    public String builder() {
+        var sb = new StringBuilder();
+        for (int i = 0; i &lt; n; i++) sb.append(i);
+        return sb.toString();
+    }
+
+    @Benchmark
+    public void sumBoxed(Blackhole bh) {      // Blackhole for results you don't return
+        Long sum = 0L;
+        for (int i = 0; i &lt; n; i++) sum += i;
+        bh.consume(sum);
+    }
+}</code></pre>
+<pre><code class="language-bash">Benchmark                     (n)  Mode  Cnt       Score      Error  Units
+ConcatBenchmark.builder        10  avgt   10      45.1 ±     1.2  ns/op
+ConcatBenchmark.builder      1000  avgt   10    6012.4 ±   110.9  ns/op
+ConcatBenchmark.plusInLoop     10  avgt   10      98.7 ±     3.0  ns/op
+ConcatBenchmark.plusInLoop   1000  avgt   10  412870.3 ±  9550.1  ns/op</code></pre>
+<p>(Illustrative numbers; run it yourself.) Look at the <code>Error</code> column: if the error bars of two results overlap, there is no proven difference. Add <code>-prof gc</code> to see bytes allocated per operation, often the more useful number.</p>
+<div class="callout warn"><b class="t">Microbenchmark traps</b>Constant inputs get folded by the JIT (use <code>@State</code> fields, not literals); unused results are removed (return or <code>Blackhole</code>); one fork hides variance; a laptop on battery throttles. And a 30 % faster method that is 0.1 % of request time changes nothing.</div>
+
+<h2 id="profiling">Profiling: JFR, JMC, async-profiler <span class="lvl l1">Basics</span></h2>
+<p>A profiler is a security camera for the JVM: it samples what every thread is doing many times a second, so you see where time and memory actually go.</p>
+<table>
+<tr><th>Tool</th><th>What</th><th>Overhead</th><th>Use when</th></tr>
+<tr><td><b>JFR</b> (JDK Flight Recorder)</td><td>Built into the JVM: CPU samples, allocations, GC, locks, I/O, thread parks, exceptions</td><td>~1 % (default settings)</td><td>Always-on in production, first tool to reach for</td></tr>
+<tr><td><b>JMC</b> (JDK Mission Control)</td><td>Desktop GUI that opens <code>.jfr</code> files, with automated analysis</td><td>none (offline)</td><td>Reading JFR recordings</td></tr>
+<tr><td><b>async-profiler</b></td><td>Low-overhead sampling profiler for Linux/macOS, flame graphs, CPU / allocation / lock / wall-clock modes, sees native and kernel frames</td><td>low</td><td>Precise CPU flame graphs, "why is it slow" during an incident</td></tr>
+<tr><td>VisualVM, IntelliJ profiler</td><td>GUI profilers (IntelliJ's uses async-profiler + JFR)</td><td>varies</td><td>Local development</td></tr>
+</table>
+<pre><code class="language-bash"># JFR: start with the app, keep the last hour in a ring buffer
+java -XX:StartFlightRecording=maxage=1h,settings=profile,filename=/dumps/app.jfr -jar app.jar
+# or attach to a running JVM
+jcmd &lt;pid&gt; JFR.start duration=60s filename=/tmp/rec.jfr settings=profile
+jcmd &lt;pid&gt; JFR.dump filename=/tmp/now.jfr
+# quick text views without a GUI (jfr view, Java 21+)
+jfr view hot-methods /tmp/rec.jfr
+jfr view gc-pauses /tmp/rec.jfr
+jfr print --events jdk.ExecutionSample /tmp/rec.jfr | head
+
+# async-profiler (v3 command is asprof): 30 s CPU flame graph
+asprof -d 30 -e cpu -f /tmp/cpu.html &lt;pid&gt;
+asprof -d 30 -e alloc -f /tmp/alloc.html &lt;pid&gt;    # who allocates
+asprof -d 30 -e wall -f /tmp/wall.html &lt;pid&gt;      # includes waiting threads: good for I/O-bound apps</code></pre>
+<h3>Reading a flame graph</h3>
+<figure>
+<svg viewBox="0 0 760 190" role="img" aria-label="Example flame graph with a wide JSON serialization frame">
+  <g font-size="12">
+  <rect class="box" x="10" y="150" width="740" height="26"/><text x="380" y="168" text-anchor="middle">Thread.run</text>
+  <rect class="box" x="10" y="122" width="740" height="26"/><text x="380" y="140" text-anchor="middle">DispatcherServlet.doDispatch</text>
+  <rect class="box2" x="10" y="94" width="300" height="26"/><text x="160" y="112" text-anchor="middle">OrderController.list</text>
+  <rect class="box4" x="314" y="94" width="436" height="26"/><text x="532" y="112" text-anchor="middle">Jackson writeValue (wide = hot)</text>
+  <rect class="box2" x="10" y="66" width="200" height="26"/><text x="110" y="84" text-anchor="middle">Repository.findAll</text>
+  <rect class="box2" x="214" y="66" width="96" height="26"/><text x="262" y="84" text-anchor="middle">map DTO</text>
+  <rect class="box4" x="314" y="66" width="300" height="26"/><text x="464" y="84" text-anchor="middle">BeanSerializer...</text>
+  <rect class="box3" x="314" y="38" width="200" height="26"/><text x="414" y="56" text-anchor="middle">BigDecimal.toString</text>
+  </g>
+  <text x="10" y="22" font-size="13" class="muted">x-axis = share of samples (not time order), y-axis = call stack depth. Look for wide plateaus.</text>
+</svg>
+<figcaption>Each box is a method; its width is how often it was on the CPU. Here JSON serialization of a big list dominates: the fix is paging, not a faster loop.</figcaption>
+</figure>
+<p>Memory leaks: take a heap dump (<code>jcmd &lt;pid&gt; GC.heap_dump /tmp/h.hprof</code>) and open it in Eclipse MAT (Memory Analyzer Tool); the "dominator tree" shows what keeps the most memory alive. JFR's "Old Object Sample" event points to leak candidates without a full dump.</p>
+
+<h2 id="costs">Common costs: allocation, boxing, strings <span class="lvl l2">How it works</span></h2>
+<p>Allocation in Java is cheap (a pointer bump in a TLAB (Thread-Local Allocation Buffer), see <a href="java-jvm.html#safepoints">JVM internals</a>), but every allocated byte must later be scanned or copied by the GC. High allocation rates mean more frequent young GCs and more CPU.</p>
+<div class="grid2">
+<div class="card"><h4>Boxing in a hot loop</h4><pre><code class="language-java">Map&lt;Long, Long&gt; counts = new HashMap&lt;&gt;();
+for (long id : ids)
+  counts.merge(id, 1L, Long::sum);   // Long objects
+List&lt;Integer&gt; nums = ...;            // 16 B per Integer + 4 B ref
+int sum = nums.stream().reduce(0, Integer::sum);</code></pre></div>
+<div class="card"><h4>Primitives</h4><pre><code class="language-java">long[] arr = ...;                    // 8 B per element, contiguous
+int sum = nums.stream().mapToInt(Integer::intValue).sum();
+// for huge primitive maps: fastutil / Eclipse
+// Collections (Long2LongOpenHashMap)</code></pre></div>
+</div>
+<h3>Strings</h3>
+<ul>
+<li><code>a + b + c</code> in one expression is fine: since Java 9 (JEP 280) it compiles to an optimised <code>invokedynamic</code> call. <code>+=</code> in a loop is O(n²): use <code>StringBuilder</code> or <code>String.join</code> / <code>Collectors.joining</code>.</li>
+<li>Compact strings (Java 9, JEP 254): Latin-1 strings use 1 byte per char instead of 2.</li>
+<li><code>String.format</code> is slow (parses the pattern each time); fine for messages, not hot paths.</li>
+<li>Logging: <code>log.debug("order {}", id)</code>, never <code>log.debug("order " + id)</code>: the second builds the string even when debug is off. For expensive arguments: <code>log.atDebug().addArgument(() -&gt; expensive()).log(...)</code> (SLF4J 2).</li>
+<li><code>Pattern.compile</code> once into a <code>static final</code>; <code>String.matches</code>/<code>replaceAll</code> compile the regex every call.</li>
+</ul>
+<h3>Exceptions</h3>
+<p>Creating an exception fills in the stack trace, which is expensive with deep Spring call stacks. Don't use exceptions for normal control flow (e.g. "not found" in a loop of 10 000 lookups); return <code>Optional</code> or a result type instead.</p>
+
+<h2 id="collections">Choosing collections: Big-O table <span class="lvl l2">How it works</span></h2>
+<p>Big-O notation describes how the cost grows with the number of elements n: O(1) stays flat, O(log n) grows slowly, O(n) grows linearly.</p>
+<table>
+<tr><th>Collection</th><th>get / contains</th><th>add</th><th>remove</th><th>Notes</th></tr>
+<tr><td><code>ArrayList</code></td><td>get(i) O(1), contains O(n)</td><td>O(1) amortised at end</td><td>O(n) (shifts)</td><td>Default list. Contiguous, CPU-cache friendly.</td></tr>
+<tr><td><code>LinkedList</code></td><td>O(n)</td><td>O(1) at ends</td><td>O(1) with iterator</td><td>Almost never faster than ArrayList/ArrayDeque in practice.</td></tr>
+<tr><td><code>ArrayDeque</code></td><td>no index; contains O(n)</td><td>O(1) both ends</td><td>O(1) both ends</td><td>Use for stacks and queues (not <code>Stack</code>).</td></tr>
+<tr><td><code>HashMap</code> / <code>HashSet</code></td><td>O(1) average</td><td>O(1) average</td><td>O(1)</td><td>No order. Worst case O(log n) per bucket thanks to treeification.</td></tr>
+<tr><td><code>LinkedHashMap</code></td><td>O(1)</td><td>O(1)</td><td>O(1)</td><td>Insertion/access order; LRU via <code>removeEldestEntry</code>.</td></tr>
+<tr><td><code>TreeMap</code> / <code>TreeSet</code></td><td>O(log n)</td><td>O(log n)</td><td>O(log n)</td><td>Sorted, range queries (<code>subMap</code>, <code>ceilingKey</code>).</td></tr>
+<tr><td><code>EnumMap</code> / <code>EnumSet</code></td><td>O(1)</td><td>O(1)</td><td>O(1)</td><td>Array / bit set: fastest for enum keys.</td></tr>
+<tr><td><code>PriorityQueue</code></td><td>peek O(1)</td><td>O(log n)</td><td>poll O(log n)</td><td>Top-k, schedulers.</td></tr>
+<tr><td><code>ConcurrentHashMap</code></td><td>O(1)</td><td>O(1)</td><td>O(1)</td><td>Thread-safe; see <a href="producer-consumer.html">concurrent collections</a>.</td></tr>
+</table>
+<pre><code class="language-java">// list.contains inside a loop = O(n*m). Convert once:
+Set&lt;String&gt; allowed = new HashSet&lt;&gt;(allowedList);
+List&lt;Order&gt; ok = orders.stream().filter(o -&gt; allowed.contains(o.sku())).toList();
+
+// pre-size when you know the size (avoids repeated resizing and copying)
+var list = new ArrayList&lt;Order&gt;(rows.size());
+var map  = HashMap.&lt;String, Order&gt;newHashMap(rows.size());   // Java 19: accounts for load factor</code></pre>
+
+<h2 id="hashmap">HashMap internals and resizing <span class="lvl l2">How it works</span></h2>
+<p>A HashMap is a row of numbered drawers (buckets). The key's hash code picks the drawer; inside, entries are a short linked list, or a small red-black tree if the drawer gets crowded.</p>
+<figure>
+<svg viewBox="0 0 760 210" role="img" aria-label="HashMap bucket array with linked list and tree bins">
+  <g font-size="12">
+  <text x="10" y="20" font-weight="700">table (capacity 16, power of two)</text>
+  <rect class="box" x="10" y="32" width="44" height="30"/><text x="32" y="52" text-anchor="middle">0</text>
+  <rect class="box2" x="54" y="32" width="44" height="30"/><text x="76" y="52" text-anchor="middle">1</text>
+  <rect class="box" x="98" y="32" width="44" height="30"/><text x="120" y="52" text-anchor="middle">2</text>
+  <rect class="box2" x="142" y="32" width="44" height="30"/><text x="164" y="52" text-anchor="middle">3</text>
+  <rect class="box" x="186" y="32" width="44" height="30"/><text x="208" y="52" text-anchor="middle">…</text>
+  <rect class="box4" x="230" y="32" width="44" height="30"/><text x="252" y="52" text-anchor="middle">9</text>
+  <rect class="box" x="274" y="32" width="44" height="30"/><text x="296" y="52" text-anchor="middle">15</text>
+  <rect class="box3" x="40" y="90" width="72" height="28" rx="4"/><text x="76" y="108" text-anchor="middle">"ann"=1</text>
+  <rect class="box3" x="40" y="132" width="72" height="28" rx="4"/><text x="76" y="150" text-anchor="middle">"zed"=7</text>
+  <path class="line" d="M76,62 L76,88" marker-end="url(#ah)"/><path class="line" d="M76,118 L76,130" marker-end="url(#ah)"/>
+  <rect class="box3" x="128" y="90" width="72" height="28" rx="4"/><text x="164" y="108" text-anchor="middle">"bob"=2</text>
+  <path class="line" d="M164,62 L164,88" marker-end="url(#ah)"/>
+  <rect class="box4" x="226" y="90" width="52" height="24" rx="4"/><text x="252" y="106" text-anchor="middle">root</text>
+  <rect class="box4" x="196" y="140" width="52" height="24" rx="4"/><rect class="box4" x="256" y="140" width="52" height="24" rx="4"/>
+  <path class="line" d="M252,62 L252,88" marker-end="url(#ah)"/><path class="line" d="M240,114 L224,138"/><path class="line" d="M264,114 L280,138"/>
+  <text x="200" y="186" class="muted">tree bin (8+ entries)</text>
+  </g>
+  <g font-size="13">
+  <text x="360" y="50">index = (h ^ (h &gt;&gt;&gt; 16)) &amp; (capacity - 1)</text>
+  <text x="360" y="80">load factor 0.75: resize when size &gt; 12 of 16</text>
+  <text x="360" y="110">resize doubles the table, re-places every entry: O(n)</text>
+  <text x="360" y="140">bucket with 8+ entries (and table 64+) becomes a tree</text>
+  <text x="360" y="170">tree shrinks back to a list at 6 entries</text>
+  </g>
+</svg>
+</figure>
+<ul>
+<li><code>get(k)</code>: compute <code>hashCode()</code>, spread the high bits, pick the bucket, then compare with <code>equals</code>. A bad <code>hashCode</code> (e.g. always 42) puts everything in one bucket: O(n) lists or O(log n) trees.</li>
+<li><b>Resizing</b> doubles capacity and moves entries. Inserting 1 M entries into a default map resizes ~16 times. Pre-size with <code>HashMap.newHashMap(n)</code> (Java 19). Note: <code>new HashMap&lt;&gt;(n)</code> sets <i>capacity</i> n, so it still resizes at 0.75 n.</li>
+<li>Treeification (Java 8) protects against hash-flooding attacks with many colliding keys; tree bins work best if keys are <code>Comparable</code>.</li>
+<li><code>HashMap</code> is not thread-safe; concurrent writes can lose entries. Use <code>ConcurrentHashMap</code>.</li>
+</ul>
+
+<h2 id="gc-tuning">GC tuning basics and choosing a collector <span class="lvl l2">How it works</span></h2>
+<p>GC tuning is mostly about giving the collector enough room and picking the right one; the hundreds of other flags are rarely needed. How the collectors work is on <a href="java-jvm.html#collectors">the JVM page</a>.</p>
+<ol>
+<li><b>Turn on GC logs</b> (<code>-Xlog:gc*:file=gc.log</code>) and look at pause times, frequency, and heap after GC.</li>
+<li><b>Size the heap</b>: live data after a full/mixed GC × 3–4 is a good starting heap. Too small = frequent GCs; too big wastes memory (and for Parallel/Serial, longer pauses).</li>
+<li><b>Reduce allocation</b> (profile with <code>asprof -e alloc</code> or JFR) before touching GC flags. Less garbage beats any tuning.</li>
+<li><b>Switch collector</b> only if the goal is not met: ZGC for latency, Parallel for batch throughput.</li>
+<li>Only then: <code>-XX:MaxGCPauseMillis</code> (G1 target, default 200), <code>-XX:G1HeapRegionSize</code> (many humongous allocations), <code>-XX:SoftMaxHeapSize</code> (ZGC).</li>
+</ol>
+<table>
+<tr><th>Symptom in GC log</th><th>Likely cause</th><th>Try</th></tr>
+<tr><td>Frequent young GCs, short pauses</td><td>High allocation rate</td><td>Profile allocations; bigger young gen (G1 adapts automatically)</td></tr>
+<tr><td><code>Pause Full</code> in G1</td><td>Heap too small or leak; concurrent marking too late</td><td>More heap; check heap-after-GC trend; heap dump</td></tr>
+<tr><td>Heap after GC keeps growing</td><td>Memory leak (cache without limit, static map, ThreadLocal)</td><td>Heap dump + MAT dominator tree</td></tr>
+<tr><td>Many <code>Humongous Allocation</code></td><td>Large arrays (big JSON bodies, byte buffers)</td><td>Stream instead of buffer; larger region size</td></tr>
+<tr><td>ZGC "Allocation Stall"</td><td>ZGC can't keep up</td><td>More heap headroom or more CPU</td></tr>
+</table>
+<div class="callout bad"><b class="t">Cargo-cult flags</b>Copying 30 flags from a 2014 blog post (CMS options, <code>-XX:+AggressiveOpts</code>, <code>NewRatio</code> with G1) usually makes things worse or fails to start on modern JDKs. Start with defaults + heap size + logs.</div>
+
+<h2 id="containers">Container awareness <span class="lvl l2">How it works</span></h2>
+<p>Since Java 10 (and 8u191) the JVM reads cgroup limits, so it sees the container's memory and CPU, not the host's. But the defaults are conservative.</p>
+<table>
+<tr><th>Setting</th><th>Default</th><th>Recommended</th></tr>
+<tr><td>Max heap</td><td><code>MaxRAMPercentage=25</code> (25 % of the limit)</td><td><code>-XX:MaxRAMPercentage=75</code> (leave ~25 % for metaspace, threads, buffers)</td></tr>
+<tr><td>Initial heap</td><td><code>InitialRAMPercentage=1.5625</code></td><td>Equal to max for steady services (<code>-XX:InitialRAMPercentage=75</code>) to avoid resize pauses</td></tr>
+<tr><td>CPUs</td><td>From CPU limit (rounded up)</td><td>Override with <code>-XX:ActiveProcessorCount=N</code> if limits are fractional or absent</td></tr>
+<tr><td>GC choice</td><td>Serial if &lt; 2 CPUs or &lt; 1792 MB</td><td>Give at least 2 CPUs, or set <code>-XX:+UseG1GC</code> explicitly</td></tr>
+</table>
+<pre><code class="language-yaml"># Kubernetes container spec
+resources:
+  requests: { cpu: "1", memory: "1Gi" }
+  limits:   { memory: "1Gi" }          # memory limit = request avoids surprises
+env:
+  - name: JAVA_TOOL_OPTIONS
+    value: "-XX:MaxRAMPercentage=75 -XX:+UseG1GC -XX:+ExitOnOutOfMemoryError"</code></pre>
+<p>The CPU count drives the number of GC threads, JIT compiler threads and the size of <code>ForkJoinPool.commonPool()</code>. A pod limited to 0.5 CPU sees 1 CPU: Serial GC, a 1-thread common pool, and slow warmup because the JIT competes with requests. See <a href="arch-kubernetes.html">Kubernetes</a> and <a href="devops-docker.html">Docker</a>.</p>
+
+<h2 id="startup">Startup: CDS, AOT cache, native image <span class="lvl l3">Deep dive</span></h2>
+<p>Startup matters for autoscaling, scale-to-zero (Cloud Run, see <a href="gcp.html">GCP</a>), CLIs and tests. A typical Spring Boot service starts in 2–8 s; most of that is class loading and Spring context creation.</p>
+<table>
+<tr><th>Technique</th><th>Since</th><th>Gain (rough)</th><th>Cost</th></tr>
+<tr><td>Lazy init, fewer auto-configs, <code>spring.main.lazy-initialization</code></td><td>Boot 2.2</td><td>10–30 %</td><td>Errors appear on first request instead of startup</td></tr>
+<tr><td>AppCDS (Class Data Sharing)</td><td>Java 10/13</td><td>20–40 %</td><td>Training run, same JDK + classpath</td></tr>
+<tr><td>AOT cache (Project Leyden, JEP 483/514/515)</td><td>Java 24/25</td><td>~40 %+ start, faster warmup</td><td>Training run in the build</td></tr>
+<tr><td>Spring AOT on the JVM (<code>spring.aot.enabled</code>)</td><td>Boot 3</td><td>small–medium</td><td>Build step, fixed bean conditions</td></tr>
+<tr><td>GraalVM native image</td><td>Boot 3</td><td>start in ~50–100 ms, lower RSS</td><td>Long builds, reflection hints, lower peak throughput (without PGO), different debugging</td></tr>
+</table>
+<pre><code class="language-dockerfile"># Java 25: build an AOT cache during the image build.
+# Train on the SAME base image you run on: the cache only works with the identical JDK build.
+FROM eclipse-temurin:25-jre
+WORKDIR /app
+COPY target/app.jar app.jar
+RUN java -Djarmode=tools -jar app.jar extract --destination out &amp;&amp; rm app.jar
+WORKDIR /app/out
+# training run: Spring starts the context and exits
+RUN java -XX:AOTCacheOutput=app.aot -Dspring.context.exit=onRefresh -jar app.jar
+ENTRYPOINT ["java", "-XX:AOTCache=app.aot", "-jar", "app.jar"]</code></pre>
+<p>A training run that only starts the context captures startup; a run with representative traffic also captures method profiles (JEP 515) for faster warmup. Details: <a href="java-jvm.html#leyden">AOT cache on the JVM page</a>.</p>
+
+<h2 id="warmup">JIT warmup <span class="lvl l3">Deep dive</span></h2>
+<p>A freshly started JVM is a cold engine: the first thousands of requests run partly interpreted, so latency is high for the first seconds to minutes. After C2 has compiled the hot paths it settles.</p>
+<pre class="mermaid">flowchart LR
+  A["Start: interpreted, classes loading"] --> B["C1 code: 2-5x faster"]
+  B --> C["C2 code: peak, 10x+ vs interpreter"]
+  C -->|"new code path or deopt"| B
+</pre>
+<ul>
+<li><b>Kubernetes</b>: a new pod marked ready immediately gets full traffic while cold, giving p99 spikes on every deploy or scale-out. Options: a warmup step before readiness (call key endpoints internally), slow-start load balancing, the AOT cache with profiles, or more CPU during startup (JIT threads need CPU).</li>
+<li><b>Benchmarks</b>: always discard warmup iterations (JMH does). Load tests should run several minutes.</li>
+<li><b>CPU limits</b>: tight limits throttle JIT compiler threads; startup CPU bursts are normal.</li>
+</ul>
+
+<h2 id="escape">Escape analysis and what the JIT does for you <span class="lvl l3">Deep dive</span></h2>
+<p>If C2 can prove an object never leaves a method (it does not "escape"), it does not need to put it on the heap at all: it keeps its fields in CPU registers (<b>scalar replacement</b>). Many small temporary objects therefore cost nothing.</p>
+<pre><code class="language-java">record Point(int x, int y) { }
+
+int distanceSquared(int x1, int y1, int x2, int y2) {
+    var a = new Point(x1, y1);        // does not escape: no allocation after C2,
+    var b = new Point(x2, y2);        // a.x() becomes just the register holding x1
+    int dx = a.x() - b.x(), dy = a.y() - b.y();
+    return dx * dx + dy * dy;
+}
+
+Point cached;
+void store(int x) { cached = new Point(x, 0); }   // escapes into a field: real heap allocation</code></pre>
+<ul>
+<li>Escape analysis needs inlining: if the method creating or using the object is too big to inline (default <code>FreqInlineSize</code> 325 bytes of bytecode) or the call is megamorphic, the object escapes.</li>
+<li>Other JIT optimisations: inlining, lock elision (removes <code>synchronized</code> on non-escaping objects), loop unrolling, auto-vectorisation (SIMD (Single Instruction, Multiple Data) for simple array loops), null-check and bounds-check elimination.</li>
+<li>Consequence: write clear code with small methods and immutable objects; the JIT rewards it. Object pooling of small objects is an anti-pattern on modern JVMs.</li>
+</ul>
+
+<h2 id="threads">Virtual threads vs platform threads for throughput <span class="lvl l3">Deep dive</span></h2>
+<p>Short version (details in <a href="multithreading.html#virtual">multithreading</a> and <a href="sync-tools.html#virtual">sync-tools</a>): virtual threads (Java 21) raise <b>throughput</b> for blocking I/O work by letting you have many more concurrent requests; they do not make any single request faster or CPU work quicker.</p>
+<table>
+<tr><th>Workload</th><th>Virtual threads help?</th><th>Why</th></tr>
+<tr><td>Spring MVC calling DBs and HTTP APIs</td><td>Yes</td><td>Waiting threads cost ~KB of heap, not an OS thread; no 200-thread Tomcat limit</td></tr>
+<tr><td>CPU-bound (image processing, crypto)</td><td>No</td><td>Bound by cores; use a fixed pool sized to CPUs</td></tr>
+<tr><td>Behind a 10-connection DB pool</td><td>Only up to the pool</td><td>Bottleneck moves to the pool; use a semaphore or size the pool</td></tr>
+<tr><td>Heavy <code>ThreadLocal</code> caches</td><td>Careful</td><td>One copy per virtual thread = memory blowup; prefer <code>ScopedValue</code></td></tr>
+</table>
+<p>Little's law gives the intuition: concurrent requests = throughput × latency. At 200 ms latency, 200 platform threads cap you at 1000 requests/s; virtual threads remove that cap until the CPU or downstream systems are the limit. Since Java 24 (JEP 491) <code>synchronized</code> no longer pins virtual threads.</p>
+
+<h2 id="anti-patterns">Common anti-patterns <span class="lvl l3">Deep dive</span></h2>
+<div class="grid2">
+<div class="card"><h4>Anti-pattern</h4><ul>
+<li>N+1 queries in a loop (see <a href="sql-performance.html">SQL performance</a>, <a href="jpa-hibernate.html">JPA</a>)</li>
+<li>Unbounded caches in a static <code>HashMap</code></li>
+<li>Calling <code>System.gc()</code></li>
+<li>Exceptions for control flow</li>
+<li>Regex compiled per call, <code>String.format</code> in hot loops</li>
+<li>String <code>+=</code> in loops, string-built log messages</li>
+<li>Blocking calls inside parallel streams or WebFlux event loops</li>
+<li>Pooling small objects</li>
+<li>Huge single responses (no paging)</li>
+<li>New <code>ObjectMapper</code> / <code>HttpClient</code> per request</li>
+<li>Micro-optimising before profiling</li>
+</ul></div>
+<div class="card"><h4>Instead</h4><ul>
+<li>Join fetch, batch fetching, projections</li>
+<li>Caffeine with size + TTL (Time To Live) (see <a href="caching.html">caching</a>)</li>
+<li>Let the GC decide; <code>-XX:+DisableExplicitGC</code> if a library does it</li>
+<li><code>Optional</code> / result types</li>
+<li><code>static final Pattern</code>, plain concatenation</li>
+<li><code>StringBuilder</code>, <code>{}</code> placeholders</li>
+<li>Virtual threads, <code>mapConcurrent</code>, <code>boundedElastic</code></li>
+<li>Allocate freely; trust escape analysis and young GC</li>
+<li>Paging, streaming (<code>StreamingResponseBody</code>)</li>
+<li>Reuse thread-safe singletons (Spring beans)</li>
+<li>Profile, fix the widest frame, re-measure</li>
+</ul></div>
+</div>
+
+<h2 id="cheatsheet">Cheat sheet and interview questions <span class="lvl l3">Deep dive</span></h2>
+<pre><code class="language-bash"># production-ready baseline
+JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=75 -XX:+ExitOnOutOfMemoryError \
+  -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/dumps \
+  -Xlog:gc*:file=/logs/gc.log:time,uptime:filecount=5,filesize=20m \
+  -XX:StartFlightRecording=maxage=1h,filename=/dumps/app.jfr"
+# incident toolkit
+jcmd &lt;pid&gt; Thread.print     |  jcmd &lt;pid&gt; GC.heap_info  |  jcmd &lt;pid&gt; JFR.dump filename=/tmp/x.jfr
+asprof -d 30 -e cpu -f cpu.html &lt;pid&gt;</code></pre>
+<details class="qa"><summary><span class="qn">Q1</span>How do you approach a slow endpoint?</summary><div class="ans"><p>Reproduce with a load test, look at traces to see where time goes (DB, downstream, CPU), check GC logs, then profile (JFR or async-profiler wall-clock mode). Fix the biggest contributor, re-measure. Usually it is queries, missing indexes, N+1, or serialization of too much data.</p></div></details>
+<details class="qa"><summary><span class="qn">Q2</span>Why not just time a loop with System.nanoTime()?</summary><div class="ans"><p>No warmup (you measure the interpreter), the JIT may remove code whose result is unused, constant folding, GC noise, and no statistics. JMH handles warmup, forks, Blackholes and error margins.</p></div></details>
+<details class="qa"><summary><span class="qn">Q3</span>How does HashMap work and when does it resize?</summary><div class="ans"><p>Array of buckets; index = spread hash &amp; (capacity-1). Collisions form a linked list, converted to a red-black tree at 8 entries (if capacity ≥ 64). Resizes (doubles) when size exceeds capacity × 0.75. Pre-size with <code>HashMap.newHashMap(n)</code>.</p></div></details>
+<details class="qa"><summary><span class="qn">Q4</span>ArrayList vs LinkedList?</summary><div class="ans"><p>ArrayList: O(1) random access, contiguous memory, cache-friendly, amortised O(1) append. LinkedList: O(n) access, 24+ bytes overhead per node, poor locality. Even for queue use, <code>ArrayDeque</code> beats LinkedList.</p></div></details>
+<details class="qa"><summary><span class="qn">Q5</span>Our Java pod uses only 256 MB heap with a 1 GB limit. Why?</summary><div class="ans"><p>Default <code>MaxRAMPercentage</code> is 25 %. Set it to ~75 % so the heap can use most of the limit while leaving room for native memory.</p></div></details>
+<details class="qa"><summary><span class="qn">Q6</span>What is escape analysis?</summary><div class="ans"><p>A C2 analysis that proves an object does not leave the method/thread. Then the JIT can scalar-replace it (no heap allocation) and elide locks on it. Requires inlining.</p></div></details>
+<details class="qa"><summary><span class="qn">Q7</span>Do virtual threads make my code faster?</summary><div class="ans"><p>Not per request. They increase throughput for I/O-bound workloads by allowing far more concurrent blocking operations. CPU-bound work gains nothing; downstream limits (DB pool) still apply.</p></div></details>
+<details class="qa"><summary><span class="qn">Q8</span>How can you improve Spring Boot startup?</summary><div class="ans"><p>Remove unused starters, lazy init where acceptable, AppCDS or the Java 24/25 AOT cache from a training run, Spring AOT, or GraalVM native image for the fastest start at the cost of build time and reflection restrictions.</p></div></details>
+<details class="qa"><summary><span class="qn">Q9</span>What is JFR and is it safe in production?</summary><div class="ans"><p>JDK Flight Recorder is a built-in event recorder (CPU samples, allocations, GC, locks, I/O). With default settings overhead is about 1 %, so it is designed to run continuously in production; dump the ring buffer when an incident happens.</p></div></details>
+
+<h2 id="sources">Sources and further reading</h2>
+<ul class="sources">
+<li><a href="https://github.com/openjdk/jmh">OpenJDK JMH (Java Microbenchmark Harness) and samples</a></li>
+<li><a href="https://docs.oracle.com/en/java/javase/25/jfapi/">Oracle: JDK Flight Recorder API guide</a>, <a href="https://docs.oracle.com/en/java/javase/25/docs/specs/man/jfr.html">jfr command</a></li>
+<li><a href="https://github.com/async-profiler/async-profiler">async-profiler</a></li>
+<li><a href="https://docs.oracle.com/en/java/javase/25/gctuning/">Oracle: GC Tuning Guide (Java 25)</a></li>
+<li><a href="https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html">Oracle: java command reference (MaxRAMPercentage, AOT flags)</a></li>
+<li><a href="https://openjdk.org/jeps/483">JEP 483</a>, <a href="https://openjdk.org/jeps/514">JEP 514</a>, <a href="https://openjdk.org/jeps/515">JEP 515</a> (AOT cache), <a href="https://openjdk.org/jeps/280">JEP 280: Indify String Concatenation</a>, <a href="https://openjdk.org/jeps/491">JEP 491</a></li>
+<li><a href="https://docs.spring.io/spring-boot/reference/packaging/index.html">Spring Boot reference: Packaging (CDS, AOT, native image)</a></li>
+<li><a href="https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/HashMap.html">Java 25 API: HashMap</a></li>
+<li><a href="https://www.baeldung.com/java-microbenchmark-harness">Baeldung: Microbenchmarking with JMH</a>, <a href="https://www.baeldung.com/java-collections-complexity">Baeldung: time complexity of Java collections</a></li>
+<li><a href="https://shipilev.net/">Aleksey Shipilëv: JVM performance articles</a></li>
+</ul>
+</main>
+</body>
+</html>

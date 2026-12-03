@@ -1,0 +1,680 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Docker and containers</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/dockerfile.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"></script>
+<script src="assets/site.js"></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs></svg>
+<main>
+<h1>Docker and containers</h1>
+<p class="lead">What a container really is, how images and layers work, and how to package a Spring Boot app into a small, fast, secure image. After this page you can write a production-grade Dockerfile, run a local stack with Docker Compose, size the JVM correctly inside a container and debug a container that misbehaves.</p>
+<div class="tldr"><b>In 30 seconds</b><ul>
+<li>A <b>container</b> is just a normal Linux process that the kernel isolates (namespaces) and limits (cgroups). No guest OS, so it starts in milliseconds.</li>
+<li>An <b>image</b> is a read-only stack of filesystem <b>layers</b> plus metadata. Layers are cached and shared, so put things that change rarely (JDK, dependencies) first and your code last.</li>
+<li>For Spring Boot: multi-stage build, extract the jar into layers, run on a <b>JRE</b> base image as a <b>non-root</b> user. Or skip the Dockerfile with <b>Buildpacks</b> (<code>spring-boot:build-image</code>) or <b>Jib</b>.</li>
+<li>The JVM is container-aware: set heap with <code>-XX:MaxRAMPercentage</code> (default only 25%), not a hard <code>-Xmx</code> that ignores the limit.</li>
+<li>Use <b>Docker Compose</b> for local dev (app + Postgres + Redis); Spring Boot 3.1+ can start it for you. Kubernetes runs the same images in production (<a href="arch-kubernetes.html">see the Kubernetes page</a>).</li>
+</ul></div>
+
+<h2 id="why">Why containers? <span class="lvl l1">Basics</span></h2>
+<p>A container is like a shipping container for software: whatever is inside (your jar, the exact Java version, OS libraries, config), it is loaded, moved and run the same way on a laptop, a CI (Continuous Integration) server or a cloud cluster. "Works on my machine" becomes "works on every machine that runs containers".</p>
+<ul>
+<li><b>Reproducible</b>: the image pins the OS packages and the JRE (Java Runtime Environment) version. No more "prod has Java 17, test has 21".</li>
+<li><b>Isolated</b>: two apps that need different Java versions run side by side on one host.</li>
+<li><b>Fast and dense</b>: no guest OS to boot. Dozens of containers share one kernel.</li>
+<li><b>Standard unit of deployment</b>: Kubernetes, Cloud Run, ECS, Docker Compose all take an OCI (Open Container Initiative) image as input.</li>
+</ul>
+
+<h3>Containers vs virtual machines</h3>
+<figure>
+<svg viewBox="0 0 760 300" role="img" aria-label="Virtual machines each have a guest OS on a hypervisor, containers share the host kernel">
+  <text x="185" y="22" text-anchor="middle" font-weight="700">Virtual machines</text>
+  <rect class="box2" x="20" y="35" width="105" height="40" rx="6"/><text x="72" y="60" text-anchor="middle" font-size="13">App A</text>
+  <rect class="box2" x="132" y="35" width="105" height="40" rx="6"/><text x="184" y="60" text-anchor="middle" font-size="13">App B</text>
+  <rect class="box2" x="244" y="35" width="105" height="40" rx="6"/><text x="296" y="60" text-anchor="middle" font-size="13">App C</text>
+  <rect class="box3" x="20" y="80" width="105" height="34" rx="6"/><text x="72" y="102" text-anchor="middle" font-size="12">JRE + libs</text>
+  <rect class="box3" x="132" y="80" width="105" height="34" rx="6"/><text x="184" y="102" text-anchor="middle" font-size="12">JRE + libs</text>
+  <rect class="box3" x="244" y="80" width="105" height="34" rx="6"/><text x="296" y="102" text-anchor="middle" font-size="12">JRE + libs</text>
+  <rect class="box4" x="20" y="119" width="105" height="44" rx="6"/><text x="72" y="140" text-anchor="middle" font-size="12">Guest OS</text><text x="72" y="155" text-anchor="middle" font-size="11">(own kernel)</text>
+  <rect class="box4" x="132" y="119" width="105" height="44" rx="6"/><text x="184" y="140" text-anchor="middle" font-size="12">Guest OS</text><text x="184" y="155" text-anchor="middle" font-size="11">(own kernel)</text>
+  <rect class="box4" x="244" y="119" width="105" height="44" rx="6"/><text x="296" y="140" text-anchor="middle" font-size="12">Guest OS</text><text x="296" y="155" text-anchor="middle" font-size="11">(own kernel)</text>
+  <rect class="box" x="20" y="170" width="329" height="36" rx="6"/><text x="184" y="193" text-anchor="middle" font-size="13">Hypervisor (KVM, VMware, Hyper-V)</text>
+  <rect class="box" x="20" y="212" width="329" height="36" rx="6"/><text x="184" y="235" text-anchor="middle" font-size="13">Host OS + hardware</text>
+  <text x="184" y="275" text-anchor="middle" font-size="12" class="muted">GBs per VM, boots in tens of seconds</text>
+
+  <text x="575" y="22" text-anchor="middle" font-weight="700">Containers</text>
+  <rect class="box2" x="410" y="35" width="105" height="40" rx="6"/><text x="462" y="60" text-anchor="middle" font-size="13">App A</text>
+  <rect class="box2" x="522" y="35" width="105" height="40" rx="6"/><text x="574" y="60" text-anchor="middle" font-size="13">App B</text>
+  <rect class="box2" x="634" y="35" width="105" height="40" rx="6"/><text x="686" y="60" text-anchor="middle" font-size="13">App C</text>
+  <rect class="box3" x="410" y="80" width="105" height="34" rx="6"/><text x="462" y="102" text-anchor="middle" font-size="12">JRE + libs</text>
+  <rect class="box3" x="522" y="80" width="105" height="34" rx="6"/><text x="574" y="102" text-anchor="middle" font-size="12">JRE + libs</text>
+  <rect class="box3" x="634" y="80" width="105" height="34" rx="6"/><text x="686" y="102" text-anchor="middle" font-size="12">JRE + libs</text>
+  <rect class="box" x="410" y="128" width="329" height="36" rx="6"/><text x="574" y="151" text-anchor="middle" font-size="13">Container runtime (containerd + runc)</text>
+  <rect class="box4" x="410" y="170" width="329" height="36" rx="6"/><text x="574" y="193" text-anchor="middle" font-size="13">ONE shared Linux kernel (namespaces + cgroups)</text>
+  <rect class="box" x="410" y="212" width="329" height="36" rx="6"/><text x="574" y="235" text-anchor="middle" font-size="13">Host OS + hardware</text>
+  <text x="574" y="275" text-anchor="middle" font-size="12" class="muted">MBs per container, starts in milliseconds</text>
+</svg>
+<figcaption>A VM virtualizes hardware and runs a whole guest OS. A container virtualizes the OS: it is a process that sees its own filesystem, network and process tree, but shares the host kernel.</figcaption>
+</figure>
+<table>
+<tr><th></th><th>Virtual machine</th><th>Container</th></tr>
+<tr><td>Isolation boundary</td><td>Hypervisor, separate kernel (strong)</td><td>Kernel features (weaker; a kernel bug affects all containers)</td></tr>
+<tr><td>Size</td><td>GBs (full OS)</td><td>Tens to hundreds of MB</td></tr>
+<tr><td>Start time</td><td>Seconds to minutes</td><td>Milliseconds (plus your JVM startup)</td></tr>
+<tr><td>OS</td><td>Any (Windows VM on Linux host)</td><td>Same kernel type as host (Linux containers need a Linux kernel; Docker Desktop on Mac/Windows runs a small Linux VM)</td></tr>
+</table>
+
+<div class="callout"><b class="t">The two kernel features behind every container</b>
+<b>Namespaces</b> decide what a process can <em>see</em>: its own PID (process ID) tree (your JVM is PID 1), network stack, mount points, hostname, users. <b>cgroups</b> (control groups) decide what it can <em>use</em>: CPU, memory, I/O. "Container" is not a kernel object; it is just a process started with both.</div>
+
+<h2 id="vocab">Vocabulary: image, container, registry <span class="lvl l1">Basics</span></h2>
+<p>An <b>image</b> is the recipe plus ingredients (a frozen filesystem and start command). A <b>container</b> is a running instance of an image, like an object is an instance of a class. A <b>registry</b> is the warehouse where images are stored and shared, like Maven Central for jars.</p>
+<pre class="mermaid">flowchart LR
+  DF[Dockerfile] -->|docker build| IMG[(Image: layers + config)]
+  IMG -->|docker push| REG[("Registry: Docker Hub, GHCR, Artifact Registry")]
+  REG -->|docker pull| IMG2[(Image on another host)]
+  IMG2 -->|docker run| C1[Container 1]
+  IMG2 -->|docker run| C2[Container 2]
+</pre>
+<table>
+<tr><th>Term</th><th>Meaning</th></tr>
+<tr><td><b>Image reference</b></td><td><code>registry/namespace/repository:tag</code>, e.g. <code>europe-docker.pkg.dev/my-proj/apps/orders:1.4.0</code>. No registry means Docker Hub; no tag means <code>:latest</code>.</td></tr>
+<tr><td><b>Tag</b></td><td>A movable, human name (<code>1.4.0</code>, <code>latest</code>). Someone can push a different image under the same tag.</td></tr>
+<tr><td><b>Digest</b></td><td>The SHA-256 hash of the image manifest: <code>orders@sha256:3f1c…</code>. Immutable. Deploy by digest when you need to be sure what runs.</td></tr>
+<tr><td><b>Docker Engine</b></td><td>The daemon <code>dockerd</code> plus CLI (Command-Line Interface) <code>docker</code>. Docker Desktop bundles it with a Linux VM for Mac and Windows.</td></tr>
+<tr><td><b>Registry</b></td><td>HTTP (HyperText Transfer Protocol) server that stores images: Docker Hub, GitHub Container Registry (<code>ghcr.io</code>), GCP (Google Cloud Platform) Artifact Registry, JFrog Artifactory, Sonatype Nexus. More in <a href="devops-cicd.html#artifacts">the CI/CD page</a>.</td></tr>
+</table>
+<pre><code class="language-bash">docker pull eclipse-temurin:25-jre             # download an image
+docker images                                  # list local images
+docker run --rm -it eclipse-temurin:25-jre java -version
+docker ps -a                                   # running and stopped containers
+docker tag orders:dev ghcr.io/acme/orders:1.4.0
+docker push ghcr.io/acme/orders:1.4.0
+docker image inspect orders:dev --format '{{.RepoDigests}}'</code></pre>
+
+<h2 id="layers">Layers and the union filesystem <span class="lvl l1">Basics</span></h2>
+<p>An image is a stack of transparent sheets: each Dockerfile instruction that changes files adds a sheet on top, and you look down through the stack to see the final filesystem. Sheets are identified by their content hash, so two images that start <code>FROM eclipse-temurin:25-jre</code> share those bottom sheets on disk and in the registry.</p>
+<figure>
+<svg viewBox="0 0 760 260" role="img" aria-label="Stack of read-only image layers with a thin writable container layer on top">
+  <rect class="box3" x="40" y="20" width="380" height="34" rx="6"/><text x="230" y="42" text-anchor="middle" font-size="13">Container layer (read-write, thrown away on docker rm)</text>
+  <rect class="box2" x="40" y="66" width="380" height="30" rx="4"/><text x="230" y="86" text-anchor="middle" font-size="13">L5 COPY application/ (your classes, ~100 KB)</text>
+  <rect class="box2" x="40" y="100" width="380" height="30" rx="4"/><text x="230" y="120" text-anchor="middle" font-size="13">L4 COPY dependencies/ (Spring + libs, ~60 MB)</text>
+  <rect class="box" x="40" y="134" width="380" height="30" rx="4"/><text x="230" y="154" text-anchor="middle" font-size="13">L3 JRE 25 (~100 MB)</text>
+  <rect class="box" x="40" y="168" width="380" height="30" rx="4"/><text x="230" y="188" text-anchor="middle" font-size="13">L2 OS packages (ca-certificates, tzdata)</text>
+  <rect class="box" x="40" y="202" width="380" height="30" rx="4"/><text x="230" y="222" text-anchor="middle" font-size="13">L1 Ubuntu base (~30 MB)</text>
+  <path class="line" d="M440,82 L520,82"/><text x="530" y="78" font-size="13">changes every commit</text><text x="530" y="95" font-size="12" class="muted">only this small layer is rebuilt and pushed</text>
+  <path class="line" d="M440,116 L520,130"/><text x="530" y="135" font-size="13">changes when pom.xml changes</text>
+  <path class="line" d="M440,185 L520,185"/><text x="530" y="190" font-size="13">shared by every image FROM the same base</text>
+  <path class="dash" d="M230,232 L230,250"/><text x="230" y="256" text-anchor="middle" font-size="12" class="muted">all read-only, identified by SHA-256 digest</text>
+</svg>
+<figcaption>overlay2 (the default Docker storage driver) merges the read-only layers and one writable layer into the single directory tree the container sees.</figcaption>
+</figure>
+<ul>
+<li><b>Copy-on-write</b>: when the container modifies a file from a lower layer, the file is first copied up into the writable layer. The image is never changed.</li>
+<li><b>Deleting does not shrink</b>: <code>RUN rm big.tar</code> in a later layer only hides the file; it still lives in the earlier layer and is still downloaded. Create and delete in the <em>same</em> <code>RUN</code>, or use a multi-stage build.</li>
+<li><b>Writable layer is ephemeral</b>: logs, uploads, database files written inside the container are gone when the container is removed. Use volumes (below) or external services.</li>
+<li><code>docker history orders:dev</code> shows each layer, its size and the instruction that created it. The <code>dive</code> tool lets you browse layer contents.</li>
+</ul>
+
+<h2 id="dockerfile">Dockerfile instructions reference <span class="lvl l1">Basics</span></h2>
+<p>A Dockerfile is a build script read top to bottom. Most instructions only set metadata; <code>RUN</code>, <code>COPY</code> and <code>ADD</code> create filesystem layers.</p>
+<table>
+<tr><th>Instruction</th><th>What it does</th><th>Tip</th></tr>
+<tr><td><code>FROM image AS name</code></td><td>Start a stage from a base image</td><td>Pin a specific tag (<code>25-jre-noble</code>) or a digest, not <code>latest</code></td></tr>
+<tr><td><code>WORKDIR /app</code></td><td>Set (and create) the working directory</td><td>Prefer it over <code>RUN cd …</code></td></tr>
+<tr><td><code>COPY src dst</code></td><td>Copy files from the build context (or <code>--from=stage</code>)</td><td><code>--chown=spring:spring</code> sets owner without an extra layer</td></tr>
+<tr><td><code>ADD</code></td><td>Like COPY but also extracts local tars and fetches URLs</td><td>Use COPY unless you need that magic</td></tr>
+<tr><td><code>RUN cmd</code></td><td>Run a command at build time, commit the result as a layer</td><td>Chain with <code>&amp;&amp;</code> and clean caches in the same RUN</td></tr>
+<tr><td><code>ENV K=V</code></td><td>Environment variable, at build and at run time</td><td>Never put secrets here: visible in <code>docker inspect</code></td></tr>
+<tr><td><code>ARG K=V</code></td><td>Build-time variable (<code>--build-arg</code>)</td><td>Also visible in image history; not for secrets</td></tr>
+<tr><td><code>EXPOSE 8080</code></td><td>Documents the port. Does <b>not</b> publish it</td><td>You still need <code>-p</code></td></tr>
+<tr><td><code>USER spring</code></td><td>User for following RUN and for the container process</td><td>Always run as non-root</td></tr>
+<tr><td><code>ENTRYPOINT ["java","-jar","app.jar"]</code></td><td>The executable that always runs</td><td>Use exec (JSON) form so java is PID 1 and gets SIGTERM</td></tr>
+<tr><td><code>CMD ["--spring.profiles.active=prod"]</code></td><td>Default arguments (or default command if no ENTRYPOINT)</td><td>Overridden by args after <code>docker run image …</code></td></tr>
+<tr><td><code>HEALTHCHECK CMD …</code></td><td>Command Docker runs to mark the container healthy</td><td>Ignored by Kubernetes, which uses probes</td></tr>
+<tr><td><code>LABEL</code></td><td>Metadata key/values</td><td>OCI labels: <code>org.opencontainers.image.source</code>, <code>.revision</code></td></tr>
+<tr><td><code>VOLUME /data</code></td><td>Marks a mount point for an anonymous volume</td><td>Rarely needed for apps</td></tr>
+<tr><td><code>STOPSIGNAL</code>, <code>SHELL</code>, <code>ONBUILD</code></td><td>Signal to stop, shell for RUN, triggers for child images</td><td>Seldom used</td></tr>
+</table>
+
+<div class="grid2">
+<div class="card"><h4>Shell form (avoid for ENTRYPOINT)</h4>
+<pre><code class="language-dockerfile">ENTRYPOINT java -jar app.jar
+# runs: /bin/sh -c "java -jar app.jar"
+# sh is PID 1, java is a child.
+# docker stop sends SIGTERM to sh,
+# which does not forward it: after 10 s
+# SIGKILL, no graceful shutdown.</code></pre></div>
+<div class="card"><h4>Exec form (use this)</h4>
+<pre><code class="language-dockerfile">ENTRYPOINT ["java", "-jar", "app.jar"]
+# java is PID 1 and receives SIGTERM,
+# so Spring Boot's graceful shutdown
+# (server.shutdown=graceful, default
+# since Boot 3.4) finishes in-flight
+# requests.</code></pre></div>
+</div>
+<p>Need env variable expansion in the command? Use <code>JAVA_TOOL_OPTIONS</code> (the JVM reads it automatically) instead of shell form, or <code>ENTRYPOINT ["sh","-c","exec java $JAVA_OPTS -jar app.jar"]</code> where <code>exec</code> replaces the shell with java.</p>
+
+<h2 id="first">A first Dockerfile, and why it is not good enough <span class="lvl l1">Basics</span></h2>
+<pre><code class="language-dockerfile">FROM eclipse-temurin:25-jdk
+COPY target/orders-1.4.0.jar app.jar
+ENTRYPOINT ["java", "-jar", "app.jar"]</code></pre>
+<p>It works. But it has four problems:</p>
+<ol>
+<li><b>Full JDK</b> (Java Development Kit: compiler, tools) in production: bigger image, bigger attack surface. A JRE is enough to run.</li>
+<li><b>Runs as root</b>: if someone exploits the app, they are root inside the container, one kernel bug away from the host.</li>
+<li><b>One fat layer for the jar</b>: changing one line of code re-uploads 60+ MB of dependencies every build.</li>
+<li><b>Built outside Docker</b>: depends on whatever Maven and Java the developer had. Fine in CI if the CI pins them, but the multi-stage version below is self-contained.</li>
+</ol>
+
+<h2 id="multistage">A production Dockerfile for Spring Boot <span class="lvl l2">How it works</span></h2>
+<p>A multi-stage build uses one throw-away "workshop" stage with all the tools to build, and copies only the finished product into a clean, small "showroom" stage. Only the last stage becomes the image.</p>
+<pre class="mermaid">flowchart LR
+  subgraph S1["Stage build: eclipse-temurin:25-jdk"]
+    A[pom.xml] --> B["mvn dependency:go-offline (cached)"]
+    C[src/] --> D[mvn package]
+    B --> D
+    D --> E["extract jar into 4 layer folders"]
+  end
+  subgraph S2["Stage runtime: eclipse-temurin:25-jre"]
+    F[dependencies/]
+    G[spring-boot-loader/]
+    H[snapshot-dependencies/]
+    I[application/]
+  end
+  E --> F
+  E --> G
+  E --> H
+  E --> I
+  S2 --> IMG[("final image, about 250 MB, no JDK, no Maven, no sources")]
+</pre>
+<pre><code class="language-dockerfile"># syntax=docker/dockerfile:1
+# ---------- Stage 1: build ----------
+FROM eclipse-temurin:25-jdk-noble AS build
+WORKDIR /workspace
+
+# 1) Only the build files first: this layer is reused until pom.xml changes
+COPY .mvn/ .mvn/
+COPY mvnw pom.xml ./
+RUN --mount=type=cache,target=/root/.m2 ./mvnw -B -q dependency:go-offline
+
+# 2) Then sources: a code change only invalidates from here on
+COPY src/ src/
+RUN --mount=type=cache,target=/root/.m2 ./mvnw -B -q package -DskipTests \
+ &amp;&amp; cp target/*.jar application.jar \
+ &amp;&amp; java -Djarmode=tools -jar application.jar extract --layers --destination extracted
+
+# ---------- Stage 2: runtime ----------
+FROM eclipse-temurin:25-jre-noble
+LABEL org.opencontainers.image.source="https://github.com/acme/orders"
+
+# Dedicated unprivileged user (system account, no shell login)
+RUN groupadd --system spring &amp;&amp; useradd --system --gid spring --no-create-home spring
+WORKDIR /application
+
+# Least-frequently-changing layer first
+COPY --from=build --chown=spring:spring /workspace/extracted/dependencies/ ./
+COPY --from=build --chown=spring:spring /workspace/extracted/spring-boot-loader/ ./
+COPY --from=build --chown=spring:spring /workspace/extracted/snapshot-dependencies/ ./
+COPY --from=build --chown=spring:spring /workspace/extracted/application/ ./
+
+USER spring:spring
+EXPOSE 8080
+ENV JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=75 -XX:+ExitOnOutOfMemoryError"
+ENTRYPOINT ["java", "-jar", "application.jar"]</code></pre>
+
+<h3>What each part buys you</h3>
+<ul>
+<li><b><code>-Djarmode=tools … extract --layers</code></b> (Spring Boot 3.3+; older versions used <code>-Djarmode=layertools … extract</code>, now deprecated): splits the fat jar into four folders ordered by how often they change. The resulting <code>application.jar</code> is a thin jar whose manifest references the extracted libraries, so you still start it with <code>java -jar</code>. Check layers with <code>java -Djarmode=tools -jar app.jar list-layers</code>. Variant: <code>extract --layers --launcher</code> keeps the exploded classic layout with the Boot loader in <code>spring-boot-loader/</code>; then start with <code>ENTRYPOINT ["java", "org.springframework.boot.loader.launch.JarLauncher"]</code> (the package is <code>…loader.launch</code> since Boot 3.2, still so in Boot 4; the old <code>org.springframework.boot.loader.JarLauncher</code> is gone). Spring's docs recommend the plain <code>java -jar application.jar</code> form shown above.</li>
+<li><b>Tests skipped in the image build</b> because CI already ran <code>mvn verify</code> in a previous step. Building the image is packaging, not testing.</li>
+<li><b><code>--mount=type=cache</code></b> (BuildKit): the <code>~/.m2</code> folder survives between builds on the same builder without ending up in any layer.</li>
+<li><b>Non-root</b>: <code>USER</code> after the copies; <code>--chown</code> avoids a separate <code>chown -R</code> layer that would duplicate all files.</li>
+<li><b><code>-XX:+ExitOnOutOfMemoryError</code></b>: a JVM that hit OOM (OutOfMemoryError) is in an unknown state; let it die so the orchestrator restarts it.</li>
+</ul>
+
+<h3>Faster startup: AOT cache and CDS</h3>
+<p>The extracted layout is friendly to <b>CDS</b> (Class Data Sharing: a pre-parsed archive of classes) and the newer <b>AOT cache</b> (Ahead-Of-Time cache, JEP 483 in Java 24; Java 25 adds the one-step <code>-XX:AOTCacheOutput</code> flag, JEP 514, and method profiles, JEP 515). You do a "training run" at build time that starts the context and exits, then start with the cache. Spring's docs show it this way (Java 25+; on older JDKs use CDS with <code>-XX:ArchiveClassesAtExit=application.jsa</code> and <code>-XX:SharedArchiveFile=application.jsa</code> instead):</p>
+<pre><code class="language-dockerfile"># after the COPY lines, before USER
+RUN java -XX:AOTCacheOutput=app.aot -Dspring.context.exit=onRefresh -jar application.jar
+ENTRYPOINT ["java", "-XX:AOTCache=app.aot", "-jar", "application.jar"]</code></pre>
+<p>The cache only works with the same JVM build and the same classpath, which a single image guarantees. More on startup in <a href="java-performance.html">Java performance</a> and <a href="java-jvm.html">the JVM page</a>.</p>
+
+<h3>Choosing a base image</h3>
+<table>
+<tr><th>Base</th><th>Approx. size</th><th>Shell / package manager</th><th>When</th></tr>
+<tr><td><code>eclipse-temurin:25-jre</code> (Ubuntu)</td><td>~ 100 MB compressed</td><td>yes / apt</td><td>Default choice. Adoptium builds, well maintained, multi-arch.</td></tr>
+<tr><td><code>eclipse-temurin:25-jre-alpine</code></td><td>smaller</td><td>yes / apk</td><td>Small, but musl libc instead of glibc; occasional native-library surprises.</td></tr>
+<tr><td><code>bellsoft/liberica-openjre-debian:25-cds</code></td><td>~ like Temurin</td><td>yes</td><td>Used in Spring's own examples; includes a CDS archive of the JDK.</td></tr>
+<tr><td><code>gcr.io/distroless/java21-debian12:nonroot</code></td><td>small</td><td><b>no shell</b>, no package manager</td><td>Maximum hardening. Only the JRE and its libs. Check the distroless repo for the newest Java tag. The image's entrypoint is already <code>java -jar</code>, so set <code>CMD ["application.jar"]</code>.</td></tr>
+<tr><td>Custom <code>jlink</code> runtime</td><td>smallest</td><td>your choice</td><td>Build a JRE with only the modules you need (<code>jdeps</code> tells you which). More work, more maintenance.</td></tr>
+</table>
+<div class="callout warn"><b class="t">JRE vs JDK tools in production</b>
+JRE images do not contain <code>jcmd</code>, <code>jstack</code> or <code>jmap</code>. Plan how you will take a thread dump or heap dump <em>before</em> the incident: enable JFR (Java Flight Recorder) with <code>-XX:StartFlightRecording</code>, expose Actuator's <code>/actuator/threaddump</code> and <code>/actuator/heapdump</code> (secured), or attach a debug container (see <a href="#debug">debugging</a>).</div>
+
+<h2 id="cache">Build cache and layer ordering <span class="lvl l2">How it works</span></h2>
+<p>Docker reuses a cached layer as long as the instruction and its inputs are identical to last time. The first instruction that differs is a "cache miss", and <em>every</em> instruction after it is rebuilt. So order instructions from least to most frequently changing.</p>
+<pre class="mermaid">flowchart TB
+  A["FROM eclipse-temurin:25-jdk (cached)"] --> B["COPY pom.xml (cached: pom unchanged)"]
+  B --> C["RUN mvn dependency:go-offline (cached, saves minutes)"]
+  C --> D["COPY src/ (MISS: you edited a class)"]
+  D --> E["RUN mvn package (rebuilt)"]
+  E --> F["COPY into runtime: only application/ layer differs"]
+</pre>
+<ul>
+<li>Cache key for <code>COPY</code>/<code>ADD</code> is a checksum of the copied files' contents (and metadata). For <code>RUN</code> it is just the command string: <code>RUN apt-get update</code> stays cached forever, even if the mirror changed. Combine <code>apt-get update &amp;&amp; apt-get install -y --no-install-recommends … &amp;&amp; rm -rf /var/lib/apt/lists/*</code> in one RUN.</li>
+<li><code>docker build --no-cache</code> forces a full rebuild; <code>--pull</code> re-checks the base image for a newer version (do this in CI to pick up security patches).</li>
+<li>In CI the builder is often fresh, so the local cache is empty. Use a remote cache: <code>--cache-from type=registry,ref=…:buildcache --cache-to type=registry,ref=…:buildcache,mode=max</code>, or <code>type=gha</code> on GitHub Actions (see <a href="devops-cicd.html#gha-workflow">the CI/CD page</a>).</li>
+</ul>
+
+<h3>.dockerignore</h3>
+<p>The <b>build context</b> is the folder you pass to <code>docker build</code> (usually <code>.</code>); it is sent to the builder before anything else. A <code>.dockerignore</code> file keeps junk and secrets out, makes builds faster, and avoids cache misses when an unrelated file changes.</p>
+<pre><code class="language-bash"># .dockerignore
+.git
+.idea
+*.iml
+target/
+build/
+.gradle/
+node_modules/
+**/*.log
+.env
+*.pem
+compose*.yaml</code></pre>
+<div class="callout bad"><b class="t">Anti-pattern: <code>COPY . .</code> without .dockerignore</b>
+Copies <code>.git</code> (your whole history), local <code>.env</code> files with passwords and <code>target/</code> into a layer. Anyone who can pull the image can read them.</div>
+
+<h2 id="buildkit">BuildKit and multi-arch builds <span class="lvl l2">How it works</span></h2>
+<p><b>BuildKit</b> is the build engine behind <code>docker build</code> (the default since Docker Engine 23.0). It builds independent stages in parallel, skips stages the target does not need, and adds Dockerfile features such as cache mounts and secret mounts. <b>buildx</b> is the CLI plugin that exposes all BuildKit features, including building for several CPU architectures.</p>
+<h3>Secrets without leaking them into layers</h3>
+<pre><code class="language-dockerfile"># syntax=docker/dockerfile:1
+# Maven needs credentials for your private Artifactory: mount settings.xml only for this RUN
+RUN --mount=type=secret,id=maven_settings,target=/root/.m2/settings.xml \
+    --mount=type=cache,target=/root/.m2/repository \
+    ./mvnw -B package -DskipTests</code></pre>
+<pre><code class="language-bash">docker build --secret id=maven_settings,src=$HOME/.m2/settings.xml -t orders:dev .</code></pre>
+<p>The file exists only while that RUN executes; it is never written to a layer and does not affect the cache key.</p>
+
+<h3>Multi-platform images</h3>
+<p>Your laptop may be ARM (Apple Silicon), your servers x86-64 (amd64), and some clouds offer cheaper ARM VMs. A multi-platform image is one tag that points to an <b>image index</b> (manifest list) with one image per platform; the client pulls the one matching its CPU.</p>
+<pre class="mermaid">flowchart LR
+  T["ghcr.io/acme/orders:1.4.0"] --> IDX[Image index]
+  IDX --> M1["manifest linux/amd64"]
+  IDX --> M2["manifest linux/arm64"]
+  M1 --> L1[layers for amd64]
+  M2 --> L2[layers for arm64]
+</pre>
+<pre><code class="language-bash">docker buildx create --use --name multi          # a builder that supports multi-platform
+docker buildx build --platform linux/amd64,linux/arm64 \
+  -t ghcr.io/acme/orders:1.4.0 --push .
+docker buildx imagetools inspect ghcr.io/acme/orders:1.4.0   # shows both platforms</code></pre>
+<p>For a JVM app this is easy: the jar is platform-independent, and the build stage can run on the native platform with <code>FROM --platform=$BUILDPLATFORM eclipse-temurin:25-jdk AS build</code> so Maven is not emulated (QEMU emulation is slow). Only the JRE base differs per platform, and Temurin publishes both.</p>
+
+<h2 id="nodockerfile">Without a Dockerfile: Buildpacks and Jib <span class="lvl l2">How it works</span></h2>
+<p>Writing a good Dockerfile is a skill you then have to maintain in every repo. Two tools build an optimized image straight from your build tool.</p>
+<div class="grid2">
+<div class="card"><h4>Cloud Native Buildpacks (built into Spring Boot)</h4>
+<pre><code class="language-bash"># Maven
+./mvnw spring-boot:build-image \
+  -Dspring-boot.build-image.imageName=ghcr.io/acme/orders:1.4.0
+# Gradle
+./gradlew bootBuildImage --imageName=ghcr.io/acme/orders:1.4.0</code></pre>
+<ul><li>Uses Paketo buildpacks: picks a JRE (BellSoft Liberica by default), layers the app, runs as non-root, adds a memory calculator that sets JVM flags from the container limit.</li>
+<li>Needs a Docker-compatible daemon.</li>
+<li>Configure JDK version with <code>BP_JVM_VERSION</code>, enable native image (GraalVM) with <code>BP_NATIVE_IMAGE</code>.</li>
+<li>Base images are patched centrally: rebuild (or "rebase") to get OS fixes.</li></ul></div>
+<div class="card"><h4>Jib (Google)</h4>
+<pre><code class="language-xml">&lt;plugin&gt;
+  &lt;groupId&gt;com.google.cloud.tools&lt;/groupId&gt;
+  &lt;artifactId&gt;jib-maven-plugin&lt;/artifactId&gt;
+  &lt;version&gt;3.4.6&lt;/version&gt;
+  &lt;configuration&gt;
+    &lt;from&gt;&lt;image&gt;eclipse-temurin:25-jre&lt;/image&gt;&lt;/from&gt;
+    &lt;to&gt;&lt;image&gt;ghcr.io/acme/orders&lt;/image&gt;&lt;/to&gt;
+  &lt;/configuration&gt;
+&lt;/plugin&gt;</code></pre>
+<pre><code class="language-bash">./mvnw compile jib:build        # push directly, no Docker daemon
+./mvnw compile jib:dockerBuild  # into local Docker</code></pre>
+<ul><li>Does not need Docker at all: great for locked-down CI runners.</li>
+<li>Splits dependencies, resources and classes into layers automatically.</li>
+<li>Reproducible: same input, same digest (fixed timestamps).</li></ul></div>
+</div>
+<table>
+<tr><th></th><th>Dockerfile</th><th>Buildpacks</th><th>Jib</th></tr>
+<tr><td>Control</td><td>Total</td><td>Via env vars</td><td>Via plugin config</td></tr>
+<tr><td>Needs Docker daemon</td><td>Yes (or BuildKit)</td><td>Yes</td><td>No</td></tr>
+<tr><td>Install extra OS packages</td><td>Easy</td><td>Harder</td><td>Only via a custom base image</td></tr>
+<tr><td>Good default</td><td>If you need custom things</td><td>Spring teams wanting zero config</td><td>CI without Docker, fast incremental builds</td></tr>
+</table>
+
+<h2 id="jvm">The JVM inside a container <span class="lvl l2">How it works</span></h2>
+<p>A container limit is like a fence around a garden: the JVM must know where the fence is, or it plants a heap the size of the whole field and the kernel's OOM killer shoots it. Modern JVMs read the cgroup limits and size themselves accordingly.</p>
+<ul>
+<li><b>Container support</b> (<code>-XX:+UseContainerSupport</code>, on by default since JDK 10, backported to 8u191). cgroup v2 support since JDK 15 (backported to 11.0.16 and 8u372). Any current JRE is fine.</li>
+<li><b>Default max heap is only 25% of the container memory limit</b> (<code>MaxRAMPercentage=25</code>). With a 1 GiB limit you get a 256 MiB heap and 750 MiB unused. Typical setting: <code>-XX:MaxRAMPercentage=75</code>.</li>
+<li>Do not set <code>-Xmx</code> to the full limit: the JVM also needs <b>non-heap</b> memory (Metaspace, thread stacks, code cache, direct buffers used by Netty, GC structures). Leave 25% or more headroom.</li>
+<li><b>CPU</b>: the JVM derives <code>availableProcessors()</code> from the CPU quota (<code>--cpus</code>, Kubernetes <code>limits.cpu</code>). That number sizes GC threads, the ForkJoin common pool and many framework pools. Since JDK 19, CPU <em>shares</em> (Kubernetes requests) are no longer used. Override with <code>-XX:ActiveProcessorCount=2</code>.</li>
+<li>With 1 CPU and less than ~1.8 GB the JVM picks <b>SerialGC</b> (it considers the machine not "server class"). For a service, set the GC explicitly, e.g. <code>-XX:+UseG1GC</code>, or give it 2 CPUs.</li>
+</ul>
+<figure>
+<svg viewBox="0 0 760 120" role="img" aria-label="Container memory limit split into heap and non-heap">
+  <rect class="box" x="20" y="30" width="720" height="44" rx="6"/>
+  <rect class="box2" x="20" y="30" width="540" height="44" rx="6"/><text x="290" y="57" text-anchor="middle" font-size="13">Java heap: MaxRAMPercentage=75 (768 MiB)</text>
+  <rect class="box3" x="560" y="30" width="180" height="44" rx="6"/><text x="650" y="50" text-anchor="middle" font-size="12">Metaspace, stacks,</text><text x="650" y="66" text-anchor="middle" font-size="12">code cache, direct</text>
+  <text x="20" y="20" font-size="13" font-weight="600">Container limit: --memory=1g</text>
+  <text x="20" y="100" font-size="12" class="muted">Exceed the limit and the kernel kills the process (exit code 137, OOMKilled). No Java stack trace, no OutOfMemoryError.</text>
+</svg>
+</figure>
+<pre><code class="language-bash"># what does the JVM think it has?
+docker run --rm --memory=1g --cpus=2 eclipse-temurin:25-jre \
+  java -XX:MaxRAMPercentage=75 -XX:+PrintFlagsFinal -version | grep -E 'MaxHeapSize|UseG1GC|ActiveProcessorCount'
+docker run --rm --memory=1g eclipse-temurin:25-jre java -Xlog:os+container=info -version</code></pre>
+<div class="callout ok"><b class="t">Practical defaults for a Spring Boot service</b>
+<code>JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=75 -XX:+ExitOnOutOfMemoryError -XX:+UseG1GC"</code>, memory limit set equal to request, at least 2 CPUs (or <code>ActiveProcessorCount</code>). Watch real usage with Actuator/Micrometer metrics (<a href="observability.html">Observability</a>) before tuning further.</div>
+
+<h2 id="run">docker run: the flags you actually use <span class="lvl l2">How it works</span></h2>
+<pre><code class="language-bash">docker run -d --name orders \
+  -p 8080:8080 \
+  -e SPRING_PROFILES_ACTIVE=dev \
+  --env-file .env \
+  --memory=1g --cpus=2 \
+  --network app-net \
+  -v orders-data:/data \
+  --read-only --tmpfs /tmp \
+  --restart unless-stopped \
+  --health-cmd "wget -qO- localhost:8080/actuator/health || exit 1" \
+  ghcr.io/acme/orders:1.4.0</code></pre>
+<p>In order: run in background, publish host port 8080 to container port 8080, set env vars (one, or many from a file), cgroup limits, attach to a user-defined network, mount a named volume, make the root filesystem read-only with a writable in-memory <code>/tmp</code>, restart automatically, and define a health check.</p>
+<table>
+<tr><th>Flag</th><th>Meaning</th></tr>
+<tr><td><code>--rm</code></td><td>Delete the container when it exits (great for one-off commands)</td></tr>
+<tr><td><code>-it</code></td><td>Interactive with a terminal (for a shell)</td></tr>
+<tr><td><code>-d</code></td><td>Detached (background)</td></tr>
+<tr><td><code>--entrypoint sh</code></td><td>Override the ENTRYPOINT, e.g. to poke around</td></tr>
+<tr><td><code>-u 1000:1000</code></td><td>Run as a given UID:GID (User ID, Group ID)</td></tr>
+<tr><td><code>--cap-drop ALL</code>, <code>--security-opt no-new-privileges</code></td><td>Drop Linux capabilities; block privilege escalation</td></tr>
+<tr><td><code>--stop-timeout 30</code></td><td>Seconds between SIGTERM and SIGKILL on <code>docker stop</code> (default 10)</td></tr>
+</table>
+<p>Spring Boot reads env vars through relaxed binding: <code>SPRING_DATASOURCE_URL</code> maps to <code>spring.datasource.url</code>. That is the standard way to configure the same image differently per environment (12-factor "config in the environment").</p>
+
+<h2 id="network">Networking <span class="lvl l2">How it works</span></h2>
+<p>Each container gets its own network stack, like each flat in a building has its own doorbell. Docker builds a virtual switch (a bridge) that connects the flats, and "port publishing" is the building's front door that forwards outside visitors to one flat.</p>
+<pre class="mermaid">flowchart LR
+  B[Browser on host] -->|"localhost:8080"| P["Port publish -p 8080:8080"]
+  P --> APP["orders container 172.18.0.2:8080"]
+  subgraph NET["user-defined bridge network app-net (embedded DNS 127.0.0.11)"]
+    APP -->|"postgres:5432"| PG["postgres container"]
+    APP -->|"redis:6379"| RD["redis container"]
+  end
+</pre>
+<table>
+<tr><th>Driver</th><th>What it is</th><th>Use</th></tr>
+<tr><td><b>bridge</b> (default)</td><td>Private virtual network on the host; NAT (Network Address Translation) to outside</td><td>The normal case</td></tr>
+<tr><td><b>user-defined bridge</b></td><td><code>docker network create app-net</code></td><td>Containers resolve each other <b>by name</b>. The default bridge does not offer DNS (Domain Name System) by name.</td></tr>
+<tr><td><b>host</b></td><td>No network isolation: the container uses the host's interfaces</td><td>Max performance or many ports; Linux only in practice</td></tr>
+<tr><td><b>none</b></td><td>No network</td><td>Batch jobs that must not talk to anything</td></tr>
+<tr><td><b>overlay</b></td><td>Spans several hosts (Swarm)</td><td>Rare today; Kubernetes uses CNI (Container Network Interface) plugins instead</td></tr>
+</table>
+<ul>
+<li><code>-p 8080:8080</code> listens on <em>all</em> host interfaces. On a laptop on public Wi-Fi, prefer <code>-p 127.0.0.1:8080:8080</code>. Docker's iptables rules can bypass host firewalls like ufw.</li>
+<li>Inside a container, <code>localhost</code> means <b>the container itself</b>, not your laptop. Classic bug: app in a container with <code>jdbc:postgresql://localhost:5432</code>. Use the service name (<code>postgres</code>) or, to reach the host from a container on Docker Desktop, <code>host.docker.internal</code>.</li>
+<li>Your app must listen on <code>0.0.0.0</code>, not <code>127.0.0.1</code>, to be reachable via a published port. Spring Boot's embedded server does this by default.</li>
+</ul>
+
+<h2 id="volumes">Volumes and bind mounts <span class="lvl l2">How it works</span></h2>
+<p>The container's own filesystem is a whiteboard wiped on removal. A <b>volume</b> is a notebook Docker keeps for you; a <b>bind mount</b> is a folder from your own desk you lend to the container.</p>
+<table>
+<tr><th>Type</th><th>Syntax</th><th>Managed by</th><th>Typical use</th></tr>
+<tr><td>Named volume</td><td><code>-v pgdata:/var/lib/postgresql/data</code></td><td>Docker (<code>docker volume ls</code>)</td><td>Database data in local dev; survives <code>docker rm</code></td></tr>
+<tr><td>Bind mount</td><td><code>-v ./config:/config:ro</code> or <code>--mount type=bind,src=…,dst=…</code></td><td>You (a host path)</td><td>Config files, init SQL scripts, live source code in dev</td></tr>
+<tr><td>tmpfs</td><td><code>--tmpfs /tmp</code></td><td>Memory only</td><td>Scratch space with a read-only root filesystem</td></tr>
+</table>
+<div class="callout warn"><b class="t">Permission pitfall</b>
+A non-root container (UID 999, say) writing to a bind-mounted folder owned by your user (UID 1000) gets "Permission denied". Fix ownership on the host, run with <code>-u $(id -u)</code> for dev, or use a named volume. On Mac/Windows, bind mounts go through the VM and can be slow for many small files.</div>
+
+<h2 id="compose">Docker Compose for local development <span class="lvl l2">How it works</span></h2>
+<p>Compose is a recipe card for a whole meal: one YAML (YAML Ain't Markup Language) file describes every container, network and volume of your local stack, and <code>docker compose up</code> cooks all of it. Compose v2 is the <code>docker compose</code> plugin (with a space); the top-level <code>version:</code> key is obsolete.</p>
+<pre><code class="language-yaml"># compose.yaml
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: orders
+      POSTGRES_USER: orders
+      POSTGRES_PASSWORD: secret        # local dev only
+    ports: ["127.0.0.1:5432:5432"]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/init:/docker-entrypoint-initdb.d:ro   # *.sql run on first start
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U orders -d orders"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:8
+    ports: ["127.0.0.1:6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+
+  app:
+    build: .                            # uses ./Dockerfile
+    image: orders:dev
+    ports: ["8080:8080"]
+    environment:
+      SPRING_PROFILES_ACTIVE: dev
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/orders   # service name, not localhost
+      SPRING_DATASOURCE_USERNAME: orders
+      SPRING_DATASOURCE_PASSWORD: secret
+      SPRING_DATA_REDIS_HOST: redis
+    depends_on:
+      postgres: { condition: service_healthy }   # wait for healthy, not just started
+      redis:    { condition: service_healthy }
+    deploy:
+      resources:
+        limits: { memory: 1g, cpus: "2" }
+
+volumes:
+  pgdata:</code></pre>
+<pre><code class="language-bash">docker compose up -d                 # start everything in the background
+docker compose up -d --build app     # rebuild and restart just the app
+docker compose logs -f app
+docker compose ps
+docker compose exec postgres psql -U orders orders
+docker compose down                  # stop and remove containers + network
+docker compose down -v               # ... and the volumes (wipes the DB)</code></pre>
+<p>Compose creates a network per project, so <code>app</code> reaches <code>postgres</code> by name. Use <code>compose.override.yaml</code> (merged automatically) for personal tweaks, and <code>profiles:</code> to make optional services (e.g. Kafka) start only with <code>--profile kafka</code>. Since Compose 2.22, <code>docker compose watch</code> can sync or rebuild on file changes.</p>
+
+<h3>Spring Boot's Docker Compose support (Boot 3.1+)</h3>
+<p>Often you do not want the app in a container during development (you run it from the IDE with the debugger), only its dependencies. Spring Boot can manage that for you.</p>
+<pre><code class="language-xml">&lt;dependency&gt;
+  &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+  &lt;artifactId&gt;spring-boot-docker-compose&lt;/artifactId&gt;
+  &lt;optional&gt;true&lt;/optional&gt;   &lt;!-- not packaged into the production jar --&gt;
+&lt;/dependency&gt;</code></pre>
+<pre class="mermaid">sequenceDiagram
+  participant IDE as IDE runs Application.main
+  participant SB as Spring Boot
+  participant DC as docker compose
+  participant PG as postgres container
+  IDE->>SB: start
+  SB->>DC: finds compose.yaml, runs docker compose up
+  DC->>PG: start, wait until healthy
+  SB->>DC: docker compose ps (ports, env)
+  SB->>SB: creates JdbcConnectionDetails from the container
+  SB-->>IDE: DataSource points at localhost mapped port
+  IDE->>SB: shutdown
+  SB->>DC: docker compose stop
+</pre>
+<ul>
+<li>No <code>spring.datasource.url</code> needed: Boot recognises well-known images (postgres, mysql, redis, mongo, rabbitmq, kafka, elasticsearch, zipkin…) and creates <b>service connections</b> (<code>ConnectionDetails</code> beans) from the running container.</li>
+<li>Properties: <code>spring.docker.compose.file</code>, <code>spring.docker.compose.lifecycle-management</code> (<code>start-and-stop</code> default, <code>start-only</code>, <code>none</code>), <code>spring.docker.compose.skip.in-tests</code> (true by default).</li>
+<li>For tests, use <b>Testcontainers</b> with <code>@ServiceConnection</code> instead (see <a href="spring-testing.html">Spring testing</a>). You can even reuse the Testcontainers config at dev time with <code>SpringApplication.from(Application::main).with(TestcontainersConfig.class)</code>.</li>
+<li>In the compose file, leave the <code>app</code> service out (or put it behind a profile) if Boot itself is the app.</li>
+</ul>
+
+<h2 id="health">Health checks and graceful shutdown <span class="lvl l3">Deep dive</span></h2>
+<p>"The process is running" is not the same as "the app can serve requests". A health check lets the platform ask the app itself.</p>
+<ul>
+<li><b>Dockerfile <code>HEALTHCHECK</code></b> / Compose <code>healthcheck</code>: Docker runs a command inside the container; status becomes <code>healthy</code>/<code>unhealthy</code>. Compose uses it for <code>depends_on: condition: service_healthy</code>. Plain Docker does <b>not</b> restart an unhealthy container by itself.</li>
+<li>The command must exist in the image. JRE-only and distroless images may lack curl/wget; options are a tiny Java health client, installing curl (bigger surface), or relying on the orchestrator instead.</li>
+<li><b>Kubernetes ignores <code>HEALTHCHECK</code></b> and uses liveness/readiness/startup probes, which map to Actuator's <code>/actuator/health/liveness</code> and <code>/readiness</code> groups (enabled automatically on Kubernetes). See <a href="arch-kubernetes.html">the Kubernetes page</a>.</li>
+</ul>
+<pre><code class="language-yaml"># compose healthcheck for the app, if the image has wget (e.g. Alpine-based)
+healthcheck:
+  test: ["CMD", "wget", "-qO-", "http://localhost:8080/actuator/health"]
+  interval: 10s
+  start_period: 40s     # JVM warm-up: failures here don't count
+  retries: 3</code></pre>
+<pre class="mermaid">sequenceDiagram
+  participant D as docker stop
+  participant J as java PID 1
+  participant S as Spring Boot
+  D->>J: SIGTERM
+  J->>S: shutdown hook
+  S->>S: stop accepting new requests, finish in-flight ones
+  S->>S: close pools, flush, stop
+  J-->>D: exit 143 (128 + SIGTERM 15)
+  Note over D,J: if still alive after stop-timeout, SIGKILL, exit 137
+</pre>
+<p>Exit code cheat sheet: <b>0</b> clean, <b>1</b> app error, <b>137</b> = 128+9 killed (OOMKilled or SIGKILL after timeout; check <code>docker inspect --format '{{.State.OOMKilled}}'</code>), <b>143</b> = 128+15 terminated by SIGTERM.</p>
+
+<h2 id="security">Image security <span class="lvl l3">Deep dive</span></h2>
+<p>Every package in your image is something an attacker can use and something a scanner will flag. Smaller image, fewer problems.</p>
+<pre class="mermaid">flowchart LR
+  A["Minimal base (JRE, distroless)"] --> B[Non-root user, read-only fs]
+  B --> C["No secrets in layers (secret mounts, runtime env)"]
+  C --> D["Scan: Trivy or Docker Scout in CI"]
+  D --> E["Sign and attest (cosign, SBOM, provenance)"]
+  E --> F["Rebuild regularly for base patches"]
+</pre>
+<h3>Scanning</h3>
+<pre><code class="language-bash">trivy image --severity HIGH,CRITICAL --exit-code 1 ghcr.io/acme/orders:1.4.0   # fail the build
+trivy fs --scanners vuln,secret,misconfig .                                      # scan repo, Dockerfile, deps
+docker scout cves orders:dev                                                     # Docker Scout
+docker scout recommendations orders:dev                                          # suggests a better base image</code></pre>
+<p>Scanners compare the OS packages and the jars in your image against CVE (Common Vulnerabilities and Exposures) databases. Most findings come from the base image, so a <code>--pull</code> rebuild often fixes them. Artifact Registry and Artifactory (Xray) can also scan on push.</p>
+
+<h3>Secrets</h3>
+<div class="grid2">
+<div class="card"><h4>Leaks</h4>
+<pre><code class="language-dockerfile">ENV DB_PASSWORD=s3cr3t          # in image config
+ARG NPM_TOKEN                   # in history
+COPY settings.xml /root/.m2/    # in a layer
+RUN rm /root/.m2/settings.xml   # still in the previous layer!</code></pre></div>
+<div class="card"><h4>Safe</h4>
+<pre><code class="language-dockerfile"># build time: BuildKit secret mount
+RUN --mount=type=secret,id=maven_settings,target=/root/.m2/settings.xml \
+    ./mvnw package
+# run time: inject from the platform
+#   env var from Secret Manager / K8s Secret
+#   or a mounted file read by Spring
+#   (spring.config.import=configtree:/run/secrets/)</code></pre></div>
+</div>
+<h3>Hardening checklist</h3>
+<ul>
+<li>Run as non-root (<code>USER</code>), drop capabilities, <code>no-new-privileges</code>, read-only root filesystem.</li>
+<li>Pin base images by version, ideally by digest, and let Dependabot/Renovate bump them (<a href="devops-cicd.html#supply">supply chain</a>).</li>
+<li>Do not install debugging tools "just in case" in the production image.</li>
+<li>Never mount <code>/var/run/docker.sock</code> into an app container: that is root on the host.</li>
+<li>Generate an SBOM (Software Bill Of Materials): <code>docker buildx build --sbom=true --provenance=mode=max …</code>, or <code>java -Djarmode=tools -jar app.jar sbom</code> if your Boot build embeds one (CycloneDX plugin).</li>
+</ul>
+
+<h2 id="debug">Debugging containers <span class="lvl l3">Deep dive</span></h2>
+<p>When a container misbehaves, work from the outside in: is it running, what did it say, what does it see, what does it use.</p>
+<pre class="mermaid">flowchart TB
+  A[Container problem] --> B{"docker ps -a: running?"}
+  B -->|"Exited"| C["docker logs, exit code via docker inspect"]
+  C --> C1{"137?"}
+  C1 -->|yes| C2["OOMKilled: raise limit or lower MaxRAMPercentage"]
+  C1 -->|no| C3["Read the stack trace: config, DB unreachable"]
+  B -->|"Running but broken"| D["docker exec -it name sh"]
+  D --> E["env, cat config, curl localhost:8080/actuator/health"]
+  B -->|"Slow"| F["docker stats: CPU and memory vs limit"]
+</pre>
+<pre><code class="language-bash">docker logs -f --tail 200 orders           # stdout/stderr (log to stdout, not files!)
+docker inspect orders | less               # config, env, mounts, IP, State, OOMKilled
+docker exec -it orders sh                  # a shell (if the image has one)
+docker exec orders env | sort
+docker stats orders                        # live CPU, memory vs limit, network
+docker cp orders:/tmp/heap.hprof .         # copy a file out
+docker run --rm -it --entrypoint sh orders:dev   # start a broken image with a shell instead
+docker events                              # what Docker is doing (restarts, kills)
+docker system df &amp;&amp; docker system prune    # disk space used by images, caches</code></pre>
+<h3>Images without a shell (distroless)</h3>
+<ul>
+<li>Attach a tool container to the same PID and network namespaces: <code>docker run --rm -it --pid=container:orders --network=container:orders nicolaka/netshoot</code>.</li>
+<li>Docker Desktop's <code>docker debug orders</code> gives a toolbox shell into any container. Distroless offers <code>:debug</code> tags with a busybox shell. On Kubernetes: <code>kubectl debug</code> with an ephemeral container.</li>
+<li>Java tools: run a JDK image with <code>--pid=container:orders</code> and use <code>jcmd</code>; it must run as the same UID and see the same <code>/tmp</code>, so sharing a tmpfs/volume for <code>/tmp</code> helps. Simpler: JFR plus Actuator endpoints.</li>
+</ul>
+<h3>Remote debugging from the IDE</h3>
+<pre><code class="language-bash">docker run -p 8080:8080 -p 127.0.0.1:5005:5005 \
+  -e JAVA_TOOL_OPTIONS="-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=*:5005" \
+  orders:dev
+# IntelliJ: Run, Edit Configurations, Remote JVM Debug, localhost:5005</code></pre>
+<p>JDWP (Java Debug Wire Protocol) gives full control of the JVM to whoever connects: only bind to localhost and never enable it in production.</p>
+
+<h2 id="oci">OCI standards and the runtime stack <span class="lvl l3">Deep dive</span></h2>
+<p>"Docker image" is a nickname. The formats are open standards from the <b>OCI</b> (Open Container Initiative, Linux Foundation), which is why an image built by Docker, Buildpacks, Jib or Podman runs on Kubernetes, Cloud Run or anywhere else.</p>
+<table>
+<tr><th>Spec</th><th>Defines</th></tr>
+<tr><td><b>Image spec</b></td><td>Manifest (list of layer digests + config digest), config JSON (env, entrypoint, user, history), layers as tar archives, image index for multi-platform</td></tr>
+<tr><td><b>Runtime spec</b></td><td>How to run an unpacked "bundle" (rootfs + <code>config.json</code>): namespaces, cgroups, mounts. Reference implementation: <b>runc</b></td></tr>
+<tr><td><b>Distribution spec</b></td><td>The HTTP API to push/pull blobs and manifests (<code>/v2/&lt;name&gt;/manifests/&lt;ref&gt;</code>). Registries can also store other "artifacts": Helm charts, SBOMs, signatures</td></tr>
+</table>
+<pre class="mermaid">flowchart LR
+  CLI[docker CLI] -->|REST API| DD[dockerd]
+  DD --> CD[containerd]
+  K[Kubernetes kubelet] -->|"CRI (Container Runtime Interface)"| CD
+  CD --> SH[containerd-shim]
+  SH --> RC[runc]
+  RC -->|"clone() with namespaces, cgroups"| P[Your JVM process]
+</pre>
+<ul>
+<li><b>containerd</b> manages images and container lifecycles; Kubernetes talks to it directly (dockershim was removed in Kubernetes 1.24), so Docker itself is not needed on cluster nodes. Images built with Docker still run unchanged.</li>
+<li><b>runc</b> creates the process with namespaces and cgroups, then exits; the shim keeps stdio and the exit code.</li>
+<li>Alternatives: <b>Podman</b> (daemonless, rootless, Docker-compatible CLI), <b>Buildah</b>, <b>Kaniko</b>/BuildKit in-cluster builds, <b>gVisor</b> or <b>Kata Containers</b> for stronger isolation.</li>
+<li>Pull by digest and inspect a manifest: <code>docker buildx imagetools inspect --raw eclipse-temurin:25-jre</code>.</li>
+</ul>
+
+<h2 id="qa">Interview questions <span class="lvl l3">Deep dive</span></h2>
+<details class="qa"><summary><span class="qn">Q1</span>What is the difference between a container and a VM?</summary><div class="ans">A VM runs a full guest OS on a hypervisor that virtualizes hardware. A container is an isolated process on the host kernel, using namespaces (what it sees) and cgroups (what it may use). Containers are smaller and start faster; VMs isolate more strongly. In the cloud you often run containers <em>inside</em> VMs.</div></details>
+<details class="qa"><summary><span class="qn">Q2</span>Image vs container vs layer?</summary><div class="ans">An image is a read-only, content-addressed stack of layers plus a config (entrypoint, env, user). A layer is the filesystem diff produced by one RUN/COPY/ADD. A container is a running instance of an image with a thin writable layer on top (copy-on-write).</div></details>
+<details class="qa"><summary><span class="qn">Q3</span>How do you make Docker builds of a Spring Boot app fast?</summary><div class="ans">Order instructions from rarely to often changing: copy <code>pom.xml</code> and resolve dependencies before copying <code>src/</code>; extract the Boot jar into layers (<code>-Djarmode=tools extract --layers</code>) so dependencies are a separate, cached layer; use BuildKit cache mounts for <code>~/.m2</code>; use <code>.dockerignore</code>; in CI use a registry or GHA (GitHub Actions) cache backend.</div></details>
+<details class="qa"><summary><span class="qn">Q4</span>ENTRYPOINT vs CMD, and why exec form?</summary><div class="ans">ENTRYPOINT is the executable; CMD supplies default arguments (overridable on <code>docker run</code>). Exec form <code>["java","-jar","app.jar"]</code> makes java PID 1 so it receives SIGTERM and Spring can shut down gracefully. Shell form makes <code>/bin/sh</code> PID 1, which does not forward signals, so the app gets SIGKILLed after the timeout.</div></details>
+<details class="qa"><summary><span class="qn">Q5</span>Your container keeps restarting with exit code 137. What do you check?</summary><div class="ans">137 = killed by SIGKILL. Check <code>docker inspect … State.OOMKilled</code> (or Kubernetes <code>OOMKilled</code> reason). Usually total JVM memory (heap + Metaspace + threads + direct buffers) exceeded the limit: lower <code>MaxRAMPercentage</code>, raise the limit, check for native memory growth (<code>-XX:NativeMemoryTracking=summary</code>). It can also be a liveness probe killing a slow-starting app.</div></details>
+<details class="qa"><summary><span class="qn">Q6</span>How does the JVM decide heap size and CPU count in a container?</summary><div class="ans">With container support (default since JDK 10) it reads cgroup limits. Max heap defaults to 25% of the memory limit (<code>MaxRAMPercentage</code>); <code>availableProcessors()</code> comes from the CPU quota (shares are ignored since JDK 19). Set <code>MaxRAMPercentage</code> around 75 and, if needed, <code>ActiveProcessorCount</code>.</div></details>
+<details class="qa"><summary><span class="qn">Q7</span>Why can two containers on the default bridge not reach each other by name?</summary><div class="ans">Only user-defined networks get Docker's embedded DNS server, which resolves container and service names. Create a network (<code>docker network create</code>) or use Compose, which creates one per project. Also remember <code>localhost</code> inside a container is the container itself.</div></details>
+<details class="qa"><summary><span class="qn">Q8</span>How do you keep secrets out of images?</summary><div class="ans">Never via ENV, ARG or COPY (they persist in config, history or layers, even if deleted later). At build time use BuildKit <code>--mount=type=secret</code>; at run time inject via environment or mounted files from a secret manager (GCP Secret Manager, Kubernetes Secrets, Vault). Scan images for secrets with Trivy.</div></details>
+<details class="qa"><summary><span class="qn">Q9</span>Dockerfile vs Buildpacks vs Jib?</summary><div class="ans">Dockerfile: full control, you maintain it. Buildpacks (<code>spring-boot:build-image</code>): no Dockerfile, sane defaults (layering, non-root, memory calculator), centrally patched base images, needs Docker. Jib: Maven/Gradle plugin, no Docker daemon, reproducible, fast incremental layers; less flexible for OS packages.</div></details>
+<details class="qa"><summary><span class="qn">Q10</span>What is OCI and why does it matter?</summary><div class="ans">The Open Container Initiative defines the image format, runtime and distribution (registry API) specs. Because of it, images from any builder run on any compliant runtime (containerd/runc, CRI-O, Podman) and registries are interchangeable. Kubernetes dropping dockershim did not break Docker-built images for this reason.</div></details>
+<details class="qa"><summary><span class="qn">Q11</span>How do you build one image tag for both amd64 and arm64?</summary><div class="ans"><code>docker buildx build --platform linux/amd64,linux/arm64 --push</code>. The tag points to an image index listing one manifest per platform. For Java, build the jar once on the native platform (<code>FROM --platform=$BUILDPLATFORM</code>) and only vary the JRE base.</div></details>
+
+<h2 id="sources">Sources and further reading</h2>
+<ul class="sources">
+<li><a href="https://docs.docker.com/get-started/docker-overview/">Docker docs: Docker overview and architecture</a></li>
+<li><a href="https://docs.docker.com/reference/dockerfile/">Docker docs: Dockerfile reference</a></li>
+<li><a href="https://docs.docker.com/build/building/best-practices/">Docker docs: Building best practices</a></li>
+<li><a href="https://docs.docker.com/build/cache/">Docker docs: Build cache</a> and <a href="https://docs.docker.com/build/building/secrets/">Build secrets</a></li>
+<li><a href="https://docs.docker.com/build/building/multi-platform/">Docker docs: Multi-platform builds</a></li>
+<li><a href="https://docs.docker.com/engine/network/">Docker docs: Networking</a> and <a href="https://docs.docker.com/engine/storage/">Storage (volumes, bind mounts)</a></li>
+<li><a href="https://docs.docker.com/compose/">Docker docs: Docker Compose</a></li>
+<li><a href="https://docs.docker.com/scout/">Docker Scout</a>, <a href="https://trivy.dev/">Trivy</a></li>
+<li><a href="https://docs.spring.io/spring-boot/reference/packaging/container-images/dockerfiles.html">Spring Boot reference: Dockerfiles</a> and <a href="https://docs.spring.io/spring-boot/reference/packaging/container-images/efficient-images.html">Efficient container images</a></li>
+<li><a href="https://docs.spring.io/spring-boot/maven-plugin/build-image.html">Spring Boot Maven plugin: Packaging OCI images</a></li>
+<li><a href="https://docs.spring.io/spring-boot/reference/features/dev-services.html">Spring Boot reference: Development-time services (Docker Compose)</a></li>
+<li><a href="https://github.com/GoogleContainerTools/jib">Jib on GitHub</a>, <a href="https://github.com/GoogleContainerTools/distroless">Distroless images</a></li>
+<li><a href="https://opencontainers.org/">Open Container Initiative specifications</a></li>
+<li><a href="https://www.baeldung.com/docker-layers-spring-boot">Baeldung: Reusing Docker layers with Spring Boot</a>, <a href="https://www.baeldung.com/java-docker-jvm-heap-size">Baeldung: JVM heap size in containers</a></li>
+</ul>
+</main>
+</body>
+</html>

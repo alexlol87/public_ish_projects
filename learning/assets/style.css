@@ -133,3 +133,11 @@ dl.gloss dd { margin: 0; }
 :root[data-theme="dark"] .hljs-attr, :root[data-theme="dark"] .hljs-name, :root[data-theme="dark"] .hljs-tag { color: #79c0ff; }
 .grid2 > * { min-width: 0; }
 :not(pre) > code { overflow-wrap: anywhere; }
+/* difficulty badges on section headings: <h2>Title <span class="lvl l1">Basics</span></h2> */
+.lvl { display: inline-block; font-size: .7rem; font-weight: 600; padding: 2px 8px; border-radius: 10px; margin-left: 8px; vertical-align: middle; letter-spacing: .02em; }
+.lvl.l1 { background: var(--ok-soft); color: var(--ok); }
+.lvl.l2 { background: var(--warn-soft); color: var(--warn); }
+.lvl.l3 { background: var(--bad-soft); color: var(--bad); }
+.tldr { background: var(--panel); border: 1px solid var(--border); border-left: 4px solid var(--ok); border-radius: 0 10px 10px 0; padding: 12px 18px; margin: 16px 0; }
+.tldr > :first-child { margin-top: 0; } .tldr > :last-child { margin-bottom: 0; }
+.sources { font-size: .9rem; } .sources li { margin: 3px 0; }

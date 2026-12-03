@@ -1,0 +1,538 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Classes, types and modern Java</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"></script>
+<script src="assets/site.js"></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs></svg>
+<main>
+<h1>Classes, types and modern Java</h1>
+<p class="lead">The Java type system from primitives to sealed hierarchies, generics, records and pattern matching, plus every language feature from Java 8 to Java 25 with its JEP (JDK Enhancement Proposal) number. After this page you can read and write idiomatic Java 25 and explain why each feature exists.</p>
+<div class="tldr"><b>In 30 seconds</b><ul>
+<li>Java has 8 <b>primitive</b> types (values) and <b>reference</b> types (pointers to objects). Java is always <b>pass-by-value</b>; for objects the value passed is the reference.</li>
+<li>There are many kinds of classes: nested, inner, anonymous, abstract, enums, <b>records</b> (data carriers, Java 16) and <b>sealed</b> types (closed hierarchies, Java 17).</li>
+<li><b>Generics</b> are checked at compile time and erased at runtime. Remember PECS: Producer <code>extends</code>, Consumer <code>super</code>.</li>
+<li><code>switch</code> grew from a jump table into <b>pattern matching</b>: records + sealed + switch give you exhaustive, type-safe data handling (Java 21).</li>
+<li>Java 22–25 removed ceremony: <code>_</code> for unused variables, code before <code>super(...)</code>, <code>void main()</code> without a class, and <code>import module</code>.</li>
+</ul></div>
+
+<h2 id="types">Primitive vs reference types <span class="lvl l1">Basics</span></h2>
+<p>A primitive is the thing itself (a number written on paper). A reference is an address on paper that points to a house (the object on the heap).</p>
+<table>
+<tr><th>Primitive</th><th>Size</th><th>Default</th><th>Wrapper</th></tr>
+<tr><td><code>byte</code> / <code>short</code></td><td>8 / 16 bit</td><td>0</td><td><code>Byte</code> / <code>Short</code></td></tr>
+<tr><td><code>int</code></td><td>32 bit</td><td>0</td><td><code>Integer</code></td></tr>
+<tr><td><code>long</code></td><td>64 bit</td><td>0L</td><td><code>Long</code></td></tr>
+<tr><td><code>float</code> / <code>double</code></td><td>32 / 64 bit IEEE 754</td><td>0.0</td><td><code>Float</code> / <code>Double</code></td></tr>
+<tr><td><code>char</code></td><td>16 bit UTF-16 code unit</td><td>'\u0000'</td><td><code>Character</code></td></tr>
+<tr><td><code>boolean</code></td><td>JVM-dependent</td><td>false</td><td><code>Boolean</code></td></tr>
+</table>
+<ul>
+<li>Primitives cannot be <code>null</code>, have no methods, and are stored inline (in a local variable, a field, or an array slot).</li>
+<li>Reference types: classes, interfaces, arrays, enums, records. Default value <code>null</code>.</li>
+<li><code>==</code> on primitives compares values; on references it compares <i>identity</i> (same object). Use <code>equals</code> for value comparison.</li>
+<li>Money: never <code>double</code> (0.1 + 0.2 = 0.30000000000000004). Use <code>BigDecimal</code> or <code>long</code> cents.</li>
+</ul>
+
+<h3>Wrappers and autoboxing</h3>
+<p>Since Java 5 the compiler converts automatically between <code>int</code> and <code>Integer</code> (<b>boxing</b>) and back (<b>unboxing</b>). Convenient, but it hides allocations and <code>NullPointerException</code>s.</p>
+<pre><code class="language-java">Integer a = 127, b = 127;
+System.out.println(a == b);        // true: Integer.valueOf caches -128..127
+Integer c = 128, d = 128;
+System.out.println(c == d);        // false: two different objects
+System.out.println(c.equals(d));   // true
+
+Map&lt;String, Integer&gt; stock = new HashMap&lt;&gt;();
+int n = stock.get("apple");        // NullPointerException: unboxing null
+
+long sum = 0L;                     // good
+Long slow = 0L;                    // bad in a loop: every += creates a new Long
+for (int i = 0; i &lt; 1_000_000; i++) slow += i;</code></pre>
+
+<h2 id="pass-by-value">Java is always pass-by-value <span class="lvl l1">Basics</span></h2>
+<p>When you call a method, Java copies what is in the variable. For an object variable, what is in it is the address, so the method gets a copy of the address: it can change the house, but cannot make your variable point to a different house.</p>
+<figure>
+<svg viewBox="0 0 760 170" role="img" aria-label="Caller and method each hold a copy of the same reference pointing to one object">
+  <rect class="box2" x="10" y="20" width="200" height="56" rx="8"/><text x="110" y="44" text-anchor="middle" font-weight="600">caller stack</text><text x="110" y="64" text-anchor="middle" font-size="13">list = @A1</text>
+  <rect class="box2" x="10" y="96" width="200" height="56" rx="8"/><text x="110" y="120" text-anchor="middle" font-weight="600">method stack</text><text x="110" y="140" text-anchor="middle" font-size="13">param = @A1 (copy)</text>
+  <rect class="box3" x="420" y="50" width="220" height="70" rx="8"/><text x="530" y="78" text-anchor="middle" font-weight="600">heap @A1</text><text x="530" y="100" text-anchor="middle" font-size="13">ArrayList ["x"]</text>
+  <path class="line" d="M210,48 L418,74" marker-end="url(#ah)"/>
+  <path class="line" d="M210,124 L418,100" marker-end="url(#ah)"/>
+  <text x="660" y="80" font-size="12" class="muted">param.add() is</text><text x="660" y="96" font-size="12" class="muted">visible to caller;</text><text x="660" y="112" font-size="12" class="muted">param = new ... is not</text>
+</svg>
+</figure>
+<pre><code class="language-java">static void modify(List&lt;String&gt; param) {
+    param.add("y");              // changes the shared object: caller sees it
+    param = new ArrayList&lt;&gt;();   // only changes the local copy
+    param.add("z");              // caller never sees "z"
+}
+var list = new ArrayList&lt;&gt;(List.of("x"));
+modify(list);                    // list = [x, y]</code></pre>
+
+<h2 id="kinds">Kinds of classes <span class="lvl l1">Basics</span></h2>
+<p>Java offers a toolbox of class shapes. Pick the most restrictive one that works: fewer possibilities means fewer bugs.</p>
+<pre class="mermaid">flowchart TD
+  T["Type declarations"] --> C["class"]
+  T --> I["interface"]
+  T --> E["enum (fixed set of instances)"]
+  T --> R["record (immutable data, Java 16)"]
+  C --> TL["top-level"]
+  C --> N["nested"]
+  N --> SN["static nested: no outer instance"]
+  N --> IN["inner: has Outer.this"]
+  N --> LC["local: inside a method"]
+  N --> AN["anonymous: new X() { ... }"]
+  C --> MOD["modifiers: abstract, final, sealed, non-sealed"]
+</pre>
+<pre><code class="language-java">public class Outer {
+    private int counter;
+
+    static class Config { }                 // static nested: like a top-level class in Outer's namespace
+    class Cursor { int pos() { return counter; } }  // inner: holds hidden ref Outer.this
+
+    Runnable task() {
+        int base = 10;                      // must be effectively final to be captured
+        class Local implements Runnable {   // local class
+            public void run() { System.out.println(base + counter); }
+        }
+        return new Local();
+    }
+
+    Comparator&lt;String&gt; byLength() {
+        return new Comparator&lt;&gt;() {         // anonymous class (diamond allowed since Java 9)
+            public int compare(String a, String b) { return Integer.compare(a.length(), b.length()); }
+        };
+        // modern: return Comparator.comparingInt(String::length);
+    }
+}
+var cfg = new Outer.Config();
+var cur = new Outer().new Cursor();        // inner needs an outer instance</code></pre>
+<div class="callout warn"><b class="t">Inner classes leak</b>An inner (non-static) class keeps a reference to its outer object. A long-lived listener or cached inner instance keeps the whole outer object alive. Make nested classes <code>static</code> unless you really need <code>Outer.this</code>.</div>
+<table>
+<tr><th>Kind</th><th>Can be instantiated?</th><th>Use for</th></tr>
+<tr><td><code>abstract class</code></td><td>No, only subclasses</td><td>Shared state + partial implementation (template method)</td></tr>
+<tr><td><code>final class</code></td><td>Yes, no subclasses</td><td>Value types, security (<code>String</code> is final)</td></tr>
+<tr><td><code>interface</code></td><td>No</td><td>Contracts; multiple inheritance of type</td></tr>
+<tr><td><code>enum</code></td><td>No (fixed constants)</td><td>Fixed sets: status, type codes, singletons</td></tr>
+<tr><td><code>record</code></td><td>Yes, implicitly final</td><td>Immutable data: DTOs, value objects, keys</td></tr>
+<tr><td><code>sealed</code></td><td>Depends</td><td>Closed hierarchies for exhaustive switch</td></tr>
+</table>
+
+<h2 id="interfaces">Interfaces: default, static and private methods <span class="lvl l1">Basics</span></h2>
+<p>An interface started as a pure contract. Java 8 let it carry behaviour (so <code>Collection</code> could gain <code>stream()</code> without breaking every implementation), Java 9 added private helpers.</p>
+<pre><code class="language-java">public interface PriceRule {
+    BigDecimal apply(BigDecimal price);                 // abstract
+
+    default PriceRule andThen(PriceRule next) {         // Java 8: default
+        return p -&gt; next.apply(apply(p));
+    }
+    static PriceRule discount(int percent) {            // Java 8: static factory
+        return p -&gt; p.multiply(factor(percent));
+    }
+    private static BigDecimal factor(int percent) {     // Java 9: private helper
+        return BigDecimal.valueOf(100 - percent, 2);
+    }
+}
+PriceRule rule = PriceRule.discount(10).andThen(p -&gt; p.setScale(2, RoundingMode.HALF_UP));</code></pre>
+<ul>
+<li>Interfaces have no instance state: fields are implicitly <code>public static final</code>.</li>
+<li>Diamond problem: if two interfaces give the same default method, the class must override it and can pick one with <code>A.super.method()</code>.</li>
+<li>A <b>functional interface</b> has exactly one abstract method and can be implemented by a lambda (<code>@FunctionalInterface</code> makes the compiler check it).</li>
+</ul>
+
+<h2 id="enums">Enums <span class="lvl l1">Basics</span></h2>
+<p>An enum is a class with a fixed, known list of instances, created once when the class initialises.</p>
+<pre><code class="language-java">public enum OrderStatus {
+    NEW("N") { @Override boolean canCancel() { return true; } },
+    PAID("P"),
+    SHIPPED("S");
+
+    private final String code;
+    OrderStatus(String code) { this.code = code; }
+    boolean canCancel() { return false; }
+    String code() { return code; }
+
+    static OrderStatus fromCode(String c) {
+        return Arrays.stream(values()).filter(s -&gt; s.code.equals(c)).findFirst()
+                .orElseThrow(() -&gt; new IllegalArgumentException(c));
+    }
+}
+EnumMap&lt;OrderStatus, Long&gt; counts = new EnumMap&lt;&gt;(OrderStatus.class);   // array-backed, very fast
+EnumSet&lt;OrderStatus&gt; open = EnumSet.of(OrderStatus.NEW, OrderStatus.PAID); // a bit set</code></pre>
+<div class="callout ok"><b class="t">Persist names, not ordinals</b>With JPA use <code>@Enumerated(EnumType.STRING)</code>. <code>ORDINAL</code> (the default) breaks as soon as someone reorders the constants.</div>
+
+<h2 id="equality">equals, hashCode and immutability <span class="lvl l2">How it works</span></h2>
+<p>Hash-based collections find an object in two steps: <code>hashCode()</code> picks the bucket, <code>equals()</code> finds the match inside it. If two equal objects return different hash codes, the map looks in the wrong bucket and "loses" them.</p>
+<p><b>Contract</b>: <code>a.equals(b)</code> ⇒ <code>a.hashCode() == b.hashCode()</code>. <code>equals</code> must be reflexive, symmetric, transitive, consistent, and <code>x.equals(null)</code> is false.</p>
+<pre><code class="language-java">public final class Money {                       // final: no subclass can break equals
+    private final BigDecimal amount;             // final fields
+    private final Currency currency;
+
+    public Money(BigDecimal amount, Currency currency) {
+        this.amount = Objects.requireNonNull(amount).stripTrailingZeros();
+        this.currency = Objects.requireNonNull(currency);
+    }
+    public Money plus(Money o) { return new Money(amount.add(o.amount), currency); } // returns new object
+
+    @Override public boolean equals(Object o) {
+        return o instanceof Money m &amp;&amp; amount.equals(m.amount) &amp;&amp; currency.equals(m.currency);
+    }
+    @Override public int hashCode() { return Objects.hash(amount, currency); }
+}
+// In Java 16+ the whole class is: record Money(BigDecimal amount, Currency currency) { ... }</code></pre>
+<div class="callout bad"><b class="t">Mutable keys</b>Putting an object in a <code>HashSet</code> and then changing a field used in <code>hashCode</code> makes it unfindable: <code>set.contains(obj)</code> returns false, and <code>remove</code> fails. Keys should be immutable. JPA entities: base <code>equals</code> on a business key or the ID with care (see <a href="jpa-hibernate.html">JPA</a>).</div>
+<h3>Immutability checklist</h3>
+<ul>
+<li>Class <code>final</code> (or private constructor), all fields <code>private final</code>, no setters.</li>
+<li>Defensive copies of mutable inputs and outputs: <code>this.items = List.copyOf(items)</code>.</li>
+<li>Immutable objects are automatically thread-safe and safe as map keys and cache values. Final fields also get a visibility guarantee from the JMM (Java Memory Model, see <a href="multithreading.html#jmm">multithreading</a>).</li>
+<li><code>List.of(...)</code> / <code>Map.of(...)</code> (Java 9) are unmodifiable and reject <code>null</code>. <code>Collections.unmodifiableList</code> is only a read-only <i>view</i> of a list that may still change underneath.</li>
+</ul>
+
+<h2 id="generics">Generics: bounds, wildcards, erasure <span class="lvl l2">How it works</span></h2>
+<p>Generics are labels on boxes: <code>List&lt;Order&gt;</code> tells the compiler only orders go in, so you never need a cast when taking one out. The label is checked at compile time and then removed (erased).</p>
+<pre><code class="language-java">// generic class and method
+public class Box&lt;T&gt; {
+    private T value;
+    public static &lt;T extends Comparable&lt;? super T&gt;&gt; T max(List&lt;? extends T&gt; list) {
+        T best = list.getFirst();                        // Java 21 SequencedCollection
+        for (T t : list) if (t.compareTo(best) &gt; 0) best = t;
+        return best;
+    }
+}</code></pre>
+<h3>Wildcards and PECS</h3>
+<p><code>List&lt;Integer&gt;</code> is <b>not</b> a <code>List&lt;Number&gt;</code> (otherwise you could add a <code>Double</code> to a list of integers). Wildcards give flexibility. <b>PECS</b> = <i>Producer Extends, Consumer Super</i>.</p>
+<pre><code class="language-java">// src PRODUCES Ts (we read): extends.  dst CONSUMES Ts (we write): super.
+static &lt;T&gt; void copy(List&lt;? super T&gt; dst, List&lt;? extends T&gt; src) {
+    for (T t : src) dst.add(t);
+}
+List&lt;Number&gt; nums = new ArrayList&lt;&gt;();
+copy(nums, List.of(1, 2, 3));        // T = Integer: Integer list produces, Number list consumes
+
+double sum(Collection&lt;? extends Number&gt; c) {   // read only: iterate, read as Number
+    return c.stream().mapToDouble(Number::doubleValue).sum();
+}
+void fill(List&lt;? super Integer&gt; l) { l.add(42); }  // write only: reading gives Object</code></pre>
+<table>
+<tr><th>Declaration</th><th>Read as</th><th>Add?</th></tr>
+<tr><td><code>List&lt;T&gt;</code></td><td>T</td><td>T</td></tr>
+<tr><td><code>List&lt;? extends T&gt;</code></td><td>T</td><td>nothing (only null)</td></tr>
+<tr><td><code>List&lt;? super T&gt;</code></td><td>Object</td><td>T and subtypes</td></tr>
+<tr><td><code>List&lt;?&gt;</code></td><td>Object</td><td>nothing</td></tr>
+</table>
+<h3>Type erasure</h3>
+<p>After compilation <code>List&lt;String&gt;</code> and <code>List&lt;Integer&gt;</code> are both just <code>List</code>; the compiler inserts casts. Consequences:</p>
+<ul>
+<li>No <code>new T()</code>, no <code>new T[]</code>, no <code>instanceof List&lt;String&gt;</code>, no overloads that differ only by type argument (<code>m(List&lt;String&gt;)</code> vs <code>m(List&lt;Integer&gt;)</code>).</li>
+<li>Pass a <code>Class&lt;T&gt;</code> token when you need the type at runtime (<code>objectMapper.readValue(json, Order.class)</code>). For nested generics Jackson uses <code>TypeReference&lt;List&lt;Order&gt;&gt;</code>, Spring uses <code>ParameterizedTypeReference</code>; both capture the type via an anonymous subclass, whose superclass signature survives erasure.</li>
+<li>Raw types (<code>List</code> without <code>&lt;&gt;</code>) exist only for pre-Java 5 compatibility. Avoid; they disable checks.</li>
+</ul>
+
+<h2 id="records">Records in depth <span class="lvl l2">How it works</span></h2>
+<p>A record (Java 16, JEP 395) is a named tuple: you declare the components and the compiler writes the constructor, accessors, <code>equals</code>, <code>hashCode</code> and <code>toString</code>. Think of it as "this class is exactly its data".</p>
+<div class="grid2">
+<div class="card"><h4>Before (Java 8 style)</h4>
+<pre><code class="language-java">public final class Point {
+  private final int x, y;
+  public Point(int x, int y) {
+    this.x = x; this.y = y;
+  }
+  public int x() { return x; }
+  public int y() { return y; }
+  @Override public boolean equals(Object o) {...}
+  @Override public int hashCode() {...}
+  @Override public String toString() {...}
+}</code></pre></div>
+<div class="card"><h4>After (Java 16+)</h4>
+<pre><code class="language-java">public record Point(int x, int y) { }
+
+var p = new Point(1, 2);
+p.x();            // 1  (no "get" prefix)
+p.toString();     // Point[x=1, y=2]
+p.equals(new Point(1, 2)); // true</code></pre></div>
+</div>
+<h3>Compact constructors, extra methods, rules</h3>
+<pre><code class="language-java">public record Email(String value) {
+    public Email {                                  // compact constructor: no parameter list
+        Objects.requireNonNull(value);
+        value = value.trim().toLowerCase();         // reassign the parameter, fields set afterwards
+        if (!value.contains("@")) throw new IllegalArgumentException("bad email: " + value);
+    }
+    public String domain() { return value.substring(value.indexOf('@') + 1); }
+    public static Email of(String s) { return new Email(s); }
+}
+
+public record Order(String id, List&lt;Line&gt; lines) {
+    public Order { lines = List.copyOf(lines); }    // defensive copy: record is only shallowly immutable
+    public Order withLine(Line l) {                 // "wither" returns a new record
+        var copy = new ArrayList&lt;&gt;(lines); copy.add(l);
+        return new Order(id, copy);
+    }
+}</code></pre>
+<ul>
+<li>Records are implicitly <code>final</code>, extend <code>java.lang.Record</code>, cannot declare instance fields beyond components, but can implement interfaces, have static fields/methods, nested types, and annotations.</li>
+<li>Components are <code>private final</code>; arrays inside are still mutable (and <code>equals</code> compares arrays by identity).</li>
+<li>Great as DTOs (Jackson 2.12+ supports them), Spring <code>@ConfigurationProperties</code>, map keys, and multi-value returns. <b>Not</b> suitable as JPA entities (need no-arg constructor and mutability); fine as JPA projections. See <a href="java-streams.html#dto">records as DTOs</a>.</li>
+<li>Local records (declared inside a method) are handy for intermediate stream results.</li>
+</ul>
+
+<h2 id="sealed">Sealed classes and interfaces <span class="lvl l2">How it works</span></h2>
+<p>A sealed type (Java 17, JEP 409) is a guest list: only the named subtypes may extend it. The compiler then knows every possible case, so a <code>switch</code> over it can be checked for completeness. The concurrency page has a short version at <a href="sync-tools.html#sealed">sync-tools → sealed</a>.</p>
+<pre class="mermaid">classDiagram
+  class PaymentResult {
+    &lt;&lt;sealed interface&gt;&gt;
+  }
+  class Approved {
+    &lt;&lt;record&gt;&gt;
+    String txId
+  }
+  class Declined {
+    &lt;&lt;record&gt;&gt;
+    String reason
+  }
+  class Pending {
+    &lt;&lt;non-sealed&gt;&gt;
+  }
+  PaymentResult &lt;|.. Approved
+  PaymentResult &lt;|.. Declined
+  PaymentResult &lt;|.. Pending
+</pre>
+<pre><code class="language-java">public sealed interface PaymentResult permits Approved, Declined, Pending { }
+public record Approved(String txId) implements PaymentResult { }     // records are final
+public record Declined(String reason) implements PaymentResult { }
+public non-sealed class Pending implements PaymentResult { }         // open again for extension</code></pre>
+<p>Each permitted subtype must say <code>final</code>, <code>sealed</code> or <code>non-sealed</code>. If all subtypes are in the same file, <code>permits</code> can be omitted. This "sealed interface + records" combination is Java's version of algebraic data types (sum types).</p>
+
+<h2 id="switch">The evolution of switch <span class="lvl l2">How it works</span></h2>
+<p>Switch went from "jump to a label and fall through" to "match the shape of data and return a value".</p>
+<pre class="mermaid">flowchart LR
+  A["Classic switch (Java 1) - case: + break"] --> B["Arrow labels + switch expressions + yield (Java 14)"]
+  B --> C["Pattern matching for switch (Java 21)"]
+  C --> D["Record patterns, nested (Java 21)"]
+  D --> E["Unnamed pattern _ (Java 22)"]
+  E --> F["Primitive type patterns (preview, Java 23-25)"]
+</pre>
+<h3>1. Classic statement (fall-through)</h3>
+<pre><code class="language-java">String label;
+switch (day) {
+    case SATURDAY:
+    case SUNDAY:
+        label = "weekend";
+        break;                 // forget this and you fall into the next case
+    default:
+        label = "weekday";
+}</code></pre>
+<h3>2. Arrow form and switch expressions (Java 14, JEP 361)</h3>
+<pre><code class="language-java">String label = switch (day) {
+    case SATURDAY, SUNDAY -&gt; "weekend";       // no fall-through, multiple labels
+    case FRIDAY -&gt; {
+        log.info("almost");
+        yield "almost weekend";               // yield returns a value from a block
+    }
+    default -&gt; "weekday";
+};                                            // expression: must be exhaustive</code></pre>
+<h3>3. Pattern matching for switch (Java 21, JEP 441)</h3>
+<pre><code class="language-java">String describe(Object o) {
+    return switch (o) {
+        case null              -&gt; "null!";                    // null can be a case now
+        case Integer i when i &gt; 100 -&gt; "big int " + i;        // guard with when
+        case Integer i         -&gt; "int " + i;
+        case String s          -&gt; "string of length " + s.length();
+        case int[] arr         -&gt; "int array " + arr.length;
+        default                -&gt; "something else";
+    };
+}</code></pre>
+<p>Order matters: more specific cases first. The compiler reports a case that can never match ("dominated").</p>
+<h3>4. Record patterns and exhaustive sealed switch (Java 21, JEP 440)</h3>
+<pre><code class="language-java">sealed interface Shape permits Circle, Rect { }
+record Point(double x, double y) { }
+record Circle(Point center, double r) implements Shape { }
+record Rect(Point topLeft, Point bottomRight) implements Shape { }
+
+double area(Shape s) {
+    return switch (s) {                                   // no default needed: sealed + exhaustive
+        case Circle(var c, double r) -&gt; Math.PI * r * r;
+        case Rect(Point(var x1, var y1), Point(var x2, var y2)) -&gt;   // nested deconstruction
+                Math.abs(x2 - x1) * Math.abs(y2 - y1);
+    };
+}
+// Add "record Triangle(...) implements Shape" to permits: this switch stops compiling. That is the point.</code></pre>
+<h3>5. Unnamed patterns (Java 22)</h3>
+<pre><code class="language-java">case Circle(_, double r) -&gt; Math.PI * r * r;      // don't care about center</code></pre>
+<h3>6. Primitive types in patterns (preview: JEP 455 in 23, 488 in 24, 507 in 25)</h3>
+<pre><code class="language-java">// javac --release 25 --enable-preview
+int status = response.code();
+String msg = switch (status) {
+    case 200 -&gt; "ok";
+    case 404 -&gt; "not found";
+    case int i when i &gt;= 500 -&gt; "server error " + i;   // primitive type pattern
+    case int i -&gt; "other " + i;
+};
+long big = 42L;
+if (big instanceof int small) { /* only matches when the value fits in an int without loss */ }</code></pre>
+
+<h2 id="small-features">instanceof patterns, var, text blocks, unnamed variables <span class="lvl l2">How it works</span></h2>
+<h3>Pattern matching for instanceof (Java 16, JEP 394)</h3>
+<div class="grid2">
+<div class="card"><h4>Before</h4><pre><code class="language-java">if (obj instanceof String) {
+    String s = (String) obj;
+    if (!s.isBlank()) use(s);
+}</code></pre></div>
+<div class="card"><h4>After</h4><pre><code class="language-java">if (obj instanceof String s &amp;&amp; !s.isBlank()) {
+    use(s);
+}
+if (!(obj instanceof Order o)) return;
+o.total();   // o in scope here</code></pre></div>
+</div>
+<h3>var: local type inference (Java 10, JEP 286)</h3>
+<pre><code class="language-java">var orders = new HashMap&lt;String, List&lt;Order&gt;&gt;();     // type is obvious from the right side
+for (var e : orders.entrySet()) { ... }
+try (var in = Files.newBufferedReader(path)) { ... }
+BiFunction&lt;Integer,Integer,Integer&gt; f = (@NonNull var a, var b) -&gt; a + b;  // Java 11: var in lambdas (for annotations)
+
+var x = 1;          // int.   var list = new ArrayList&lt;&gt;();  -&gt; ArrayList&lt;Object&gt;: avoid
+// not allowed: fields, method params, return types, var x = null;, var arr = {1,2};</code></pre>
+<p><code>var</code> is not dynamic typing: the type is fixed at compile time. Use it when the type is obvious from the right side; spell it out when it helps the reader.</p>
+<h3>Text blocks (Java 15, JEP 378)</h3>
+<pre><code class="language-java">String json = """
+    {
+      "id": %d,
+      "name": "%s"
+    }
+    """.formatted(id, name);            // indentation relative to the closing """ is stripped
+
+String sql = """
+    SELECT o.id, o.total
+    FROM orders o
+    WHERE o.status = 'PAID' \
+    AND o.created &gt; ?
+    """;                                // \ at line end = no newline, \s = keep a space</code></pre>
+<h3>Unnamed variables and patterns _ (Java 22, JEP 456)</h3>
+<pre><code class="language-java">try { Integer.parseInt(s); } catch (NumberFormatException _) { return false; }
+for (var _ : List.of(1, 2, 3)) count++;
+map.forEach((_, v) -&gt; System.out.println(v));
+var _ = queue.poll();                         // side effect only
+if (obj instanceof Point(var x, _)) use(x);</code></pre>
+
+<h2 id="java25">Java 25 ergonomics: constructors, main, module imports <span class="lvl l3">Deep dive</span></h2>
+<h3>Flexible constructor bodies (Java 25, JEP 513)</h3>
+<p>Before Java 25, <code>super(...)</code> or <code>this(...)</code> had to be the very first statement. Now you may run code before it (the <b>prologue</b>) as long as it does not use the object being built (no reading fields, no calling instance methods). You may assign this class's fields there, which prevents a classic bug where the superclass constructor calls an overridden method that sees uninitialised fields.</p>
+<div class="grid2">
+<div class="card"><h4>Before</h4><pre><code class="language-java">class PositiveAmount extends Amount {
+  PositiveAmount(long v) {
+    super(check(v));   // helper hack
+  }
+  private static long check(long v) {
+    if (v &lt;= 0) throw new IllegalArgumentException();
+    return v;
+  }
+}</code></pre></div>
+<div class="card"><h4>Java 25</h4><pre><code class="language-java">class PositiveAmount extends Amount {
+  private final String unit;
+  PositiveAmount(long v, String unit) {
+    if (v &lt;= 0) throw new IllegalArgumentException();  // validate first
+    this.unit = unit;             // field init before super
+    super(v);
+  }
+}</code></pre></div>
+</div>
+<h3>Compact source files and instance main methods (Java 25, JEP 512)</h3>
+<p>For scripts, learning and small tools you no longer need <code>public class</code>, <code>static</code>, or <code>String[] args</code>. A file without a class declaration is a <b>compact source file</b>; its methods and fields belong to an implicit class, and it automatically imports everything in the <code>java.base</code> module. The new <code>java.lang.IO</code> class offers <code>println</code>, <code>print</code> and <code>readln</code>.</p>
+<div class="grid2">
+<div class="card"><h4>Before</h4><pre><code class="language-java">import java.util.List;
+public class Hello {
+  public static void main(String[] args) {
+    System.out.println("Hi " + List.of(1,2));
+  }
+}</code></pre></div>
+<div class="card"><h4>Java 25 (Hello.java)</h4><pre><code class="language-java">void main() {
+    String name = IO.readln("Name? ");
+    IO.println("Hi " + name + " " + List.of(1, 2));
+}
+// run:  java Hello.java</code></pre></div>
+</div>
+<p>Instance <code>main</code> also works in normal classes. The launcher picks a <code>main(String[])</code> method if there is one, otherwise a no-argument <code>main()</code>; if the chosen method is not <code>static</code>, it first creates an instance with the no-arg constructor.</p>
+<h3>Module import declarations (Java 25, JEP 511)</h3>
+<pre><code class="language-java">import module java.base;      // every exported package of java.base: java.util, java.io, java.time...
+import module java.sql;       // java.sql + javax.sql (+ modules it requires transitively)
+import java.util.List;        // single-type import wins on ambiguity (java.awt.List vs java.util.List)
+
+void main() { List&lt;LocalDate&gt; days = new ArrayList&lt;&gt;(); }</code></pre>
+<p>Your own code does not need to be a module to use this. It is a convenience for scripts and prototypes; in production code, explicit imports are still clearer.</p>
+
+<h2 id="hidden-modules">Hidden classes and the module system <span class="lvl l3">Deep dive</span></h2>
+<h3>Hidden classes (Java 15, JEP 371)</h3>
+<p>Hidden classes are classes generated at runtime that cannot be found by name and can be unloaded independently. Frameworks use them: lambdas are compiled into hidden classes, and byte-code libraries (ByteBuddy, used by Hibernate and Mockito) can define proxies with them. You create one with <code>MethodHandles.Lookup.defineHiddenClass(bytes, true)</code>. Application code rarely needs this; it replaced the internal <code>sun.misc.Unsafe.defineAnonymousClass</code>.</p>
+<h3>Modules (JPMS, Java Platform Module System, Java 9)</h3>
+<pre><code class="language-java">// module-info.java
+module com.acme.orders {
+    requires java.net.http;
+    requires transitive com.acme.common;     // our users get it too
+    exports com.acme.orders.api;             // only this package is public API
+    opens com.acme.orders.dto to com.fasterxml.jackson.databind;  // reflection access
+}</code></pre>
+<p>The JDK itself is modularised (that is what makes <code>jlink</code> possible, see <a href="java-jvm.html#tools">JVM toolchain</a>). Since Java 17 (JEP 403) JDK internals are strongly encapsulated: <code>--add-opens</code> is needed to reflect into them. Most Spring Boot apps run on the classpath (the "unnamed module") and do not write <code>module-info.java</code>.</p>
+
+<h2 id="concurrency">Concurrency features (summary and links) <span class="lvl l3">Deep dive</span></h2>
+<p>Concurrency has its own pages; here is the map:</p>
+<ul>
+<li>Threads, pools, the JMM, virtual threads (Java 21), <code>ScopedValue</code> (final in 25, JEP 506), structured concurrency (preview in 25, JEP 505): <a href="multithreading.html">multithreading.html</a>.</li>
+<li><code>synchronized</code>, locks, <code>volatile</code>, atomics, <code>CompletableFuture</code>, virtual threads and pinning (fixed in Java 24, JEP 491): <a href="sync-tools.html">sync-tools.html</a>.</li>
+<li><code>BlockingQueue</code>, latches, concurrent collections, ForkJoin: <a href="producer-consumer.html">producer-consumer.html</a>.</li>
+<li>Throughput and when virtual threads help performance: <a href="java-performance.html#threads">java-performance.html</a>.</li>
+</ul>
+
+<h2 id="timeline">Timeline: Java 8 → 25 <span class="lvl l3">Deep dive</span></h2>
+<p>LTS (Long-Term Support) releases are in bold. A feature usually goes through one or more <i>preview</i> rounds (needs <code>--enable-preview</code>) before it is final; the table shows the final release.</p>
+<table>
+<tr><th>Java</th><th>Language</th><th>API / runtime</th></tr>
+<tr><td><b>8</b> (2014)</td><td>Lambdas, method references (JEP 126), default/static interface methods, type annotations (JEP 104)</td><td>Streams, <code>Optional</code>, <code>java.time</code> (JEP 150), <code>CompletableFuture</code>, Metaspace replaces PermGen (JEP 122)</td></tr>
+<tr><td>9</td><td>Private interface methods, diamond with anonymous classes, effectively-final in try-with-resources (JEP 213)</td><td>Modules (JEP 261), JShell (JEP 222), <code>List.of</code>/<code>Map.of</code> (JEP 269), G1 default (JEP 248), compact strings (JEP 254), indy string concat (JEP 280)</td></tr>
+<tr><td>10</td><td><code>var</code> (JEP 286)</td><td><code>List.copyOf</code>, <code>Optional.orElseThrow()</code>, container awareness, AppCDS (JEP 310)</td></tr>
+<tr><td><b>11</b> (2018)</td><td><code>var</code> in lambda parameters (JEP 323)</td><td>HTTP Client (JEP 321), run single source file (JEP 330), <code>String.isBlank/lines/strip/repeat</code>, ZGC experimental (JEP 333)</td></tr>
+<tr><td>12–13</td><td>(switch expressions, text blocks in preview)</td><td><code>Collectors.teeing</code>, default CDS archives (JEP 341), dynamic CDS (JEP 350)</td></tr>
+<tr><td>14</td><td>Switch expressions (JEP 361)</td><td>Helpful NullPointerExceptions (JEP 358), JFR event streaming (JEP 349)</td></tr>
+<tr><td>15</td><td>Text blocks (JEP 378)</td><td>Hidden classes (JEP 371), ZGC and Shenandoah production (JEP 377, 379)</td></tr>
+<tr><td>16</td><td>Records (JEP 395), pattern matching for instanceof (JEP 394)</td><td><code>Stream.toList()</code>, <code>Stream.mapMulti</code>, jpackage (JEP 392)</td></tr>
+<tr><td><b>17</b> (2021)</td><td>Sealed classes (JEP 409)</td><td>Strong encapsulation of JDK internals (JEP 403), new random generators (JEP 356)</td></tr>
+<tr><td>18–20</td><td>(pattern switch, record patterns in preview)</td><td>UTF-8 by default (JEP 400), simple web server <code>jwebserver</code> (JEP 408), <code>@snippet</code> in Javadoc (JEP 413)</td></tr>
+<tr><td><b>21</b> (2023)</td><td>Record patterns (JEP 440), pattern matching for switch (JEP 441)</td><td>Virtual threads (JEP 444), sequenced collections (JEP 431), generational ZGC (JEP 439)</td></tr>
+<tr><td>22</td><td>Unnamed variables and patterns <code>_</code> (JEP 456)</td><td>Foreign Function &amp; Memory API (JEP 454), launch multi-file programs (JEP 458)</td></tr>
+<tr><td>23</td><td>Markdown documentation comments <code>///</code> (JEP 467)</td><td>ZGC generational by default (JEP 474)</td></tr>
+<tr><td>24</td><td>No new final language features (module imports, flexible constructor bodies, simple source files and primitive patterns were in preview)</td><td>Stream gatherers (JEP 485), Class-File API (JEP 484), AOT class loading (JEP 483), virtual threads without pinning on <code>synchronized</code> (JEP 491), quantum-resistant ML-KEM / ML-DSA (JEP 496, 497)</td></tr>
+<tr><td><b>25</b> (2025)</td><td>Flexible constructor bodies (JEP 513), compact source files + instance main (JEP 512), module import declarations (JEP 511); primitive patterns 3rd preview (JEP 507)</td><td>Scoped values (JEP 506), compact object headers (JEP 519), AOT ergonomics + profiling (JEP 514, 515), KDF API (JEP 510), structured concurrency 5th preview (JEP 505), stable values preview (JEP 502)</td></tr>
+</table>
+
+<h2 id="interview">Interview questions <span class="lvl l3">Deep dive</span></h2>
+<details class="qa"><summary><span class="qn">Q1</span>Is Java pass-by-reference for objects?</summary><div class="ans"><p>No. Java is always pass-by-value. For objects the value copied is the reference, so a method can mutate the object but cannot rebind the caller's variable.</p></div></details>
+<details class="qa"><summary><span class="qn">Q2</span>Why does <code>Integer a = 1000, b = 1000; a == b</code> return false?</summary><div class="ans"><p><code>==</code> compares references. Autoboxing calls <code>Integer.valueOf</code>, which caches only -128..127; 1000 creates two objects. Use <code>equals</code>.</p></div></details>
+<details class="qa"><summary><span class="qn">Q3</span>Static nested vs inner class?</summary><div class="ans"><p>A static nested class has no link to an outer instance. An inner class holds a hidden <code>Outer.this</code> reference: it can access instance fields but keeps the outer object alive (possible leak) and needs <code>outer.new Inner()</code>.</p></div></details>
+<details class="qa"><summary><span class="qn">Q4</span>What happens if you override equals but not hashCode?</summary><div class="ans"><p>Equal objects get different hash codes, so <code>HashMap</code>/<code>HashSet</code> put them in different buckets: duplicates in sets, failed lookups in maps.</p></div></details>
+<details class="qa"><summary><span class="qn">Q5</span>Explain PECS with an example.</summary><div class="ans"><p>Producer Extends, Consumer Super. <code>Collections.copy(List&lt;? super T&gt; dest, List&lt;? extends T&gt; src)</code>: we read Ts from <code>src</code> (producer, extends) and write Ts into <code>dest</code> (consumer, super).</p></div></details>
+<details class="qa"><summary><span class="qn">Q6</span>What is type erasure and what can't you do because of it?</summary><div class="ans"><p>Generic type arguments are removed after compilation. You cannot do <code>new T()</code>, <code>new T[]</code>, <code>instanceof List&lt;String&gt;</code>, or overload by type argument. Use class tokens or super type tokens.</p></div></details>
+<details class="qa"><summary><span class="qn">Q7</span>Record vs Lombok <code>@Value</code>?</summary><div class="ans"><p>Both give immutable data classes. Records are a language feature (no annotation processor), support record patterns in switch, but cannot extend classes and use <code>x()</code> accessors instead of <code>getX()</code>. Lombok offers builders and <code>@With</code>. For new DTOs, records are the default.</p></div></details>
+<details class="qa"><summary><span class="qn">Q8</span>Why combine sealed interfaces with records and switch?</summary><div class="ans"><p>The compiler knows all subtypes, so a pattern switch is checked for exhaustiveness without a <code>default</code>. Adding a new subtype breaks compilation at every switch that forgot it, instead of failing at runtime.</p></div></details>
+<details class="qa"><summary><span class="qn">Q9</span>What changed with constructors in Java 25?</summary><div class="ans"><p>JEP 513: statements may appear before <code>super(...)</code>/<code>this(...)</code>, for validation, computing arguments, or assigning this class's own fields. They may not read fields or call instance methods of the object under construction.</p></div></details>
+<details class="qa"><summary><span class="qn">Q10</span>What is the difference between <code>yield</code> and <code>return</code> in a switch?</summary><div class="ans"><p><code>yield</code> produces the value of a switch <i>expression</i> from a block arm. <code>return</code> would leave the whole enclosing method and is not allowed inside a switch expression.</p></div></details>
+
+<h2 id="sources">Sources and further reading</h2>
+<ul class="sources">
+<li><a href="https://docs.oracle.com/javase/specs/jls/se25/html/index.html">The Java Language Specification, Java SE 25</a></li>
+<li><a href="https://docs.oracle.com/en/java/javase/25/language/java-language-changes.html">Oracle: Java Language Changes (by release)</a></li>
+<li><a href="https://openjdk.org/jeps/395">JEP 395: Records</a>, <a href="https://openjdk.org/jeps/409">JEP 409: Sealed Classes</a>, <a href="https://openjdk.org/jeps/440">JEP 440: Record Patterns</a>, <a href="https://openjdk.org/jeps/441">JEP 441: Pattern Matching for switch</a></li>
+<li><a href="https://openjdk.org/jeps/456">JEP 456: Unnamed Variables &amp; Patterns</a>, <a href="https://openjdk.org/jeps/507">JEP 507: Primitive Types in Patterns (Third Preview)</a></li>
+<li><a href="https://openjdk.org/jeps/511">JEP 511: Module Import Declarations</a>, <a href="https://openjdk.org/jeps/512">JEP 512: Compact Source Files and Instance Main Methods</a>, <a href="https://openjdk.org/jeps/513">JEP 513: Flexible Constructor Bodies</a></li>
+<li><a href="https://openjdk.org/jeps/371">JEP 371: Hidden Classes</a>, <a href="https://openjdk.org/projects/jdk/25/">OpenJDK JDK 25 feature list</a></li>
+<li><a href="https://docs.oracle.com/javase/tutorial/java/generics/index.html">Oracle Java Tutorials: Generics</a></li>
+<li><a href="https://www.baeldung.com/java-record-keyword">Baeldung: Java Records</a>, <a href="https://www.baeldung.com/java-generics-type-parameter-vs-wildcard">Baeldung: type parameters vs wildcards</a></li>
+<li>Joshua Bloch, <i>Effective Java</i> (3rd ed.), items 10–11 (equals/hashCode), 17 (immutability), 31 (PECS)</li>
+</ul>
+</main>
+</body>
+</html>

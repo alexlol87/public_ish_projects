@@ -1,0 +1,714 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Project Reactor: Mono, Flux and operators</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"></script>
+<script src="assets/site.js"></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs></svg>
+<main>
+<h1>Project Reactor: Mono, Flux and operators</h1>
+<p class="lead">The library under WebFlux, operator by operator: how a Reactor pipeline is built and started, which operator to pick and what it does to order, threads and errors, and how backpressure and Context really work. After this page you can read any Reactor chain and predict which thread runs each line.</p>
+<div class="tldr"><b>In 30 seconds</b><ul>
+<li>A <code>Mono</code>/<code>Flux</code> is a <b>recipe</b>. Nothing runs until something calls <code>subscribe()</code> (in WebFlux, the framework does).</li>
+<li>The consumer pulls with <code>request(n)</code>: that is <b>backpressure</b>.</li>
+<li><code>map</code> is for synchronous work, <code>flatMap</code> for async work. <code>flatMap</code> runs calls concurrently and can change the order. <code>concatMap</code> runs one call at a time. <code>flatMapSequential</code> runs them concurrently but keeps the order. <code>switchMap</code> keeps only the latest.</li>
+<li>Errors end the stream. You recover with <code>onErrorResume</code>/<code>onErrorReturn</code>, <code>retryWhen(Retry.backoff(…))</code> and <code>timeout</code>.</li>
+<li>Reactor never changes thread unless you ask it to. <code>publishOn</code> switches the thread for everything downstream of it. <code>subscribeOn</code> switches the thread the source starts on. Blocking code goes on <code>boundedElastic</code>, or on virtual threads with Reactor 3.6+.</li>
+<li>Request data (user, trace id, MDC (Mapped Diagnostic Context)) travels in the Reactor <b>Context</b>, not in a <code>ThreadLocal</code>. Micrometer context-propagation copies it between the two for you.</li>
+</ul></div>
+
+<div class="callout"><b class="t">Read first</b><a href="webflux.html">webflux.html</a> explains why reactive exists, how the Netty event loop works, the four Reactive Streams interfaces, the basic Mono/Flux idea, a full request walkthrough and a first look at Schedulers. This page assumes you have read it. It goes deeper into every operator family and covers the internals that page only touched on.</div>
+
+<h2 id="recipe">Nothing happens until you subscribe <span class="lvl l1">Basics</span></h2>
+<p>Think of a Reactor chain as a <b>conveyor belt you are still building</b>. Each operator adds a station to the belt. The belt only starts moving when someone stands at the end and says "send me items". That is the <code>subscribe()</code> call.</p>
+<p>There are three moments in the life of every chain:</p>
+<table>
+<tr><th>Phase</th><th>What happens</th><th>Direction</th></tr>
+<tr><td><b>Assembly</b></td><td>You call <code>Flux.just(…).map(…).filter(…)</code>. Each call wraps the previous publisher in a new object. No data moves.</td><td>top → bottom (source first)</td></tr>
+<tr><td><b>Subscription</b></td><td><code>subscribe()</code> on the last operator. It subscribes to the one above it, and so on up to the source. <code>subscribeOn</code> and <code>contextWrite</code> act here.</td><td>bottom → top</td></tr>
+<tr><td><b>Execution</b></td><td>The source receives <code>request(n)</code> and emits <code>onNext</code> signals, which flow down through every operator. <code>publishOn</code> acts here.</td><td>top → bottom</td></tr>
+</table>
+<pre class="mermaid">
+sequenceDiagram
+  participant Src as Flux.range (source)
+  participant Map as map
+  participant Sub as your subscriber
+  Note over Src,Sub: assembly, only objects are created
+  Sub->>Map: subscribe()
+  Map->>Src: subscribe()
+  Src-->>Map: onSubscribe(subscription)
+  Map-->>Sub: onSubscribe(subscription)
+  Sub->>Map: request(n)
+  Map->>Src: request(n)
+  Src-->>Map: onNext(1)
+  Map-->>Sub: onNext(f(1))
+  Src-->>Map: onComplete()
+  Map-->>Sub: onComplete()
+</pre>
+
+<div class="callout warn"><b class="t">The eager-argument trap: just() vs defer()/fromCallable()</b>
+<code>Mono.just(x)</code> takes a value that <b>already exists</b>. Java evaluates the argument before Reactor even sees it.
+<pre><code class="language-java">Mono&lt;User&gt; a = Mono.just(loadUserBlocking(id));             // runs NOW, at assembly, on the caller's thread
+Mono&lt;User&gt; b = Mono.fromCallable(() -&gt; loadUserBlocking(id)); // runs at subscribe time, and again on every subscribe
+Mono&lt;User&gt; c = Mono.defer(() -&gt; userClient.find(id));        // builds a NEW inner Mono on every subscribe
+
+// Classic bug: the fallback runs even when it is not needed
+repo.findById(id).switchIfEmpty(createDefaultUser());              // createDefaultUser() is called at assembly!
+repo.findById(id).switchIfEmpty(Mono.defer(this::createDefaultUser)); // only called when findById is empty</code></pre></div>
+
+<p><b>Marble diagrams</b> are the visual language of Reactor's own Javadoc. Time runs left to right. A circle is an <code>onNext</code>, a vertical bar is <code>onComplete</code> and an X is <code>onError</code>. This page uses the same style:</p>
+<figure>
+<svg viewBox="0 0 760 120" role="img" aria-label="Marble diagram legend">
+  <text x="10" y="36" font-size="13">source</text>
+  <line class="line" x1="80" y1="32" x2="640" y2="32" marker-end="url(#ah)"/>
+  <circle class="box" cx="150" cy="32" r="12"/><text x="146" y="36" font-size="11">1</text>
+  <circle class="box" cx="260" cy="32" r="12"/><text x="256" y="36" font-size="11">2</text>
+  <circle class="box" cx="380" cy="32" r="12"/><text x="376" y="36" font-size="11">3</text>
+  <line class="line" x1="470" y1="20" x2="470" y2="44"/>
+  <text x="480" y="24" font-size="11" class="muted">| = onComplete</text>
+  <text x="10" y="96" font-size="13">failing</text>
+  <line class="line" x1="80" y1="92" x2="640" y2="92" marker-end="url(#ah)"/>
+  <circle class="box2" cx="150" cy="92" r="12"/><text x="146" y="96" font-size="11">a</text>
+  <circle class="box2" cx="260" cy="92" r="12"/><text x="256" y="96" font-size="11">b</text>
+  <text x="372" y="99" font-size="20" font-weight="700">X</text>
+  <text x="400" y="96" font-size="11" class="muted">X = onError: terminal, nothing comes after it</text>
+  <text x="660" y="36" font-size="11" class="muted">time →</text>
+</svg>
+<figcaption>Reading a marble diagram. Every sequence ends with at most one terminal signal: onComplete or onError.</figcaption>
+</figure>
+
+<h2 id="spec">The Reactive Streams rules, beyond the interfaces <span class="lvl l1">Basics</span></h2>
+<p><a href="webflux.html#streams">webflux.html</a> lists the four interfaces: <code>Publisher</code>, <code>Subscriber</code>, <code>Subscription</code> and <code>Processor</code>. The specification also defines rules that every implementation must follow. Those rules are why Reactor operators can trust each other without locks.</p>
+<ul>
+<li><b>Signals are serial.</b> A subscriber never receives two <code>onNext</code> calls at the same time, even when the threads change. That is why you need no locks inside <code>map</code>.</li>
+<li><b>Never more than requested.</b> The total number of <code>onNext</code> calls is never more than the sum of all <code>request(n)</code> calls. <code>request(Long.MAX_VALUE)</code> means "unbounded: push as fast as you like".</li>
+<li><b>One terminal signal at most</b> (<code>onComplete</code> or <code>onError</code>). After it, or after <code>cancel()</code>, no more signals arrive.</li>
+<li><b><code>null</code> is forbidden</b> as a value. Use <code>Mono.empty()</code> to mean "no value". Returning <code>null</code> from <code>map</code> causes a <code>NullPointerException</code> signal.</li>
+<li><b>Exceptions travel as <code>onError</code></b>, not as thrown exceptions. Reactor catches an exception thrown in your lambda and turns it into <code>onError</code>.</li>
+</ul>
+<pre class="mermaid">
+stateDiagram-v2
+  [*] --> Subscribed: onSubscribe
+  Subscribed --> Subscribed: onNext (0..N, at most what was requested)
+  Subscribed --> Completed: onComplete
+  Subscribed --> Failed: onError
+  Subscribed --> Cancelled: cancel() from downstream
+  Completed --> [*]
+  Failed --> [*]
+  Cancelled --> [*]
+</pre>
+<h3>Who calls request(n)?</h3>
+<p>You almost never call it yourself. <code>subscribe(lambda)</code> requests <code>Long.MAX_VALUE</code> (unbounded). WebFlux, when it writes a response, requests in batches that follow the TCP socket's writability. Operators that hold a queue, such as <code>publishOn</code> and <code>flatMap</code>, request a fixed <b>prefetch</b> amount and top it up as items are used. If you want to see or control demand, use <code>BaseSubscriber</code>:</p>
+<pre><code class="language-java">Flux.range(1, 10)
+    .doOnRequest(n -&gt; log.info("upstream asked for {}", n))
+    .subscribe(new BaseSubscriber&lt;Integer&gt;() {
+        @Override protected void hookOnSubscribe(Subscription s) { request(1); }          // pull one at a time
+        @Override protected void hookOnNext(Integer v) {
+            log.info("got {}", v);
+            if (v == 5) cancel(); else request(1);
+        }
+    });</code></pre>
+<div class="callout"><b class="t">What happened to Processor?</b>The <code>Processor</code> interface (subscriber and publisher at the same time) is still part of the specification. Reactor's own processors (<code>EmitterProcessor</code>, <code>ReplayProcessor</code>, …) were deprecated in 3.4 and removed in 3.5. Use <b><code>Sinks</code></b> instead (see <a href="#hotcold">cold vs hot</a>). The JDK's <code>java.util.concurrent.Flow</code> (Java 9+) has the same four interfaces. <code>JdkFlowAdapter</code> converts between the two.</div>
+
+<h2 id="create">Creating sequences <span class="lvl l1">Basics</span></h2>
+<p>In application code you mostly receive a Mono or Flux from a library: R2DBC, WebClient, reactive Redis. You create them yourself mainly in tests, at the edges, and when you wrap legacy or callback APIs.</p>
+<table>
+<tr><th>Factory</th><th>Emits</th><th>When to use</th></tr>
+<tr><td><code>Mono.just(v)</code>, <code>Flux.just(a, b, c)</code></td><td>values that already exist</td><td>constants, tests</td></tr>
+<tr><td><code>Mono.empty()</code>, <code>Mono.error(e)</code>, <code>Flux.never()</code></td><td>nothing, an error, or nothing ever</td><td>"not found", failures, tests</td></tr>
+<tr><td><code>Mono.justOrEmpty(optional)</code></td><td>value or empty</td><td>bridging <code>Optional</code> or nullable values</td></tr>
+<tr><td><code>Flux.fromIterable(list)</code>, <code>Flux.range(1, 5)</code>, <code>Flux.fromStream(() -&gt; stream)</code></td><td>items of a collection</td><td>in-memory data (a <code>Stream</code> can be used only once, so pass a supplier)</td></tr>
+<tr><td><code>Mono.fromCallable(() -&gt; …)</code>, <code>Mono.fromSupplier</code>, <code>Mono.fromRunnable</code></td><td>the result of a lazy call</td><td>wrapping (blocking) code. <code>fromCallable</code> may throw checked exceptions, and a <code>null</code> result becomes empty</td></tr>
+<tr><td><code>Mono.fromFuture(() -&gt; cf)</code>, <code>Mono.fromCompletionStage</code></td><td>the future's result</td><td>bridging <code>CompletableFuture</code> APIs (pass a supplier so the call stays lazy)</td></tr>
+<tr><td><code>Mono.defer(() -&gt; mono)</code>, <code>Flux.defer</code></td><td>whatever the supplier builds</td><td>decide <i>at subscribe time</i> which publisher to use, or make <code>just</code> lazy</td></tr>
+<tr><td><code>Flux.interval(Duration)</code>, <code>Mono.delay(Duration)</code></td><td>0, 1, 2… on a timer</td><td>polling, heartbeats. Runs on <code>Schedulers.parallel()</code></td></tr>
+<tr><td><code>Flux.generate(…)</code></td><td>one value per request, synchronously</td><td>pull-based state machines (pagination counters, parsers)</td></tr>
+<tr><td><code>Flux.create(sink -&gt; …)</code> / <code>Flux.push</code></td><td>whatever your callbacks emit</td><td>bridging listener/callback APIs. <code>create</code> is safe to call from many threads. <code>push</code> allows only one producing thread.</td></tr>
+<tr><td><code>Mono.usingWhen(open, use, close)</code></td><td>a resource-scoped sequence</td><td>"try-with-resources" for async resources (connections, sessions)</td></tr>
+</table>
+<div class="grid2">
+<div class="card"><h4>generate: pull, synchronous, one value per call</h4>
+<pre><code class="language-java">// Fibonacci: state = (a, b), one onNext per call
+Flux&lt;Long&gt; fib = Flux.generate(
+    () -&gt; new long[]{0, 1},
+    (st, sink) -&gt; {
+        sink.next(st[0]);
+        if (st[0] &gt; 1_000) sink.complete();
+        return new long[]{st[1], st[0] + st[1]};
+    });</code></pre>
+<p>Reactor calls your generator only when there is demand, so backpressure is automatic. You may call <code>sink.next</code> <b>at most once</b> per invocation.</p></div>
+<div class="card"><h4>create: push, callbacks, any thread</h4>
+<pre><code class="language-java">Flux&lt;Event&gt; events = Flux.create(sink -&gt; {
+    Listener l = new Listener() {
+        public void onEvent(Event e) { sink.next(e); }
+        public void onDone()        { sink.complete(); }
+        public void onFail(Throwable t) { sink.error(t); }
+    };
+    bus.register(l);
+    sink.onDispose(() -&gt; bus.unregister(l));   // clean up on cancel/complete
+}, FluxSink.OverflowStrategy.BUFFER);</code></pre>
+<p>The producer ignores demand, so you pick an <b>overflow strategy</b>: BUFFER (default, unbounded), DROP, LATEST, ERROR or IGNORE.</p></div>
+</div>
+
+<h2 id="transform">Transforming: map, flatMap and friends <span class="lvl l2">How it works</span></h2>
+<p>One rule picks the operator: <b>does your function return a plain value or a publisher?</b> If it returns a value (<code>x -&gt; x * 2</code>), use <code>map</code>. If it returns a <code>Mono</code>/<code>Flux</code> (<code>id -&gt; client.fetch(id)</code>), you need one of the <code>*Map</code> operators. They differ in <b>how many inner calls run at once</b> and <b>in which order the results come out</b>.</p>
+<figure>
+<svg viewBox="0 0 760 330" role="img" aria-label="flatMap vs concatMap vs flatMapSequential vs switchMap">
+  <g font-size="12">
+  <text x="10" y="54">source</text>
+  <text x="10" y="114">flatMap</text>
+  <text x="10" y="174">concatMap</text>
+  <text x="10" y="226">flatMap</text><text x="10" y="240">Sequential</text>
+  <text x="10" y="294">switchMap</text>
+  </g>
+  <g>
+  <line class="line" x1="90" y1="50" x2="740" y2="50" marker-end="url(#ah)"/>
+  <line class="line" x1="90" y1="110" x2="740" y2="110" marker-end="url(#ah)"/>
+  <line class="line" x1="90" y1="170" x2="740" y2="170" marker-end="url(#ah)"/>
+  <line class="line" x1="90" y1="230" x2="740" y2="230" marker-end="url(#ah)"/>
+  <line class="line" x1="90" y1="290" x2="740" y2="290" marker-end="url(#ah)"/>
+  </g>
+  <g font-size="10">
+  <circle class="box" cx="168" cy="50" r="12"/><text x="164" y="54">a</text>
+  <circle class="box2" cx="272" cy="50" r="12"/><text x="268" y="54">b</text>
+  <circle class="box3" cx="376" cy="50" r="12"/><text x="372" y="54">c</text>
+  <text x="420" y="30" class="muted">inner calls: a is slow, b is fast, c is medium</text>
+
+  <circle class="box2" cx="298" cy="110" r="12"/><text x="291" y="114">b1</text>
+  <circle class="box2" cx="324" cy="110" r="12"/><text x="317" y="114">b2</text>
+  <circle class="box" cx="363" cy="110" r="12"/><text x="356" y="114">a1</text>
+  <circle class="box3" cx="441" cy="110" r="12"/><text x="434" y="114">c1</text>
+  <circle class="box" cx="493" cy="110" r="12"/><text x="486" y="114">a2</text>
+  <circle class="box3" cx="545" cy="110" r="12"/><text x="538" y="114">c2</text>
+  <text x="575" y="114" class="muted">concurrent, arrival order</text>
+
+  <circle class="box" cx="363" cy="170" r="12"/><text x="356" y="174">a1</text>
+  <circle class="box" cx="493" cy="170" r="12"/><text x="486" y="174">a2</text>
+  <circle class="box2" cx="519" cy="170" r="12"/><text x="512" y="174">b1</text>
+  <circle class="box2" cx="545" cy="170" r="12"/><text x="538" y="174">b2</text>
+  <circle class="box3" cx="610" cy="170" r="12"/><text x="603" y="174">c1</text>
+  <circle class="box3" cx="700" cy="170" r="12"/><text x="693" y="174">c2</text>
+  <text x="380" y="196" class="muted">one at a time: b only starts after a completes (slowest)</text>
+
+  <circle class="box" cx="363" cy="230" r="12"/><text x="356" y="234">a1</text>
+  <circle class="box" cx="493" cy="230" r="12"/><text x="486" y="234">a2</text>
+  <circle class="box2" cx="517" cy="230" r="12"/><text x="510" y="234">b1</text>
+  <circle class="box2" cx="541" cy="230" r="12"/><text x="534" y="234">b2</text>
+  <circle class="box3" cx="565" cy="230" r="12"/><text x="558" y="234">c1</text>
+  <circle class="box3" cx="589" cy="230" r="12"/><text x="582" y="234">c2</text>
+  <text x="380" y="256" class="muted">concurrent, but b and c results are buffered until a is done</text>
+
+  <circle class="box2" cx="298" cy="290" r="12"/><text x="291" y="294">b1</text>
+  <circle class="box2" cx="324" cy="290" r="12"/><text x="317" y="294">b2</text>
+  <circle class="box3" cx="441" cy="290" r="12"/><text x="434" y="294">c1</text>
+  <circle class="box3" cx="545" cy="290" r="12"/><text x="538" y="294">c2</text>
+  <text x="575" y="294" class="muted">a was cancelled when b arrived</text>
+  </g>
+</svg>
+<figcaption>The same three source values, each mapped to an inner call that emits two results. Only the scheduling of the inner calls differs.</figcaption>
+</figure>
+<table>
+<tr><th>Operator</th><th>Inner calls at once</th><th>Output order</th><th>Typical use</th></tr>
+<tr><td><code>flatMap(f)</code></td><td>up to <b>256</b> by default (<code>flatMap(f, concurrency)</code>)</td><td>whatever finishes first (interleaved)</td><td>enrich each item with a remote call when order does not matter</td></tr>
+<tr><td><code>concatMap(f)</code></td><td>1</td><td>source order</td><td>side effects that must happen in order (writes per account), or when the target allows only one call at a time</td></tr>
+<tr><td><code>flatMapSequential(f)</code></td><td>up to 256</td><td>source order (buffers early arrivals)</td><td>concurrent calls when the output must keep the input order</td></tr>
+<tr><td><code>switchMap(f)</code></td><td>1, the newest. It cancels the previous inner call.</td><td>only the latest is relevant</td><td>search-as-you-type, "latest config wins"</td></tr>
+<tr><td><code>Mono.flatMap</code> / <code>Mono.flatMapMany</code></td><td>1</td><td>n/a</td><td>chain the next async step / go from one value to many</td></tr>
+</table>
+<div class="callout warn"><b class="t">Always cap flatMap concurrency against external systems</b>
+<code>Flux.fromIterable(10_000 ids).flatMap(client::fetch)</code> fires 256 HTTP calls at once. That can exhaust the WebClient connection pool (requests then wait for a free connection, see <a href="reactive-data-testing.html#webclient">WebClient pool</a>) or overload the other service. Pass a cap that the other service can handle: <code>.flatMap(client::fetch, 16)</code>.</div>
+<h3>Other transformations you will meet</h3>
+<pre><code class="language-java">flux.handle((v, sink) -&gt; { if (v.isValid()) sink.next(v.id()); })   // map + filter in one step, may skip values
+    .cast(Long.class);
+
+flux.buffer(100)                       // Flux&lt;List&lt;T&gt;&gt;: batches of 100 (bulk inserts)
+flux.bufferTimeout(100, Duration.ofSeconds(1))   // batch by size OR time, whichever comes first
+flux.window(10)                        // Flux&lt;Flux&lt;T&gt;&gt;: like buffer, but each batch is a stream
+flux.groupBy(Order::customerId)        // Flux&lt;GroupedFlux&lt;K,T&gt;&gt;: you MUST consume every group (flatMap them)
+    .flatMap(g -&gt; g.concatMap(this::processInOrder));   // in order per customer, parallel across customers
+
+flux.collectList()                     // Mono&lt;List&lt;T&gt;&gt; (all in memory!)
+flux.collectMap(Order::id)             // Mono&lt;Map&lt;K,T&gt;&gt;
+flux.reduce(0, Integer::sum)           // Mono&lt;Integer&gt;
+flux.count()                           // Mono&lt;Long&gt;
+mono.zipWhen(o -&gt; client.price(o.sku()))   // Mono&lt;Tuple2&lt;Order, Price&gt;&gt;: keep the original AND the result
+mono.expand(page -&gt; page.hasNext() ? client.page(page.next()) : Mono.empty())   // recursive pagination</code></pre>
+<div class="callout warn"><b class="t">groupBy can hang</b>If there are more groups than <code>flatMap</code>'s concurrency limit (256), or one group is never consumed, the groups fill their buffers and stop requesting. The whole pipeline then stalls with no error. Keep the number of groups small, or raise the concurrency.</div>
+
+<h2 id="filter">Filtering and picking <span class="lvl l2">How it works</span></h2>
+<p>These operators decide which values pass through. They are like <code>if</code>, <code>limit</code> and <code>findFirst</code> in a Java Stream.</p>
+<table>
+<tr><th>Operator</th><th>What it does</th></tr>
+<tr><td><code>filter(p)</code> / <code>filterWhen(v -&gt; Mono&lt;Boolean&gt;)</code></td><td>keep matching values. <code>filterWhen</code> uses an async check, such as "is this user allowed?"</td></tr>
+<tr><td><code>take(n)</code>, <code>take(Duration)</code>, <code>takeWhile(p)</code>, <code>takeUntil(p)</code></td><td>stop early. Take cancels the upstream, which is useful with infinite sources.</td></tr>
+<tr><td><code>skip(n)</code>, <code>skipWhile(p)</code>, <code>skipUntilOther(pub)</code></td><td>ignore the beginning</td></tr>
+<tr><td><code>distinct()</code>, <code>distinctUntilChanged()</code></td><td>remove duplicates. <code>distinct</code> remembers every key it has seen (memory). <code>distinctUntilChanged</code> only compares with the previous value.</td></tr>
+<tr><td><code>next()</code>, <code>last()</code>, <code>elementAt(i)</code>, <code>single()</code></td><td>Flux → Mono. <code>single()</code> fails if there are 0 or more than 1 values.</td></tr>
+<tr><td><code>ignoreElements()</code>, <code>then()</code></td><td>drop all values and keep only completion or error</td></tr>
+<tr><td><code>sample(Duration)</code>, <code>sampleFirst(Duration)</code></td><td>throttle: the newest (or first) value per time window</td></tr>
+<tr><td><code>switchIfEmpty(pub)</code>, <code>defaultIfEmpty(v)</code>, <code>hasElement()</code></td><td>handle "nothing came"</td></tr>
+</table>
+
+<h2 id="combine">Combining publishers <span class="lvl l2">How it works</span></h2>
+<p>These operators answer one question: when you have several streams, <b>how do you wait for them</b>? You can wait for all of them, take whatever arrives, or run them one after another.</p>
+<figure>
+<svg viewBox="0 0 760 340" role="img" aria-label="merge, concat, zip, combineLatest">
+  <g font-size="12">
+  <text x="10" y="54">A</text><text x="10" y="104">B</text>
+  <text x="10" y="164">merge</text><text x="10" y="214">concat</text>
+  <text x="10" y="264">zip</text><text x="10" y="314">combineLatest</text>
+  </g>
+  <line class="line" x1="100" y1="50" x2="745" y2="50" marker-end="url(#ah)"/>
+  <line class="line" x1="100" y1="100" x2="745" y2="100" marker-end="url(#ah)"/>
+  <line class="line" x1="100" y1="160" x2="745" y2="160" marker-end="url(#ah)"/>
+  <line class="line" x1="100" y1="210" x2="745" y2="210" marker-end="url(#ah)"/>
+  <line class="line" x1="100" y1="260" x2="745" y2="260" marker-end="url(#ah)"/>
+  <line class="line" x1="100" y1="310" x2="745" y2="310" marker-end="url(#ah)"/>
+  <g font-size="10">
+  <circle class="box" cx="172" cy="50" r="12"/><text x="168" y="54">1</text>
+  <circle class="box" cx="388" cy="50" r="12"/><text x="384" y="54">2</text>
+  <circle class="box" cx="604" cy="50" r="12"/><text x="600" y="54">3</text>
+  <line class="line" x1="640" y1="38" x2="640" y2="62"/>
+  <circle class="box2" cx="280" cy="100" r="12"/><text x="276" y="104">x</text>
+  <circle class="box2" cx="496" cy="100" r="12"/><text x="492" y="104">y</text>
+  <line class="line" x1="532" y1="88" x2="532" y2="112"/>
+
+  <circle class="box" cx="172" cy="160" r="12"/><text x="168" y="164">1</text>
+  <circle class="box2" cx="280" cy="160" r="12"/><text x="276" y="164">x</text>
+  <circle class="box" cx="388" cy="160" r="12"/><text x="384" y="164">2</text>
+  <circle class="box2" cx="496" cy="160" r="12"/><text x="492" y="164">y</text>
+  <circle class="box" cx="604" cy="160" r="12"/><text x="600" y="164">3</text>
+
+  <circle class="box" cx="172" cy="210" r="12"/><text x="168" y="214">1</text>
+  <circle class="box" cx="388" cy="210" r="12"/><text x="384" y="214">2</text>
+  <circle class="box" cx="604" cy="210" r="12"/><text x="600" y="214">3</text>
+  <circle class="box2" cx="680" cy="210" r="12"/><text x="676" y="214">x</text>
+  <circle class="box2" cx="728" cy="210" r="12"/><text x="724" y="214">y</text>
+  <text x="420" y="232" class="muted">B is subscribed only after A completes</text>
+
+  <circle class="box3" cx="280" cy="260" r="12"/><text x="272" y="264">1x</text>
+  <circle class="box3" cx="496" cy="260" r="12"/><text x="488" y="264">2y</text>
+  <line class="line" x1="532" y1="248" x2="532" y2="272"/>
+  <text x="544" y="264" class="muted">B completed: zip completes, A is cancelled (3 never pairs)</text>
+
+  <circle class="box3" cx="280" cy="310" r="12"/><text x="272" y="314">1x</text>
+  <circle class="box3" cx="388" cy="310" r="12"/><text x="380" y="314">2x</text>
+  <circle class="box3" cx="496" cy="310" r="12"/><text x="488" y="314">2y</text>
+  <circle class="box3" cx="604" cy="310" r="12"/><text x="596" y="314">3y</text>
+  </g>
+</svg>
+<figcaption>merge interleaves values as they arrive. concat runs A, then B. zip pairs the n-th values of each source and completes as soon as one source completes with nothing left to pair. combineLatest emits each time any source emits, using the latest value of the others.</figcaption>
+</figure>
+<pre><code class="language-java">// Wait for several independent calls IN PARALLEL, then combine (most common use in WebFlux)
+Mono&lt;Dashboard&gt; dash = Mono.zip(userClient.get(id), ordersClient.recent(id), pricingClient.tier(id))
+    .map(t -&gt; new Dashboard(t.getT1(), t.getT2(), t.getT3()));
+// zip of Monos: if ANY of them is empty, the result is empty (and the others are cancelled)!
+
+Flux&lt;Event&gt; all    = Flux.merge(kafkaEvents, rabbitEvents);       // whichever arrives first
+Flux&lt;Row&gt; pages    = Flux.concat(page(1), page(2), page(3));      // strictly one after another
+Flux&lt;Quote&gt; quotes = Flux.combineLatest(eurUsd, usdJpy, Quote::new);
+
+Mono&lt;Void&gt; saved   = repo.save(order).then();                     // keep only "done"
+Mono&lt;Order&gt; after  = audit.log(order).thenReturn(order);          // do X, then emit something else
+Flux&lt;Row&gt; rows     = schema.migrate().thenMany(repo.findAll());   // Mono&lt;Void&gt; then a Flux
+Mono&lt;Void&gt; both    = Mono.when(cache.evict(id), search.reindex(id));   // run both in parallel, wait for both
+Mono&lt;Price&gt; fastest = Mono.firstWithValue(primary.price(sku), mirror.price(sku));   // the first one wins, the other is cancelled</code></pre>
+<div class="callout warn"><b class="t">then() swallows values and runs in sequence</b><code>a.then(b)</code> subscribes to <code>b</code> only <b>after</b> <code>a</code> completes, so the two do not run in parallel. If <code>b</code> is built eagerly (<code>a.then(sendEmail())</code>), the <i>call</i> to <code>sendEmail()</code> happens at assembly, but its Mono is subscribed only after <code>a</code> completes. For parallel work use <code>Mono.when</code> or <code>zip</code>.</div>
+
+<h2 id="errors">Error handling, retries and timeouts <span class="lvl l2">How it works</span></h2>
+<p>An error in a reactive chain works like an exception in a <code>try</code> block: it skips every following <code>map</code>/<code>flatMap</code> and goes down to the first error operator. Then the stream is <b>over</b>. To "continue" you either replace the stream (fallback) or subscribe again (retry).</p>
+<table>
+<tr><th>Operator</th><th>Imperative equivalent</th><th>Example</th></tr>
+<tr><td><code>onErrorReturn(v)</code> / <code>onErrorReturn(Type.class, v)</code></td><td><code>catch (E e) { return v; }</code></td><td>default price on failure</td></tr>
+<tr><td><code>onErrorResume(e -&gt; Mono)</code></td><td><code>catch (E e) { return fallback(); }</code></td><td>read from cache when the service is down</td></tr>
+<tr><td><code>onErrorMap(e -&gt; new DomainException(e))</code></td><td><code>catch (E e) { throw new X(e); }</code></td><td>translate a low-level error into a domain error</td></tr>
+<tr><td><code>onErrorComplete()</code></td><td><code>catch (E e) { return; }</code></td><td>ignore errors from a best-effort side stream</td></tr>
+<tr><td><code>doOnError(e -&gt; log…)</code></td><td><code>catch (E e) { log; throw e; }</code></td><td>log, then pass the error on</td></tr>
+<tr><td><code>doFinally(signalType -&gt; …)</code></td><td><code>finally</code></td><td>metrics and cleanup on complete, error <i>or cancel</i></td></tr>
+<tr><td><code>retry(n)</code>, <code>retryWhen(Retry…)</code></td><td>a retry loop</td><td>resubscribe to the source</td></tr>
+<tr><td><code>timeout(Duration)</code></td><td><code>future.get(timeout)</code></td><td>fail with <code>TimeoutException</code> if no signal comes in time</td></tr>
+</table>
+<pre><code class="language-java">Mono&lt;Price&gt; price(String sku) {
+    return webClient.get().uri("/price/{sku}", sku).retrieve()
+        .bodyToMono(Price.class)
+        .timeout(Duration.ofMillis(500))                        // per attempt (timeout is BEFORE retry)
+        .retryWhen(Retry.backoff(3, Duration.ofMillis(100))     // 3 retries: ~100ms, ~200ms, ~400ms (+ jitter)
+            .maxBackoff(Duration.ofSeconds(2))
+            .jitter(0.5)                                         // default 0.5: randomise so clients don't retry in sync
+            .filter(e -&gt; e instanceof TimeoutException || e instanceof WebClientRequestException)
+            .doBeforeRetry(rs -&gt; log.warn("retry #{} for {}", rs.totalRetries() + 1, sku))
+            .onRetryExhaustedThrow((spec, rs) -&gt; rs.failure()))  // throw the real error, not RetryExhaustedException
+        .onErrorResume(e -&gt; cache.lastKnownPrice(sku));          // final fallback
+}</code></pre>
+<pre class="mermaid">
+sequenceDiagram
+  participant R as retryWhen(backoff)
+  participant S as source (HTTP call)
+  R->>S: subscribe (attempt 1)
+  S--xR: onError TimeoutException
+  Note over R: wait about 100 ms
+  R->>S: subscribe again (attempt 2)
+  S--xR: onError
+  Note over R: wait about 200 ms
+  R->>S: subscribe again (attempt 3)
+  S-->>R: onNext(price), onComplete
+</pre>
+<div class="callout warn"><b class="t">Where the operator sits matters</b>
+<ul>
+<li><code>retry</code> resubscribes to <b>everything above it</b>. Put it right after the call you want to repeat, not after a <code>flatMap</code> that also wrote to the database.</li>
+<li><code>timeout</code> <i>before</i> <code>retryWhen</code> limits each attempt. <i>After</i> it, it limits the total time of all attempts. Often you want both.</li>
+<li>Retry only <b>idempotent</b> operations, ones that are safe to repeat. A POST that charged a card should not be retried blindly. See <a href="resilience.html">resilience.html</a>.</li>
+<li><code>retry()</code> without a limit on a permanent error loops forever.</li>
+</ul></div>
+<div class="callout bad"><b class="t">Avoid onErrorContinue</b><code>onErrorContinue</code> looks like "skip the bad element and go on", but it works through a hidden Context flag that only some operators support. Its behaviour changes depending on what is above it. Handle the error <b>inside</b> the <code>flatMap</code> instead:
+<pre><code class="language-java">ids.flatMap(id -&gt; client.fetch(id)
+        .onErrorResume(e -&gt; { log.warn("skip {}", id, e); return Mono.empty(); }))</code></pre></div>
+
+<h2 id="side">Side effects and debugging <span class="lvl l2">How it works</span></h2>
+<p>The <code>doOn*</code> operators let you look at signals without changing them, like putting a probe on a wire. Use them for logging, metrics and cleanup, never for business logic that must happen. In particular, do not <code>subscribe()</code> inside a <code>doOnNext</code>.</p>
+<table>
+<tr><th>Hook</th><th>Runs when</th></tr>
+<tr><td><code>doOnSubscribe</code></td><td>the chain is subscribed (start a timer)</td></tr>
+<tr><td><code>doOnRequest</code></td><td>demand arrives (debug backpressure)</td></tr>
+<tr><td><code>doOnNext</code></td><td>each value</td></tr>
+<tr><td><code>doOnSuccess</code> (Mono)</td><td>Mono completes, with the value or <code>null</code> if empty</td></tr>
+<tr><td><code>doOnComplete</code> / <code>doOnError</code></td><td>terminal signal</td></tr>
+<tr><td><code>doOnCancel</code></td><td>downstream cancels (client disconnected, <code>take</code>, <code>timeout</code>)</td></tr>
+<tr><td><code>doOnTerminate</code> / <code>doAfterTerminate</code> / <code>doFinally</code></td><td>after complete or error. <code>doFinally</code> also runs on cancel, so it is the right place for cleanup.</td></tr>
+<tr><td><code>doOnDiscard(Type.class, c)</code></td><td>an element was dropped (filtered, buffer cleared on cancel). Use it to release pooled buffers.</td></tr>
+</table>
+<pre><code class="language-java">orders.findAll()
+    .log("orders")                         // logs every signal including request(n) and the thread name
+    .checkpoint("after findAll")           // adds this label to the stack trace if an error passes here
+    .name("orders.findAll").tap(Micrometer.metrics(registry))  // reactor-core-micrometer: timer + counters</code></pre>
+<div class="callout"><b class="t">Readable stack traces</b>A reactive stack trace shows Reactor internals, not your code. There are three tools, from cheap to expensive. <code>checkpoint("label")</code> on suspicious spots. <b>ReactorDebugAgent</b> (<code>reactor-tools</code> on the classpath, which Spring Boot enables automatically): it instruments the bytecode, so it is cheap enough for production. <code>Hooks.onOperatorDebug()</code> captures a stack trace for <i>every</i> operator, so use it in development only.</div>
+
+<h2 id="hotcold">Cold vs hot: share, cache, replay and Sinks <span class="lvl l2">How it works</span></h2>
+<p>A <b>cold</b> publisher is like a video on demand: each viewer who presses play gets the whole film from the beginning. A <b>hot</b> publisher is like live TV: there is one broadcast, and if you join late you miss what has already aired.</p>
+<div class="grid2">
+<div class="card"><h4>Cold (the default)</h4>
+<p>Each <code>subscribe()</code> runs the source again: a new HTTP call, a new SQL query. <code>webClient…bodyToMono()</code>, <code>repo.findAll()</code>, <code>Flux.range</code> and <code>Mono.fromCallable</code> are all cold.</p>
+<pre><code class="language-java">Mono&lt;Price&gt; p = client.price(sku);
+p.subscribe(a);  // HTTP call #1
+p.subscribe(b);  // HTTP call #2 !</code></pre></div>
+<div class="card"><h4>Hot</h4>
+<p>Data is produced independently of subscribers. Late subscribers miss earlier values. Examples are <code>Sinks</code>, UI or market events, and a shared <code>Flux.interval</code>.</p>
+<pre><code class="language-java">Flux&lt;Tick&gt; live = ticks.share();
+live.subscribe(a);  // starts the source
+live.subscribe(b);  // joins the SAME stream, from now on</code></pre></div>
+</div>
+<pre class="mermaid">
+flowchart LR
+  subgraph Cold
+    S1[source] --> A1[subscriber A: full copy]
+    S2[source again] --> B1[subscriber B: full copy]
+  end
+  subgraph Hot
+    H[one source] --> M{multicast}
+    M --> A2[subscriber A]
+    M --> B2["subscriber B (joined late)"]
+  end
+</pre>
+<table>
+<tr><th>Operator</th><th>Turns cold into…</th><th>Use it for</th></tr>
+<tr><td><code>share()</code> (= <code>publish().refCount()</code>)</td><td>hot. Connects on the first subscriber, cancels the source when the last one leaves.</td><td>several consumers of one expensive live stream</td></tr>
+<tr><td><code>publish().autoConnect(n)</code></td><td>hot, starts when <i>n</i> subscribers have arrived. Never disconnects.</td><td>make sure all consumers are ready before the first value</td></tr>
+<tr><td><code>replay(n).autoConnect()</code></td><td>hot, and late subscribers get the last <i>n</i> values</td><td>"current state + updates"</td></tr>
+<tr><td><code>cache()</code> / <code>cache(Duration ttl)</code></td><td>runs once, then replays the result to everyone (for the TTL)</td><td>memoising a config or token Mono: <code>tokenMono = fetchToken().cache(Duration.ofMinutes(50))</code></td></tr>
+<tr><td><code>Mono.cacheInvalidateIf(pred)</code></td><td>cache until the value is no longer valid</td><td>refresh a token when it has expired</td></tr>
+</table>
+<div class="callout warn"><b class="t">cache() also caches errors</b>Plain <code>cache()</code> keeps a failure forever. Use <code>cache(v -&gt; ttl, e -&gt; Duration.ZERO, () -&gt; ttl)</code>, which caches values for <code>ttl</code> and errors not at all. For anything bigger, use a real cache (<a href="caching.html">caching.html</a>).</div>
+<h3>Sinks: emitting values from imperative code</h3>
+<p>A <code>Sink</code> is a door from the normal world into a reactive stream. Code that is not reactive (a Kafka listener, a scheduler, an HTTP POST) pushes values into it, and every subscriber of <code>sink.asFlux()</code> receives them. A typical use is broadcasting events to all SSE (Server-Sent Events) clients.</p>
+<pre><code class="language-java">@Component
+class Notifications {
+    // multicast: hot, many subscribers. onBackpressureBuffer: buffer (default 256) for slow subscribers
+    private final Sinks.Many&lt;Notification&gt; sink = Sinks.many().multicast().onBackpressureBuffer();
+
+    void publish(Notification n) {
+        // tryEmitNext never throws. It returns a result: OK, FAIL_NON_SERIALIZED (two threads at once),
+        // FAIL_OVERFLOW, FAIL_ZERO_SUBSCRIBER, FAIL_TERMINATED, FAIL_CANCELLED
+        Sinks.EmitResult r = sink.tryEmitNext(n);
+        if (r.isFailure()) log.warn("dropped notification: {}", r);
+    }
+
+    Flux&lt;Notification&gt; stream() { return sink.asFlux(); }   // controllers return this as SSE
+}</code></pre>
+<table>
+<tr><th>Sink</th><th>Behaviour</th></tr>
+<tr><td><code>Sinks.one()</code> / <code>Sinks.empty()</code></td><td>a single value (or completion) for every subscriber, like a promise</td></tr>
+<tr><td><code>Sinks.many().unicast().onBackpressureBuffer()</code></td><td>exactly one subscriber, buffers until it arrives</td></tr>
+<tr><td><code>Sinks.many().multicast().onBackpressureBuffer()</code></td><td>many subscribers, each gets only values emitted after it subscribed. With no subscribers, values are buffered for the first one.</td></tr>
+<tr><td><code>Sinks.many().multicast().directBestEffort()</code></td><td>no buffering. A slow subscriber misses values, and the others are not affected.</td></tr>
+<tr><td><code>Sinks.many().replay().limit(n)</code> / <code>.all()</code> / <code>.latest()</code></td><td>late subscribers get history</td></tr>
+</table>
+<div class="callout warn"><b class="t">Concurrent emits</b>Sinks are not thread-safe for concurrent emission: the spec says signals must be serial. If two threads call <code>tryEmitNext</code> at the same time, one of them gets <code>FAIL_NON_SERIALIZED</code>. Use <code>emitNext(v, Sinks.EmitFailureHandler.busyLooping(Duration.ofMillis(100)))</code> to retry for a short time, or make sure only one thread emits.</div>
+
+<h2 id="threads">Threading: Schedulers, publishOn and subscribeOn in depth <span class="lvl l3">Deep dive</span></h2>
+<p>The basic rule: <b>Reactor runs each operator on the thread that delivered the signal</b>. Like a relay race, the runner who brings the baton keeps running until someone explicitly hands it to another runner. <a href="webflux.html#schedulers">webflux.html</a> lists the schedulers and gives a first example. This section shows the full picture.</p>
+<h3>The four schedulers</h3>
+<table>
+<tr><th>Scheduler</th><th>Threads (name)</th><th>Put on it</th><th>Never put on it</th></tr>
+<tr><td><code>Schedulers.parallel()</code></td><td>one per CPU core (<code>parallel-N</code>)</td><td>CPU work: JSON of a huge payload, crypto, compression. Timers (<code>interval</code>, <code>delayElements</code>, <code>timeout</code>) run here.</td><td>blocking calls: Reactor marks these threads non-blocking, so <code>block()</code> throws</td></tr>
+<tr><td><code>Schedulers.boundedElastic()</code></td><td>up to 10 × cores, 100 000 queued tasks, idle threads removed after 60 s (<code>boundedElastic-N</code>)</td><td>blocking I/O: JDBC, files, legacy SDKs</td><td>CPU-heavy loops (they take slots meant for waiting)</td></tr>
+<tr><td><code>Schedulers.single()</code></td><td>one shared thread (<code>single-1</code>)</td><td>cheap sequential tasks</td><td>anything slow: everyone shares this one thread</td></tr>
+<tr><td><code>Schedulers.immediate()</code></td><td>the current thread</td><td>"no-op" scheduler for APIs that require one, tests</td><td></td></tr>
+</table>
+<p>For isolation (a "bulkhead"), create your own: <code>Schedulers.newBoundedElastic(20, 1000, "legacy-crm")</code>. A slow CRM (Customer Relationship Management) system can then only exhaust its own 20 threads. Create it once as a bean and dispose of it on shutdown.</p>
+<h3>publishOn vs subscribeOn</h3>
+<pre><code class="language-java">Flux.defer(() -&gt; Flux.fromIterable(jdbcLoad()))   // [1] source
+    .map(this::parse)                               // [2]
+    .publishOn(Schedulers.parallel())
+    .map(this::score)                               // [3]
+    .publishOn(Schedulers.single())
+    .doOnNext(this::print)                          // [4]
+    .subscribeOn(Schedulers.boundedElastic())       // where it is written does not matter: it moves [1] and [2]
+    .subscribe();</code></pre>
+<pre class="mermaid">
+flowchart LR
+  subgraph BE["boundedElastic-1 (from subscribeOn)"]
+    A["[1] source jdbcLoad"] --> B["[2] map parse"]
+  end
+  subgraph PA["parallel-1 (from 1st publishOn)"]
+    C["[3] map score"]
+  end
+  subgraph SI["single-1 (from 2nd publishOn)"]
+    D["[4] doOnNext print"]
+  end
+  B -- "publishOn: queue + hand-off" --> C
+  C -- "publishOn: queue + hand-off" --> D
+</pre>
+<div class="grid2">
+<div class="card"><h4>publishOn(s)</h4>
+<ul><li>Affects the operators <b>after</b> it (downstream).</li>
+<li>Uses a queue: the upstream thread puts values in, a worker of <code>s</code> takes them out (prefetch 256 by default).</li>
+<li>You can use it several times. Each one changes the thread from that point on.</li>
+<li>Use it to move <i>off</i> the event loop for heavy CPU work, or to send results to a specific thread.</li></ul></div>
+<div class="card"><h4>subscribeOn(s)</h4>
+<ul><li>Affects the <b>subscription</b>, and so the thread on which the source starts emitting.</li>
+<li>Its position in the chain does not matter. With several, the one <b>closest to the source</b> wins.</li>
+<li>It only helps if the source emits synchronously on the subscribing thread (<code>fromCallable</code>, <code>fromIterable</code>, <code>generate</code>). A source that calls back on its own thread, like WebClient or R2DBC on Netty, ignores it.</li>
+<li>Use it to wrap a blocking source.</li></ul></div>
+</div>
+<h3>Which thread runs my lambda in WebFlux?</h3>
+<p>There is no scheduler by default, so your code runs on whichever <b>Netty event loop thread</b> delivered the event (see <a href="webflux.html#netty">Netty event loop</a>). Reactor Netty shares one set of event loops (<code>reactor-http-nio-N</code> or <code>-epoll-N</code>) between the HTTP server and WebClient by default. R2DBC drivers built on Netty have their own loops.</p>
+<pre><code class="language-java">@GetMapping("/orders/{id}")
+Mono&lt;OrderView&gt; get(@PathVariable long id) {
+    log.info("controller");                          // reactor-http-nio-3: the server event loop
+    return orders.findById(id)                       // R2DBC: the callback comes from the driver's loop
+        .doOnNext(o -&gt; log.info("db row"))           // e.g. reactor-tcp-nio-1 (R2DBC Postgres)
+        .flatMap(o -&gt; pricing.price(o.sku())
+            .doOnNext(p -&gt; log.info("price")))       // reactor-http-nio-5: a WebClient loop
+        .delayElement(Duration.ofMillis(10))         // operators with time switch to parallel-N
+        .map(p -&gt; { log.info("map"); return view(p); });   // parallel-2
+}</code></pre>
+<div class="callout"><b class="t">Implicit thread switches</b>Every time-based operator (<code>delayElements</code>, <code>interval</code>, <code>timeout</code>, <code>buffer(Duration)</code>, <code>sample</code>, <code>Retry.backoff</code>) runs its timer on <code>Schedulers.parallel()</code> by default. If the value comes from the timer (a delay or backoff), the rest of the chain runs on a <code>parallel-N</code> thread. Most have an overload that takes a <code>Scheduler</code>.</div>
+<h3>Real parallelism: ParallelFlux</h3>
+<p><code>publishOn</code> moves work to another thread, but it still handles one item at a time. To use every core for CPU-bound work:</p>
+<pre><code class="language-java">Flux.fromIterable(images)
+    .parallel()                        // split into N "rails" (default = cores)
+    .runOn(Schedulers.parallel())      // each rail on its own worker
+    .map(this::resize)                 // CPU work in parallel
+    .sequential();                     // merge back into a normal Flux (order not kept)</code></pre>
+<p>For async work, <code>flatMap</code> with a concurrency limit is usually enough, because the waiting does not hold a thread.</p>
+
+<h2 id="blocking">Blocking bridges: wrapping blocking calls, and why block() hurts <span class="lvl l3">Deep dive</span></h2>
+<p>There are two directions: calling <b>blocking code from reactive code</b> (wrap it) and getting a <b>value out of reactive code</b> into blocking code (<code>block()</code>). <a href="webflux.html#blocking">webflux.html</a> shows the basic right and wrong versions. These are the rules.</p>
+<h3>Wrapping blocking calls correctly</h3>
+<pre><code class="language-java">// 1. Lazy (fromCallable, NOT just), 2. on boundedElastic (subscribeOn, NOT publishOn)
+Mono&lt;Customer&gt; customer(long id) {
+    return Mono.fromCallable(() -&gt; legacyCrm.load(id))
+               .subscribeOn(crmScheduler)            // a dedicated newBoundedElastic = bulkhead
+               .timeout(Duration.ofSeconds(2));      // the blocked thread keeps running, but the caller is freed
+}
+
+// A blocking Iterable/Stream source: subscribeOn moves the whole iteration
+Flux&lt;Line&gt; lines = Flux.using(() -&gt; Files.lines(path), Flux::fromStream, Stream::close)
+                       .subscribeOn(Schedulers.boundedElastic());</code></pre>
+<div class="callout warn"><b class="t">publishOn does not help a blocking source</b><code>Mono.fromCallable(blockingCall).publishOn(boundedElastic())</code> still runs <code>blockingCall</code> on the subscribing thread, which is the event loop. Only what comes <i>after</i> <code>publishOn</code> moves. A blocking call in the <i>middle</i> of a chain needs its own wrapper: <code>.flatMap(x -&gt; Mono.fromCallable(() -&gt; blocking(x)).subscribeOn(boundedElastic()))</code>.</div>
+<h3>Getting values out</h3>
+<table>
+<tr><th>Bridge</th><th>What it does</th></tr>
+<tr><td><code>mono.block()</code>, <code>block(Duration)</code>, <code>blockOptional()</code></td><td>subscribe and park the current thread until the result arrives</td></tr>
+<tr><td><code>flux.blockFirst()</code>, <code>blockLast()</code>, <code>toIterable()</code>, <code>toStream()</code></td><td>the same for many values (<code>toStream</code> blocks on each <code>next()</code>)</td></tr>
+<tr><td><code>mono.toFuture()</code></td><td>non-blocking bridge to <code>CompletableFuture</code>. It subscribes immediately.</td></tr>
+<tr><td><code>flux.subscribe(…)</code></td><td>fire and forget: no result, and errors go to the error callback. In a request it escapes the request's lifecycle (and its Context, cancellation and transaction).</td></tr>
+</table>
+<div class="callout bad"><b class="t">Why block() is bad inside a reactive app</b>
+<ul>
+<li><b>It freezes an event loop.</b> Every connection on that loop (often hundreds) stops while you wait. With 4 to 8 loops, a few blocked calls freeze the whole server.</li>
+<li><b>It can deadlock.</b> If the result can only be delivered by the same event loop thread you just parked, it never arrives.</li>
+<li><b>Reactor refuses it:</b> on threads marked <code>NonBlocking</code> (Netty loops, <code>parallel</code>, <code>single</code>) <code>block()</code> throws <code>IllegalStateException: block()/blockFirst()/blockLast() are blocking, which is not supported in thread …</code>.</li>
+<li>It throws away backpressure, cancellation and Context.</li>
+</ul>
+It is fine in <code>main()</code>, in tests (prefer <code>StepVerifier</code>, see <a href="reactive-data-testing.html#stepverifier">testing</a>), in batch jobs, and in a Spring MVC app that uses WebClient: there you are on a Tomcat or virtual thread anyway.</div>
+
+<h2 id="vthreads">Virtual threads and Reactor 3.6+ <span class="lvl l3">Deep dive</span></h2>
+<p>Virtual threads (final in Java 21, see <a href="multithreading.html">multithreading.html</a>) make blocking cheap: a blocked virtual thread releases its carrier (OS) thread. Reactor 3.6 (Nov 2023) can use them for the scheduler you use to wrap blocking calls.</p>
+<pre><code class="language-bash"># Plain Reactor, Java 21+: boundedElastic() runs each task on a NEW virtual thread
+java -Dreactor.schedulers.defaultBoundedElasticOnVirtualThreads=true -jar app.jar</code></pre>
+<pre><code class="language-yaml"># Spring Boot 3.2+: on Java 21+ this property also sets the Reactor system property above
+spring:
+  threads:
+    virtual:
+      enabled: true</code></pre>
+<pre><code class="language-java">// Or explicitly, without changing the global scheduler:
+Scheduler vt = Schedulers.fromExecutorService(Executors.newVirtualThreadPerTaskExecutor(), "vt");
+Mono.fromCallable(() -&gt; jdbcTemplate.queryForObject(sql, Long.class)).subscribeOn(vt);</code></pre>
+<table>
+<tr><th></th><th>boundedElastic (platform threads)</th><th>boundedElastic on virtual threads</th></tr>
+<tr><td>Cost of a waiting task</td><td>one OS thread (~1 MB stack)</td><td>a few KB on the heap</td></tr>
+<tr><td>Cap</td><td>10 × cores threads, then queue</td><td>still bounded by the same task cap (it limits concurrency, not threads), with no idle thread pool</td></tr>
+<tr><td>Pinning risk</td><td>n/a</td><td><code>synchronized</code> + blocking pinned the carrier before Java 24. JEP 491 removed most of that pinning.</td></tr>
+</table>
+<div class="callout"><b class="t">What virtual threads do not change</b>Netty event loops are still platform threads, and blocking them is still fatal. Virtual threads only make the <i>wrapped</i> blocking work cheaper. If most of your code would end up wrapped, ask whether you need WebFlux at all: <a href="reactive-data-testing.html#choose">WebFlux vs MVC + virtual threads</a>.</div>
+
+<h2 id="backpressure">Backpressure in depth <span class="lvl l3">Deep dive</span></h2>
+<p>Backpressure is a way for a slow consumer to say "slow down". The consumer only asks for as many items as it can handle. When the producer <b>cannot</b> slow down (live events, sensors, a timer), you have to decide what to do with the extra items: buffer them, drop them, keep only the latest, or fail.</p>
+<pre class="mermaid">
+flowchart LR
+  P[fast producer] -->|"onNext x 1000/s"| B{strategy}
+  B -->|buffer| Q[(bounded queue)] --> C[slow consumer 10/s]
+  B -->|drop| D[discard new items]
+  B -->|latest| L[keep only newest]
+  B -->|error| E[OverflowException]
+  C -.->|"request(n)"| B
+</pre>
+<table>
+<tr><th>Operator</th><th>When downstream is not ready</th><th>Use for</th></tr>
+<tr><td><code>onBackpressureBuffer()</code></td><td>buffer without limit (memory risk!)</td><td>short bursts only</td></tr>
+<tr><td><code>onBackpressureBuffer(n, onDrop, BufferOverflowStrategy.DROP_OLDEST)</code></td><td>bounded buffer, then drop oldest/latest or error</td><td>event streams where some loss is acceptable</td></tr>
+<tr><td><code>onBackpressureBuffer(Duration ttl, n, onEvict)</code></td><td>buffer with a time limit per element</td><td>stale data is useless</td></tr>
+<tr><td><code>onBackpressureDrop(onDrop)</code></td><td>drop new items until demand arrives</td><td>metrics samples, clicks</td></tr>
+<tr><td><code>onBackpressureLatest()</code></td><td>keep only the newest undelivered item</td><td>prices, positions, status</td></tr>
+<tr><td><code>onBackpressureError()</code></td><td>fail with an overflow error</td><td>"this must never happen" streams</td></tr>
+<tr><td><code>limitRate(n)</code> / <code>limitRate(high, low)</code></td><td>does not drop. It splits a big upstream request into batches of <i>n</i> and refills after 75 % are used.</td><td>avoid <code>request(Long.MAX_VALUE)</code> reaching a DB or broker</td></tr>
+<tr><td><code>limitRequest(n)</code> / <code>take(n, true)</code></td><td>caps the <b>total</b> demand at n</td><td>"never fetch more than 1000 rows"</td></tr>
+</table>
+<h3>Prefetch: the hidden buffers</h3>
+<p>Many operators keep a small queue and request ahead of time:</p>
+<ul>
+<li><code>publishOn</code>: 256. <code>flatMap</code>: 32 per inner source, 256 inner sources. <code>concatMap</code>: 32. <code>Sinks.many().multicast().onBackpressureBuffer()</code>: 256. Most take a <code>prefetch</code> argument.</li>
+<li>That is why "backpressure" with <code>Flux.range(1, 1000).publishOn(…).subscribe(slow)</code> shows <code>request(256)</code> upstream and later <code>request(192)</code> (a refill after 75 %).</li>
+<li><code>Flux.interval</code> cannot slow down. If the consumer falls behind, the interval fails with <code>OverflowException: Could not emit tick … due to lack of requests</code>. Add <code>onBackpressureDrop()</code> after it.</li>
+</ul>
+<div class="callout"><b class="t">End-to-end over the network</b>Backpressure crosses process boundaries only through the transport: TCP flow control for HTTP (a slow client means Netty stops requesting), the R2DBC driver fetching rows as they are requested (for Postgres, set <code>fetchSize</code> to use a cursor), Kafka/Rabbit consumer prefetch. <a href="webflux.html#backpressure">webflux.html</a> describes the HTTP side.</div>
+
+<h2 id="context">Context propagation: Reactor Context, ThreadLocal and MDC <span class="lvl l3">Deep dive</span></h2>
+<p>In thread-per-request code, a <code>ThreadLocal</code> is like a backpack the thread carries all day. In reactive code, a request uses a different thread at every step, so a backpack on a thread stays behind. Reactor attaches the backpack to the <b>subscription</b> instead: that is the <code>Context</code>.</p>
+<h3>Context rules</h3>
+<ul>
+<li>A <code>Context</code> is an <b>immutable</b> key/value map. <code>contextWrite</code> creates a new one.</li>
+<li>It is written at <b>subscription time</b> and flows <b>upwards</b>, from the subscriber towards the source. So <code>contextWrite</code> at the bottom of the chain is visible to every operator <i>above</i> it.</li>
+<li>Read it with <code>Mono.deferContextual(ctx -&gt; …)</code> or <code>transformDeferredContextual</code>. <code>ContextView</code> is the read-only interface.</li>
+</ul>
+<pre class="mermaid">
+flowchart BT
+  W["contextWrite(user=alex)  (bottom: written at subscribe)"] --> F["flatMap(...)"]
+  F --> R["deferContextual: ctx.get(user) is alex"]
+  R --> S[source]
+  N["an operator BELOW contextWrite cannot see user"] --> W
+</pre>
+<pre><code class="language-java">Mono&lt;String&gt; r = Mono.just("hi")
+    .flatMap(s -&gt; Mono.deferContextual(ctx -&gt; Mono.just(s + " " + ctx.getOrDefault("user", "?"))))
+    .contextWrite(Context.of("user", "alex"));          // visible above: "hi alex"
+
+// In WebFlux, a WebFilter is the natural place to put request data into the Context:
+@Component
+class RequestIdFilter implements WebFilter {
+    public Mono&lt;Void&gt; filter(ServerWebExchange ex, WebFilterChain chain) {
+        String rid = Optional.ofNullable(ex.getRequest().getHeaders().getFirst("X-Request-Id"))
+                             .orElseGet(() -&gt; UUID.randomUUID().toString());
+        return chain.filter(ex).contextWrite(Context.of("requestId", rid));
+    }
+}</code></pre>
+<h3>ThreadLocal pitfalls</h3>
+<div class="callout bad"><b class="t">What breaks with ThreadLocals in reactive code</b>
+<ul>
+<li><b>Lost values:</b> you set <code>MDC.put("rid", …)</code> on <code>reactor-http-nio-2</code>, but the next log line runs on <code>parallel-3</code>, so the id is gone.</li>
+<li><b>Leaked values (worse):</b> the event loop thread then serves another request, and that request's log lines show <i>your</i> request id. If you do not clean up, ThreadLocals bleed between requests.</li>
+<li>Anything built on ThreadLocals: <code>SecurityContextHolder</code> (use <code>ReactiveSecurityContextHolder</code>), JPA/JDBC <code>@Transactional</code> (use R2DBC's reactive transaction manager), <code>RequestContextHolder</code> (use the <code>ServerWebExchange</code>).</li>
+</ul></div>
+<h3>Micrometer context-propagation: the bridge</h3>
+<p>The <code>io.micrometer:context-propagation</code> library defines <code>ThreadLocalAccessor</code>s: small adapters that know how to read, set and reset one ThreadLocal. Reactor (since 3.5.3) uses them to copy Context values <b>into</b> ThreadLocals around each operator call, and to remove them afterwards.</p>
+<pre class="mermaid">
+sequenceDiagram
+  participant Ctx as Reactor Context (travels with subscription)
+  participant Op as operator on some thread
+  participant TL as ThreadLocal (MDC, tracing)
+  Note over Ctx,TL: Hooks.enableAutomaticContextPropagation()
+  Ctx->>TL: before the lambda, restore values (setValue)
+  Op->>Op: run your map/doOnNext, logs see MDC
+  Op->>TL: after the lambda, reset to the previous values
+</pre>
+<pre><code class="language-yaml"># Spring Boot 3.2+: turns on automatic propagation (Hooks.enableAutomaticContextPropagation())
+spring:
+  reactor:
+    context-propagation: auto</code></pre>
+<pre><code class="language-java">// 1. Register an accessor for your own ThreadLocal, here an MDC key (once at startup)
+ContextRegistry.getInstance().registerThreadLocalAccessor(
+    "requestId",
+    () -&gt; MDC.get("requestId"),
+    v -&gt; MDC.put("requestId", v),
+    () -&gt; MDC.remove("requestId"));
+
+// 2. Put it into the Reactor Context (e.g. in the WebFilter above, key "requestId")
+// 3. Every log line inside operators now has %X{requestId}, on whatever thread it runs on
+
+// Without the global hook: capture explicitly at the point of subscription (ThreadLocal -&gt; Context)
+mono.contextCapture();
+// or restore by hand at the point where you need it (e.g. a 3rd-party callback)
+Mono.deferContextual(ctx -&gt; { try (ContextSnapshot.Scope s =
+        ContextSnapshotFactory.builder().build().setThreadLocalsFrom(ctx, "requestId")) {
+    log.info("now MDC has it"); return Mono.empty(); } });</code></pre>
+<div class="callout ok"><b class="t">Tracing gets this for free</b>With Micrometer Tracing (<code>micrometer-tracing-bridge-otel</code> or <code>-brave</code>) and <code>context-propagation=auto</code>, the trace and span ids go into the MDC automatically and appear in logs. Spring Boot's default log pattern includes them. WebClient calls also carry the <code>traceparent</code> header. See <a href="observability.html">observability.html</a>.</div>
+<div class="callout warn"><b class="t">Cost and limits</b>Automatic propagation does work on every operator call, so measure it on hot paths. It only covers code that runs <i>inside</i> Reactor operators. Libraries that switch threads on their own still need the explicit <code>ContextSnapshot</code> wrapping shown above.</div>
+
+<h2 id="cheat">Cheat sheet and interview questions <span class="lvl l3">Deep dive</span></h2>
+<table>
+<tr><th>I want to…</th><th>Use</th></tr>
+<tr><td>transform a value</td><td><code>map</code></td></tr>
+<tr><td>call something async per value</td><td><code>flatMap(f, n)</code> / <code>concatMap</code> (order) / <code>flatMapSequential</code></td></tr>
+<tr><td>only care about the latest trigger</td><td><code>switchMap</code></td></tr>
+<tr><td>run calls in parallel and wait for all</td><td><code>Mono.zip</code>, <code>Mono.when</code></td></tr>
+<tr><td>do X then Y</td><td><code>then</code>, <code>thenReturn</code>, <code>thenMany</code></td></tr>
+<tr><td>default when empty</td><td><code>defaultIfEmpty</code>, <code>switchIfEmpty(Mono.defer(…))</code></td></tr>
+<tr><td>fallback on error</td><td><code>onErrorResume</code>, <code>onErrorReturn</code></td></tr>
+<tr><td>retry with backoff</td><td><code>retryWhen(Retry.backoff(3, ofMillis(100)).filter(…))</code></td></tr>
+<tr><td>wrap blocking code</td><td><code>Mono.fromCallable(…).subscribeOn(boundedElastic())</code></td></tr>
+<tr><td>share one stream with many</td><td><code>share()</code>, <code>replay(n).autoConnect()</code>, <code>Sinks.many()</code></td></tr>
+<tr><td>memoise a result</td><td><code>cache(ttl)</code></td></tr>
+<tr><td>carry request data</td><td><code>contextWrite</code> + <code>deferContextual</code> (+ context-propagation for MDC)</td></tr>
+</table>
+<details class="qa"><summary><span class="qn">Q1</span>What does "nothing happens until you subscribe" mean, and which bug does it cause?</summary><div class="ans">Building a chain only creates operator objects. The source runs when <code>subscribe()</code> is called, and it runs again for every subscriber of a cold publisher. Typical bugs: calling a repository method in a service and never returning its Mono, so it is never subscribed and the save never happens. Calling <code>subscribe()</code> twice, so the HTTP call is made twice. And <code>Mono.just(expensive())</code>, where <code>expensive()</code> runs at assembly even if the chain is never subscribed.</div></details>
+<details class="qa"><summary><span class="qn">Q2</span>flatMap vs concatMap vs flatMapSequential vs switchMap?</summary><div class="ans"><code>flatMap</code> subscribes to up to 256 inner publishers at once and emits results as they arrive (interleaved). <code>concatMap</code> runs one inner at a time, in order. <code>flatMapSequential</code> runs them concurrently but buffers results so they come out in source order. <code>switchMap</code> cancels the current inner when a new source value arrives, so only the latest one matters.</div></details>
+<details class="qa"><summary><span class="qn">Q3</span>publishOn vs subscribeOn?</summary><div class="ans"><code>publishOn</code> changes the thread for the operators after it, using a queue and a hand-off. It can appear several times. <code>subscribeOn</code> changes the thread on which the subscription travels up and the source starts, and its position does not matter (the one closest to the source wins). Use <code>subscribeOn(boundedElastic())</code> to wrap a blocking source. Use <code>publishOn</code> to move downstream processing to another pool.</div></details>
+<details class="qa"><summary><span class="qn">Q4</span>What is the difference between cold and hot publishers? How do you make a cold one hot?</summary><div class="ans">A cold publisher starts its work for each subscriber (an HTTP call or query per subscribe). A hot publisher produces independently, and subscribers see only what is emitted after they join. <code>share()</code>, <code>publish().autoConnect()</code>, <code>replay()</code> and <code>cache()</code> multicast a cold source. <code>Sinks</code> create hot sources from imperative code.</div></details>
+<details class="qa"><summary><span class="qn">Q5</span>How do you retry with exponential backoff, and which pitfalls are there?</summary><div class="ans"><code>retryWhen(Retry.backoff(maxAttempts, minBackoff).maxBackoff(…).jitter(0.5).filter(retryable))</code>. Pitfalls: <code>retry</code> resubscribes to <i>everything upstream</i>, so place it right after the call. Retry only idempotent operations and transient errors (filter out 4xx). Use <code>onRetryExhaustedThrow</code> to rethrow the original error. Decide whether <code>timeout</code> applies per attempt (before the retry) or in total (after it).</div></details>
+<details class="qa"><summary><span class="qn">Q6</span>Why is block() forbidden in WebFlux, and what do you do instead?</summary><div class="ans">It parks an event loop thread that serves many connections, can deadlock if the result must come back on that same thread, and Reactor throws <code>IllegalStateException</code> on non-blocking threads. Instead, compose with <code>flatMap</code>/<code>zip</code> and return the Mono to the framework. For blocking libraries, wrap them with <code>fromCallable(…).subscribeOn(boundedElastic())</code>.</div></details>
+<details class="qa"><summary><span class="qn">Q7</span>How does backpressure work, and what if the producer can't slow down?</summary><div class="ans">The subscriber calls <code>request(n)</code>, and the publisher never emits more than requested. Operators with queues request a prefetch amount ahead. If the source cannot be slowed (hot events, <code>interval</code>), choose a strategy: <code>onBackpressureBuffer(max, …)</code>, <code>Drop</code>, <code>Latest</code> or <code>Error</code>. <code>limitRate</code> splits demand into batches without dropping anything.</div></details>
+<details class="qa"><summary><span class="qn">Q8</span>How do you get a request id into every log line in WebFlux?</summary><div class="ans">Put it into the Reactor Context in a <code>WebFilter</code> (<code>chain.filter(ex).contextWrite(Context.of("requestId", id))</code>). Register a <code>ThreadLocalAccessor</code> for the MDC key with Micrometer's <code>ContextRegistry</code>, and enable automatic propagation (<code>spring.reactor.context-propagation=auto</code>). Reactor then restores the MDC value around every operator, on whatever thread it runs on. With Micrometer Tracing, the trace and span ids are handled the same way automatically.</div></details>
+<details class="qa"><summary><span class="qn">Q9</span>Do virtual threads make Reactor obsolete?</summary><div class="ans">Not completely. For request/response services that mostly wait on I/O, MVC with virtual threads gives similar scalability with simpler code. Reactor still adds things virtual threads do not: backpressure, streaming operators (windowing, merging, time-based operators), cancellation that spreads through the whole chain, and efficient handling of many long-lived connections. Reactor 3.6+ can run <code>boundedElastic</code> on virtual threads, which makes wrapped blocking calls cheaper.</div></details>
+<details class="qa"><summary><span class="qn">Q10</span>What is the difference between Mono.zip and Mono.when, and what happens if one source is empty?</summary><div class="ans"><code>zip</code> combines the values into a tuple. <code>when</code> only signals completion (<code>Mono&lt;Void&gt;</code>). Both subscribe to all sources at once. With <code>zip</code>, if any Mono completes empty, the result completes empty and the others are cancelled. That is a common source of "my endpoint returns nothing". Add <code>defaultIfEmpty</code> to optional parts.</div></details>
+
+<h2 id="sources">Sources and further reading</h2>
+<ul class="sources">
+<li><a href="https://projectreactor.io/docs/core/release/reference/">Reactor Core reference guide</a> (operators, which-operator appendix, Sinks, debugging, Context)</li>
+<li><a href="https://docs.spring.io/projectreactor/reactor-core/docs/3.7.x/reference/html/coreFeatures/schedulers.html">Reactor reference: Threading and Schedulers</a> (boundedElastic limits, virtual threads property)</li>
+<li><a href="https://spring.io/blog/2023/10/31/what-new-is-coming-in-reactor-core-3-6-0">What's new in reactor-core 3.6.0</a> (virtual-thread bounded elastic)</li>
+<li><a href="https://docs.spring.io/spring-boot/3.5/api/java/org/springframework/boot/reactor/ReactorEnvironmentPostProcessor.html">Spring Boot ReactorEnvironmentPostProcessor</a> (virtual threads and the debug agent)</li>
+<li><a href="https://github.com/reactive-streams/reactive-streams-jvm/blob/master/README.md">Reactive Streams specification for the JVM</a></li>
+<li><a href="https://docs.micrometer.io/context-propagation/reference/">Micrometer Context Propagation</a></li>
+<li><a href="https://spring.io/blog/2023/03/28/context-propagation-with-project-reactor-1-the-basics">Spring blog: Context Propagation with Project Reactor (series)</a></li>
+<li><a href="https://www.baeldung.com/reactor-core">Baeldung: Intro to Reactor Core</a>, <a href="https://www.baeldung.com/java-reactor-flux-vs-mono">Mono vs Flux</a></li>
+<li><a href="https://openjdk.org/jeps/491">JEP 491: Synchronize Virtual Threads without Pinning</a></li>
+</ul>
+</main>
+</body>
+</html>

@@ -1,0 +1,1016 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Caching: Spring Cache, Redis, databases and HTTP</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"></script>
+<script src="assets/site.js"></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs></svg>
+<main>
+<h1>Caching: Spring Cache, Redis, databases and HTTP</h1>
+<p class="lead">What a cache is, where caches live (from the browser down to the CPU), the read and write strategies, and the classic failure modes. Then the Spring cache abstraction in depth with Caffeine and Redis, Hibernate and PostgreSQL caching, and HTTP caching. After this page you can pick a strategy, configure it in Spring Boot, and explain the trade-offs in an interview.</p>
+<div class="tldr"><b>In 30 seconds</b><ul>
+<li>A cache is a <b>fast copy</b> of slow data. You trade <b>freshness, memory and complexity</b> for speed and lower load on the source.</li>
+<li>Default pattern: <b>cache-aside</b>. Read: try cache, on miss load from the DB (database) and store. Write: update the DB, then <b>delete</b> the cache key.</li>
+<li>Every entry needs a bound: a <b>TTL</b> (time to live) and/or a size limit with an <b>eviction policy</b>. Caffeine (W-TinyLFU) is the best local cache in Java; Redis is the usual shared cache.</li>
+<li>Know the failure modes: <b>stampede</b> (many misses at once), <b>penetration</b> (keys that never exist), <b>avalanche</b> (many keys expire together), <b>hot keys</b>, and stale data from update/invalidate races.</li>
+<li>In Spring: <code>@EnableCaching</code> + <code>@Cacheable</code> / <code>@CachePut</code> / <code>@CacheEvict</code>. It works through a proxy, so self-calls are not cached. TTL lives in the provider config, not the annotation.</li>
+<li>HTTP has its own cache: <code>Cache-Control</code>, <code>ETag</code> and <code>304 Not Modified</code> let browsers and CDNs (content delivery networks) skip your server entirely.</li>
+</ul></div>
+
+<h2 id="why">Why cache, and what it costs <span class="lvl l1">Basics</span></h2>
+<p>A cache is like keeping the documents you use every day on your desk instead of walking to the archive each time. The desk is small and the copy may be outdated, but most trips become instant.</p>
+<div class="grid2">
+<div class="card"><h4>What you gain</h4><ul>
+<li><b>Latency</b>: a Caffeine lookup takes well under a microsecond; a Redis round trip about 0.2 to 1 ms; a DB query several ms; a remote API tens or hundreds of ms.</li>
+<li><b>Throughput and cost</b>: the DB or downstream service handles only the misses. A 95% hit ratio means 20x less load on the source.</li>
+<li><b>Resilience</b>: you can serve the last known value when the source is down (see <a href="resilience.html">resilience</a>).</li>
+</ul></div>
+<div class="card"><h4>What you pay</h4><ul>
+<li><b>Staleness</b>: the copy may be older than the source. You must decide how old is acceptable.</li>
+<li><b>Memory</b>: in-process caches take heap (more GC (garbage collection) work); Redis costs RAM and money.</li>
+<li><b>Complexity</b>: invalidation, serialization, key design, cold starts, new failure modes, harder debugging ("is it the cache?").</li>
+<li><b>Consistency</b>: two copies of the truth can disagree, especially across many pods.</li>
+</ul></div>
+</div>
+<div class="callout"><b class="t">Rule of thumb: when is something worth caching?</b>Data that is <b>read much more often than written</b>, <b>expensive</b> to compute or fetch, and where <b>slightly stale is fine</b> (product catalog, configuration, exchange rates updated hourly, user profile for display). Do not cache correctness-critical reads such as an account balance at payment time, stock at checkout, or permission checks that must reflect a revocation instantly.</div>
+<div class="callout warn"><b class="t">Measure first</b>A cache hides a slow query; it does not fix it. Check the query plan and indexes first (<a href="sql-performance.html">SQL performance</a>). Add a cache when the source is fundamentally slow or overloaded, and measure the hit ratio afterwards: a cache with a 10% hit ratio is only overhead.</div>
+
+<h2 id="levels">Cache levels: from browser to CPU <span class="lvl l1">Basics</span></h2>
+<p>A single request passes through many caches. The closer to the user a hit happens, the cheaper it is, but the harder it is to invalidate.</p>
+<figure>
+<svg viewBox="0 0 760 470" role="img" aria-label="Stack of cache levels from browser to CPU with typical latency">
+  <g font-size="13">
+  <text x="20" y="22" font-weight="700">Closer to the user: cheaper hits, harder invalidation</text>
+  <rect class="box" x="20" y="34" width="500" height="40" rx="8"/><text x="34" y="59" font-weight="600">1. Browser cache</text><text x="250" y="59">HTTP Cache-Control, ETag</text>
+  <rect class="box" x="20" y="82" width="500" height="40" rx="8"/><text x="34" y="107" font-weight="600">2. CDN edge</text><text x="250" y="107">Cloudflare, Cloud CDN, CloudFront</text>
+  <rect class="box" x="20" y="130" width="500" height="40" rx="8"/><text x="34" y="155" font-weight="600">3. Reverse proxy</text><text x="250" y="155">Nginx, Varnish, API gateway</text>
+  <rect class="box2" x="20" y="178" width="500" height="40" rx="8"/><text x="34" y="203" font-weight="600">4. App in-memory (L1)</text><text x="250" y="203">Caffeine, ConcurrentHashMap</text>
+  <rect class="box2" x="20" y="226" width="500" height="40" rx="8"/><text x="34" y="251" font-weight="600">5. Distributed cache (L2)</text><text x="250" y="251">Redis, Memcached, Hazelcast</text>
+  <rect class="box2" x="20" y="274" width="500" height="40" rx="8"/><text x="34" y="299" font-weight="600">6. ORM caches</text><text x="250" y="299">Hibernate 1st and 2nd level</text>
+  <rect class="box3" x="20" y="322" width="500" height="40" rx="8"/><text x="34" y="347" font-weight="600">7. DB buffer pool</text><text x="250" y="347">PostgreSQL shared_buffers</text>
+  <rect class="box3" x="20" y="370" width="500" height="40" rx="8"/><text x="34" y="395" font-weight="600">8. OS page cache</text><text x="250" y="395">file pages in free RAM</text>
+  <rect class="box4" x="20" y="418" width="500" height="40" rx="8"/><text x="34" y="443" font-weight="600">9. CPU caches</text><text x="250" y="443">L1 / L2 / L3 per core and socket</text>
+  <g class="muted">
+  <text x="540" y="59">0 network hops</text>
+  <text x="540" y="107">~10-40 ms (near user)</text>
+  <text x="540" y="155">~1 ms in the DC</text>
+  <text x="540" y="203">~100 ns, no network</text>
+  <text x="540" y="251">~0.2-1 ms round trip</text>
+  <text x="540" y="299">in heap, per session/JVM</text>
+  <text x="540" y="347">avoids disk read</text>
+  <text x="540" y="395">avoids disk read</text>
+  <text x="540" y="443">~1-40 ns</text>
+  </g>
+  </g>
+</svg>
+<figcaption>Typical order of caches for a web request (rough, order-of-magnitude latencies). Levels 1-3 are HTTP caches you control with headers, 4-6 live in or next to your Spring app, 7-9 are managed by the database, the OS and the hardware.</figcaption>
+</figure>
+<table>
+<tr><th>Level</th><th>Shared by</th><th>How you invalidate</th><th>Typical use</th></tr>
+<tr><td>Browser</td><td>one user</td><td>you cannot, only wait for <code>max-age</code> or change the URL</td><td>static assets, user-specific GET responses</td></tr>
+<tr><td>CDN / reverse proxy</td><td>all users of a region</td><td>TTL, purge API (application programming interface), versioned URLs</td><td>images, JS (JavaScript) bundles, public API responses</td></tr>
+<tr><td>App in-memory</td><td>one JVM (Java virtual machine), i.e. one pod</td><td>TTL, size, local evict, broadcast events</td><td>hot reference data, config, computed results</td></tr>
+<tr><td>Distributed</td><td>all pods</td><td>TTL, <code>DEL</code> on write</td><td>shared cache, sessions, rate limits</td></tr>
+<tr><td>DB / OS / CPU</td><td>everything on that host</td><td>automatic</td><td>you tune sizes, not entries</td></tr>
+</table>
+<p>The CPU caches and false sharing are covered in <a href="java-performance.html">Java performance</a> and <a href="multithreading.html">multithreading</a>; Redis internals (data types, persistence, cluster, eviction) in <a href="redis.html">Redis</a>.</p>
+
+<h2 id="terms">Vocabulary you will need <span class="lvl l1">Basics</span></h2>
+<table>
+<tr><th>Term</th><th>Meaning</th></tr>
+<tr><td><b>Hit / miss</b></td><td>Found in the cache / not found, so the source is called.</td></tr>
+<tr><td><b>Hit ratio</b></td><td>hits / (hits + misses). The number to watch on a dashboard.</td></tr>
+<tr><td><b>TTL</b> (time to live)</td><td>How long an entry is valid after it was written. After that it is expired.</td></tr>
+<tr><td><b>TTI</b> (time to idle)</td><td>Expire if not read for this long (Caffeine <code>expireAfterAccess</code>).</td></tr>
+<tr><td><b>Eviction</b></td><td>Removing entries because the cache is full (size or memory limit).</td></tr>
+<tr><td><b>Invalidation</b></td><td>Removing or replacing an entry because the source changed.</td></tr>
+<tr><td><b>Cold / warm cache</b></td><td>Empty after a start or flush / filled with useful entries.</td></tr>
+<tr><td><b>Key</b></td><td>The identity of an entry, e.g. <code>products::42</code>. Must include everything the value depends on (id, locale, tenant, version).</td></tr>
+<tr><td><b>Negative caching</b></td><td>Caching "not found" so repeated lookups of missing keys do not hit the DB.</td></tr>
+</table>
+
+<h2 id="strategies">Read and write strategies <span class="lvl l1">Basics</span></h2>
+<p>A strategy answers two questions: who loads data into the cache on a read, and what happens to the cache on a write. Most Spring apps use cache-aside; the others exist for special needs.</p>
+<table>
+<tr><th>Strategy</th><th>Read</th><th>Write</th><th>Good for</th><th>Risk</th></tr>
+<tr><td><b>Cache-aside</b> (lazy loading)</td><td>app reads cache, on miss loads DB and puts</td><td>app writes DB, deletes key</td><td>general purpose, <code>@Cacheable</code></td><td>first read is slow; race windows</td></tr>
+<tr><td><b>Read-through</b></td><td>app asks cache; cache calls a loader on miss</td><td>(combined with one of the below)</td><td>Caffeine <code>LoadingCache</code></td><td>loader logic hidden in cache config</td></tr>
+<tr><td><b>Write-through</b></td><td>from cache</td><td>write cache and DB synchronously</td><td>read-after-write freshness</td><td>slower writes; caches data never read</td></tr>
+<tr><td><b>Write-behind</b> (write-back)</td><td>from cache</td><td>write cache, DB later in batches</td><td>write-heavy counters, metrics</td><td>data loss if cache dies before flush</td></tr>
+<tr><td><b>Write-around</b></td><td>cache-aside</td><td>write DB only, cache untouched (TTL expires it)</td><td>data written once, rarely re-read (logs)</td><td>stale until TTL</td></tr>
+<tr><td><b>Refresh-ahead</b></td><td>from cache</td><td>cache reloads hot entries before they expire</td><td>hot keys with predictable access</td><td>wasted loads for entries nobody reads</td></tr>
+</table>
+
+<h3>Cache-aside</h3>
+<pre class="mermaid">
+sequenceDiagram
+  participant A as App
+  participant C as Cache
+  participant D as Database
+  A->>C: GET product 42
+  C--&gt;>A: miss
+  A->>D: SELECT product 42
+  D--&gt;>A: row
+  A->>C: SET product 42 with TTL 10m
+  Note over A,D: Write path
+  A->>D: UPDATE product 42
+  A->>C: DEL product 42
+  Note over A,C: next read reloads fresh data
+</pre>
+<p>Why <b>delete</b> instead of updating the cache on write? Two concurrent writers can put their values into the cache in the opposite order to the DB commits, leaving the old value cached forever. Deleting is idempotent and the next reader loads whatever the DB holds.</p>
+
+<h3>Read-through and write-through</h3>
+<pre class="mermaid">
+sequenceDiagram
+  participant A as App
+  participant C as Cache with loader
+  participant D as Database
+  A->>C: get 42
+  C->>D: loader.load 42 (only on miss)
+  D--&gt;>C: row
+  C--&gt;>A: value
+  A->>C: put 42 new value
+  C->>D: write synchronously
+  D--&gt;>C: ok
+  C--&gt;>A: ok after both are written
+</pre>
+<p>The app talks only to the cache. In Java this is a Caffeine <code>LoadingCache</code> or a JCache (JSR-107, the standard Java caching API) cache with a <code>CacheLoader</code>/<code>CacheWriter</code>. Spring's <code>@Cacheable</code> behaves like read-through from the caller's point of view, though technically it is cache-aside done by a proxy.</p>
+
+<h3>Write-behind and write-around</h3>
+<pre class="mermaid">
+sequenceDiagram
+  participant A as App
+  participant C as Cache
+  participant Q as Flush job
+  participant D as Database
+  A->>C: INCR views of 42
+  C--&gt;>A: ok, fast
+  A->>C: INCR views of 42
+  Q->>C: every 5s read and reset counters
+  Q->>D: one batched UPDATE
+  Note over C,D: if the cache dies before the flush, the increments are lost
+</pre>
+<p><b>Write-around</b> is simply: write to the DB and leave the cache alone; the entry (if any) ages out via TTL. Use it when written data is unlikely to be read soon, so filling the cache with it would only evict useful entries.</p>
+
+<h3>Refresh-ahead</h3>
+<pre class="mermaid">
+sequenceDiagram
+  participant A as App
+  participant C as Caffeine
+  participant D as Database
+  Note over C: entry written at t=0, refreshAfterWrite 4m, expireAfterWrite 5m
+  A->>C: get at t=4m30s
+  C--&gt;>A: old value immediately
+  C->>D: async reload in background
+  D--&gt;>C: new value replaces old
+  A->>C: get at t=4m40s
+  C--&gt;>A: new value, nobody waited
+</pre>
+<p>Caffeine's <code>refreshAfterWrite</code> does exactly this: the first read after the refresh time returns the current value and triggers an asynchronous reload. Keys that are not read are not refreshed and simply expire.</p>
+
+<h2 id="spring-cache">Spring cache abstraction <span class="lvl l2">How it works</span></h2>
+<p>Spring gives you annotations that describe <i>what</i> to cache, and a pluggable <code>CacheManager</code> that decides <i>where</i>. Your code stays the same whether the cache is a <code>HashMap</code>, Caffeine or Redis.</p>
+<pre class="mermaid">
+flowchart LR
+  C[Caller] --> P{"Cache proxy (CacheInterceptor)"}
+  P -- "1. build key with SpEL or KeyGenerator" --> K[key]
+  P -- "2. lookup" --> CM["CacheManager.getCache(name)"]
+  CM --> IMPL["Caffeine / Redis / JCache / ConcurrentMap"]
+  P -- "3. miss: invoke" --> M[Your method]
+  M -- "4. result" --> P
+  P -- "5. put unless vetoed" --> IMPL
+</pre>
+<p>Setup in Spring Boot: add <code>spring-boot-starter-cache</code> (plus a provider such as <code>com.github.ben-manes.caffeine:caffeine</code> or <code>spring-boot-starter-data-redis</code>) and put <code>@EnableCaching</code> on a configuration class. Without a provider, Boot uses the "simple" <code>ConcurrentMapCacheManager</code>: unbounded and without TTL, so fine for demos, never for production. The proxy mechanism itself is explained in <a href="spring-basics.html">Spring basics</a> and <a href="spring-core.html">Spring core</a>.</p>
+<pre><code class="language-java">@Configuration
+@EnableCaching
+class CacheConfig { }
+
+@Service
+@CacheConfig(cacheNames = "products")          // class-level defaults
+class ProductService {
+    private final ProductRepository repo;
+    ProductService(ProductRepository repo) { this.repo = repo; }
+
+    @Cacheable(key = "#id")                     // skip the method on hit
+    public ProductDto find(long id) {
+        return repo.findById(id).map(ProductDto::from).orElseThrow();
+    }
+
+    @CachePut(key = "#result.id")               // always runs, then stores the result
+    public ProductDto update(UpdateProduct cmd) {
+        return ProductDto.from(repo.save(cmd.apply(repo.getReferenceById(cmd.id()))));
+    }
+
+    @CacheEvict(key = "#id")                    // remove after successful return
+    public void delete(long id) { repo.deleteById(id); }
+
+    @CacheEvict(allEntries = true)              // clear the whole "products" cache
+    public void reimportCatalog() { /* ... */ }
+}</code></pre>
+
+<h3>The annotations</h3>
+<table>
+<tr><th>Annotation</th><th>Runs the method?</th><th>Effect</th><th>Key attributes</th></tr>
+<tr><td><code>@Cacheable</code></td><td>only on miss</td><td>returns cached value or invokes and stores</td><td><code>cacheNames</code>, <code>key</code>, <code>keyGenerator</code>, <code>condition</code>, <code>unless</code>, <code>sync</code>, <code>cacheManager</code>, <code>cacheResolver</code></td></tr>
+<tr><td><code>@CachePut</code></td><td>always</td><td>stores the return value</td><td><code>key</code>, <code>condition</code>, <code>unless</code></td></tr>
+<tr><td><code>@CacheEvict</code></td><td>always</td><td>removes one key or all entries</td><td><code>key</code>, <code>allEntries</code>, <code>beforeInvocation</code></td></tr>
+<tr><td><code>@Caching</code></td><td>-</td><td>groups several of the above on one method</td><td><code>cacheable</code>, <code>put</code>, <code>evict</code></td></tr>
+<tr><td><code>@CacheConfig</code></td><td>-</td><td>class-level defaults (names, key generator, manager)</td><td><code>cacheNames</code>, <code>keyGenerator</code>, <code>cacheManager</code></td></tr>
+</table>
+<pre><code class="language-java">// condition: evaluated BEFORE the call. false = behave as if not cached at all.
+// unless:    evaluated AFTER the call. true = do not store this result.
+@Cacheable(cacheNames = "search",
+           key = "#query.toLowerCase() + ':' + #page",
+           condition = "#query.length() &gt;= 3",
+           unless = "#result.isEmpty()")
+public List&lt;ProductDto&gt; search(String query, int page) { ... }
+
+// one write touches two caches
+@Caching(
+    put   = @CachePut(cacheNames = "products", key = "#result.id"),
+    evict = @CacheEvict(cacheNames = "productsByCategory", key = "#result.categoryId"))
+public ProductDto save(ProductDto p) { ... }
+
+// beforeInvocation = true: evict even if the method throws
+@CacheEvict(cacheNames = "products", key = "#id", beforeInvocation = true)
+public void forceReload(long id) { ... }</code></pre>
+<div class="callout warn"><b class="t"><code>@CachePut</code> and <code>@Cacheable</code> on the same method</b>Do not combine them: one skips the method on a hit, the other always runs it. The Spring reference explicitly discourages it. Also prefer <code>@CacheEvict</code> over <code>@CachePut</code> on writes inside a transaction (see <a href="#consistency">consistency</a>).</div>
+
+<h2 id="keys">Keys, SpEL and the self-invocation pitfall <span class="lvl l2">How it works</span></h2>
+<p>The key is the address of the cached value. Get it wrong and you either return someone else's data (key too coarse) or never hit (key too fine).</p>
+<h3>Default key: <code>SimpleKeyGenerator</code></h3>
+<ul>
+<li>No parameters: <code>SimpleKey.EMPTY</code>.</li>
+<li>One parameter: that object itself (so it needs a correct <code>equals</code>/<code>hashCode</code>; records are ideal).</li>
+<li>Several parameters: a <code>SimpleKey</code> wrapping all of them.</li>
+</ul>
+<p>The method name is <b>not</b> part of the key. Two methods sharing a cache name and taking one <code>Long</code> will overwrite each other's entries. Use a separate cache per method, or include the method in the key.</p>
+<h3>SpEL keys</h3>
+<p>SpEL (Spring Expression Language) expressions can read arguments by name (<code>#id</code>, needs <code>-parameters</code> compiler flag, which Spring Boot's build plugins set), by index (<code>#p0</code>, <code>#a0</code>), and a <code>#root</code> object.</p>
+<table>
+<tr><th>Expression</th><th>Meaning</th></tr>
+<tr><td><code>#id</code>, <code>#user.id</code></td><td>argument or its property</td></tr>
+<tr><td><code>#root.methodName</code>, <code>#root.targetClass</code>, <code>#root.args[0]</code></td><td>invocation metadata</td></tr>
+<tr><td><code>#result</code></td><td>return value (only in <code>unless</code>, <code>@CachePut</code> key, <code>@CacheEvict</code> after invocation). For <code>Optional</code>/<code>Mono</code> it is the unwrapped value.</td></tr>
+<tr><td><code>T(java.util.Locale).getDefault()</code></td><td>static method call</td></tr>
+<tr><td><code>@tenantContext.currentTenant()</code></td><td>call a bean</td></tr>
+</table>
+<h3>Custom <code>KeyGenerator</code></h3>
+<pre><code class="language-java">@Component("tenantKeyGenerator")
+class TenantKeyGenerator implements KeyGenerator {
+    @Override
+    public Object generate(Object target, Method method, Object... params) {
+        // include tenant + method so different methods/tenants never collide
+        return TenantContext.current() + ":" + method.getName() + ":" + Arrays.deepToString(params);
+    }
+}
+
+@Cacheable(cacheNames = "reports", keyGenerator = "tenantKeyGenerator")
+public Report monthly(YearMonth month) { ... }</code></pre>
+<p><code>key</code> and <code>keyGenerator</code> are mutually exclusive; setting both throws an exception.</p>
+<div class="callout bad"><b class="t">Multi-tenant leak</b>If the result depends on the current user, tenant, locale or permissions (often read from <code>SecurityContextHolder</code> or a <code>ThreadLocal</code>), that must be in the key. Otherwise user B gets user A's cached response.</div>
+
+<h3>Self-invocation: the most common bug</h3>
+<p>The annotations work only when the call goes <b>through the Spring proxy</b>. A call from one method to another in the same class uses <code>this</code>, which is the raw object, so the cache is silently skipped. Same rule as <code>@Transactional</code>.</p>
+<pre class="mermaid">
+sequenceDiagram
+  participant Ctl as Controller
+  participant Px as ProductService proxy
+  participant T as ProductService target
+  Ctl->>Px: findAll()
+  Px->>T: findAll() (no cache annotation)
+  T->>T: this.find(42) bypasses proxy
+  Note over T: Cacheable on find is ignored, DB hit every time
+</pre>
+<div class="grid2">
+<div class="card"><h4>Broken</h4>
+<pre><code class="language-java">public List&lt;ProductDto&gt; findAll(List&lt;Long&gt; ids) {
+    return ids.stream().map(this::find).toList(); // not cached
+}
+@Cacheable("products")
+public ProductDto find(long id) { ... }</code></pre></div>
+<div class="card"><h4>Fixed</h4>
+<pre><code class="language-java">// move the cached method into its own bean
+@Service class ProductLookup {
+    @Cacheable("products")
+    public ProductDto find(long id) { ... }
+}
+// caller injects ProductLookup and calls lookup.find(id)</code></pre></div>
+</div>
+<p>Other proxy limits: the method must be <code>public</code> (protected/package-private works with class-based proxies since Spring 6.0, but keep it public), not <code>final</code>, and not called during construction (<code>@PostConstruct</code> runs before the proxy is ready to intercept). AspectJ mode (<code>@EnableCaching(mode = AdviceMode.ASPECTJ)</code>) with weaving removes these limits but is rarely worth the build complexity.</p>
+
+<h3>Caching <code>null</code> and <code>Optional</code></h3>
+<ul>
+<li>If an <code>Optional</code> is present, its value is stored; if empty, <code>null</code> is stored. On a hit Spring re-wraps it into an <code>Optional</code>.</li>
+<li>Whether <code>null</code> can be stored depends on the provider: <code>ConcurrentMapCacheManager</code> and Caffeine allow it by default (stored as a <code>NullValue</code> marker); for Redis it is controlled by <code>spring.cache.redis.cache-null-values</code> / <code>disableCachingNullValues()</code>.</li>
+<li>To <i>not</i> cache absent results: <code>unless = "#result == null"</code>. Caching nulls on purpose (with a short TTL) is the fix for <a href="#penetration">cache penetration</a>.</li>
+<li>Do not cache JPA (Jakarta Persistence API) entities directly: they carry lazy proxies and a link to a closed session. Cache DTOs (data transfer objects) or records.</li>
+<li>Local caches return the <b>same instance</b> to every caller. If someone mutates it, everyone sees the change. Cache immutable objects (records, <code>List.copyOf</code>).</li>
+</ul>
+
+<h2 id="caffeine">Caffeine: the local cache <span class="lvl l2">How it works</span></h2>
+<p>Caffeine is a high-performance in-process cache: a <code>ConcurrentHashMap</code> with size limits, expiry, refresh, statistics and a very smart eviction policy. It is the default choice for an L1 (first-level, in-memory) cache in Spring Boot.</p>
+<h3>Configuration in Spring Boot</h3>
+<pre><code class="language-yaml">spring:
+  cache:
+    type: caffeine
+    cache-names: products,categories
+    caffeine:
+      spec: maximumSize=10000,expireAfterWrite=10m,recordStats</code></pre>
+<p>The <code>spec</code> applies to all caches. For different settings per cache, register custom caches on the manager:</p>
+<pre><code class="language-java">@Bean
+CacheManagerCustomizer&lt;CaffeineCacheManager&gt; caffeineCustomizer() {
+    return cm -&gt; {
+        cm.registerCustomCache("products", Caffeine.newBuilder()
+                .maximumSize(10_000)
+                .expireAfterWrite(Duration.ofMinutes(10))
+                .recordStats()
+                .build());
+        cm.registerCustomCache("fxRates", Caffeine.newBuilder()
+                .maximumSize(500)
+                .expireAfterWrite(Duration.ofHours(1))
+                .build());
+    };
+}</code></pre>
+<h3>Caffeine directly (without annotations)</h3>
+<pre><code class="language-java">LoadingCache&lt;Long, ProductDto&gt; cache = Caffeine.newBuilder()
+        .maximumSize(10_000)                         // or maximumWeight + weigher
+        .expireAfterWrite(Duration.ofMinutes(10))    // TTL
+        .refreshAfterWrite(Duration.ofMinutes(8))    // refresh-ahead, async reload on next read
+        .recordStats()
+        .build(id -&gt; repo.findById(id).map(ProductDto::from).orElse(null));
+
+ProductDto p = cache.get(42L);       // read-through; concurrent misses for 42 load only once
+cache.invalidate(42L);
+CacheStats s = cache.stats();        // hitRate(), evictionCount(), averageLoadPenalty()</code></pre>
+<ul>
+<li><code>expireAfterWrite</code> = TTL, <code>expireAfterAccess</code> = TTI, <code>expireAfter(Expiry)</code> = per-entry TTL.</li>
+<li><code>maximumSize</code> counts entries; <code>maximumWeight</code> with a <code>weigher</code> approximates memory.</li>
+<li><code>weakKeys</code>/<code>softValues</code> exist but soft references make GC behaviour unpredictable; prefer explicit size limits.</li>
+<li><code>AsyncCache</code>/<code>AsyncLoadingCache</code> store <code>CompletableFuture</code>s; Spring uses them after <code>setAsyncCacheMode(true)</code> on the <code>CaffeineCacheManager</code> (Spring 6.1+, e.g. in a <code>CacheManagerCustomizer</code>; Boot 4.0 has no property for it), needed for reactive and <code>CompletableFuture</code> methods.</li>
+</ul>
+
+<h2 id="redis-cache">Redis as the Spring cache <span class="lvl l2">How it works</span></h2>
+<p>Redis is a shared in-memory key-value server. Every pod sees the same cache, it survives restarts of your app, and it can hold much more than a heap. The price is a network round trip and serialization on every access. Redis itself (data types, persistence, replication, cluster, <code>maxmemory-policy</code>) is covered in <a href="redis.html">Redis</a>.</p>
+<pre><code class="language-yaml">spring:
+  data:
+    redis:
+      host: redis
+      port: 6379
+  cache:
+    type: redis
+    redis:
+      time-to-live: 10m          # default TTL for all caches (default: no expiry!)
+      key-prefix: "shop:"        # entries become shop:products::42
+      cache-null-values: true
+      enable-statistics: true    # exposes hit/miss metrics</code></pre>
+<p>Default key format is <code>cacheName::key</code>. Keep the prefix on: it stops two caches with the same key from overwriting each other and lets you see what is what in <code>redis-cli</code>.</p>
+<h3>Per-cache TTL and JSON serialization</h3>
+<p>By default <code>RedisCacheManager</code> uses JDK serialization: values must implement <code>Serializable</code>, are unreadable in <code>redis-cli</code>, break when the class changes, and deserializing untrusted bytes is a known security risk. Switch to JSON.</p>
+<pre><code class="language-java">@Configuration(proxyBeanMethods = false)
+class RedisCacheConfig {
+
+    // Default for every cache. A RedisCacheConfiguration bean replaces Boot's property-based default,
+    // so re-apply TTL/prefix here instead of in YAML.
+    @Bean
+    RedisCacheConfiguration cacheConfiguration() {
+        return RedisCacheConfiguration.defaultCacheConfig()
+                .entryTtl(Duration.ofMinutes(10))
+                .disableCachingNullValues()
+                .prefixCacheNameWith("shop:")
+                .serializeValuesWith(RedisSerializationContext.SerializationPair
+                        .fromSerializer(RedisSerializer.json()));
+    }
+
+    // Different TTL per cache name
+    @Bean
+    RedisCacheManagerBuilderCustomizer perCacheTtl(RedisCacheConfiguration base) {
+        return builder -&gt; builder
+                .withCacheConfiguration("products",   base.entryTtl(Duration.ofMinutes(30)))
+                .withCacheConfiguration("fxRates",    base.entryTtl(Duration.ofHours(1)))
+                .withCacheConfiguration("userTokens", base.entryTtl(Duration.ofSeconds(60)));
+    }
+}</code></pre>
+<table>
+<tr><th>Serializer</th><th>Notes</th></tr>
+<tr><td><code>JdkSerializationRedisSerializer</code></td><td>default, binary, needs <code>Serializable</code>. Avoid.</td></tr>
+<tr><td><code>RedisSerializer.json()</code></td><td>generic JSON. In Spring Data Redis 4 (Boot 4) it is Jackson 3 based (<code>GenericJacksonJsonRedisSerializer</code>); in 3.x it was <code>GenericJackson2JsonRedisSerializer</code>, which stores an <code>@class</code> type hint in the JSON. The Jackson 3 version does not enable default typing unless you use its builder (<code>GenericJacksonJsonRedisSerializer.builder().enableDefaultTyping(...)</code>). Without a type hint, a generic serializer reads values back as <code>Map</code>s and your <code>@Cacheable</code> method fails with a <code>ClassCastException</code> on the first hit, so test a round trip.</td></tr>
+<tr><td><code>Jackson2JsonRedisSerializer&lt;T&gt;</code> / <code>JacksonJsonRedisSerializer&lt;T&gt;</code> (4.x)</td><td>typed to one class, no type hint, smallest JSON. Use per cache with <code>withCacheConfiguration</code>.</td></tr>
+<tr><td><code>StringRedisSerializer</code></td><td>used for keys by default.</td></tr>
+</table>
+<div class="callout warn"><b class="t">Upgrading Boot 3 to Boot 4</b>Spring Data Redis 4 deprecates the Jackson 2 serializers and <code>RedisSerializer.json()</code> switched to Jackson 3, whose output can differ. Old entries may fail to deserialize after the deploy. Easiest fix for a cache: change the key prefix (or cache version) during the upgrade so old entries are simply ignored and expire.</div>
+<h3>Redis cache pitfalls</h3>
+<ul>
+<li><b>No TTL by default.</b> Without <code>time-to-live</code> entries live until Redis evicts them by memory policy.</li>
+<li><b><code>allEntries = true</code> uses <code>KEYS</code></b> by default, which blocks Redis on large keyspaces. Configure a scan-based writer: <code>RedisCacheWriter.nonLockingRedisCacheWriter(connectionFactory, BatchStrategies.scan(1000))</code>.</li>
+<li><b><code>sync = true</code> is per JVM.</b> <code>RedisCache</code> synchronizes loads inside one instance only; ten pods can still each load the same key. For cluster-wide single flight you need a distributed lock (see <a href="#stampede">stampede</a>).</li>
+<li><b>Redis down = errors.</b> By default a Redis exception fails the request. Implement <code>CachingConfigurer.errorHandler()</code> (a <code>CacheErrorHandler</code> that logs and ignores) so the app falls back to the DB.</li>
+<li>Dynamic TTL per entry: <code>RedisCacheConfiguration.entryTtl(TtlFunction)</code> (Spring Data Redis 3.2+) computes TTL from key and value, e.g. to add jitter.</li>
+</ul>
+<pre><code class="language-java">@Configuration
+class CacheErrors implements CachingConfigurer {
+    @Override
+    public CacheErrorHandler errorHandler() {
+        return new SimpleCacheErrorHandler() {
+            @Override public void handleCacheGetError(RuntimeException e, Cache cache, Object key) {
+                log.warn("cache get failed {} {}", cache.getName(), key, e);   // treat as miss
+            }
+            @Override public void handleCachePutError(RuntimeException e, Cache cache, Object key, Object value) {
+                log.warn("cache put failed {} {}", cache.getName(), key, e);
+            }
+        };
+    }
+}</code></pre>
+
+<h3>Which <code>CacheManager</code>?</h3>
+<table>
+<tr><th>Implementation</th><th>Scope</th><th>TTL / size</th><th>When</th></tr>
+<tr><td><code>ConcurrentMapCacheManager</code></td><td>local</td><td>none</td><td>tests, demos</td></tr>
+<tr><td><code>CaffeineCacheManager</code></td><td>local</td><td>yes</td><td>hot reference data, per-pod caches</td></tr>
+<tr><td><code>RedisCacheManager</code></td><td>shared</td><td>TTL; size via Redis <code>maxmemory</code></td><td>shared cache across pods</td></tr>
+<tr><td><code>JCacheCacheManager</code></td><td>depends (Ehcache 3, Hazelcast, Infinispan)</td><td>provider config</td><td>standards-based, shared with Hibernate 2LC</td></tr>
+<tr><td><code>CompositeCacheManager</code></td><td>-</td><td>-</td><td>looks up a name in several managers in order. <b>Not</b> a two-level cache.</td></tr>
+<tr><td><code>NoOpCacheManager</code></td><td>-</td><td>-</td><td><code>spring.cache.type=none</code>, disables caching</td></tr>
+</table>
+<p>Boot auto-detects in this order: Generic (a <code>Cache</code> bean), JCache, Hazelcast, Infinispan, Couchbase, Redis, Caffeine, Cache2k, Simple. Set <code>spring.cache.type</code> to be explicit. With several managers, mark one <code>@Primary</code> and choose per method with <code>@Cacheable(cacheManager = "redisCacheManager")</code>.</p>
+
+<h2 id="invalidation">Invalidation and choosing a TTL <span class="lvl l2">How it works</span></h2>
+<p>"There are only two hard things in computer science: cache invalidation and naming things" (Phil Karlton). A cache entry can leave in three ways: it expires (TTL), it is evicted (no space), or you remove it because the data changed (invalidation).</p>
+<pre class="mermaid">
+flowchart TD
+  Q{"Can you detect every change to the source?"}
+  Q -- "yes, same service writes it" --> E["Evict on write (CacheEvict after commit) + TTL as safety net"]
+  Q -- "yes, other service writes it" --> V["Event-driven: listen to ProductChanged or CDC, evict"]
+  Q -- no --> T["TTL only: pick it from how stale is acceptable"]
+  E --> L{"Local caches on many pods?"}
+  V --> L
+  L -- yes --> B["Broadcast eviction (Redis pub/sub, Kafka topic) or short local TTL"]
+  L -- no --> OK[Done]
+</pre>
+<h3>Picking a TTL</h3>
+<ul>
+<li>Start from the business question: <b>"how old may this value be when a user sees it?"</b> Exchange rates: an hour. Product price on a listing page: a few minutes. Feature flags: 30 seconds.</li>
+<li>Always set a TTL, even when you evict on write. It caps the damage of a missed invalidation or a bug.</li>
+<li>Shorter TTL means fresher data but lower hit ratio. Hit ratio grows with TTL only up to the point where entries are evicted by size anyway.</li>
+<li>Add <b>jitter</b> (e.g. 10 min ± 10%) so entries loaded together do not expire together (<a href="#avalanche">avalanche</a>).</li>
+<li>Version your keys when the cached shape changes (<code>products:v2::42</code>) instead of flushing production caches during deploys.</li>
+</ul>
+<h3>Evict after commit, not inside the transaction</h3>
+<p>If you evict inside a transaction that has not committed yet, a concurrent reader can miss the cache, read the <i>old</i> committed row, and put it back. Evict after commit instead:</p>
+<pre><code class="language-java">@Transactional
+public void changePrice(long id, BigDecimal price) {
+    repo.findById(id).orElseThrow().setPrice(price);
+    events.publishEvent(new ProductChanged(id));
+}
+
+@Component
+class ProductCacheInvalidator {
+    private final CacheManager caches;
+    ProductCacheInvalidator(CacheManager caches) { this.caches = caches; }
+
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
+    void on(ProductChanged e) {
+        caches.getCache("products").evict(e.id());
+    }
+}</code></pre>
+<p>Spring's <code>TransactionAwareCacheDecorator</code> does the same for <code>put</code> and <code>evict</code> automatically: enable it with <code>RedisCacheManager.builder(...).transactionAware()</code>, or wrap any manager (e.g. <code>CaffeineCacheManager</code>, which has no such flag) in a <code>TransactionAwareCacheManagerProxy</code>. Across services, publish the change event to Kafka or RabbitMQ (see <a href="arch-messaging.html">messaging</a>) or use CDC (change data capture, e.g. Debezium reading the DB log) so invalidation works even for writes that bypass your code.</p>
+
+<h2 id="eviction">Eviction policies: LRU, LFU, FIFO, W-TinyLFU <span class="lvl l2">How it works</span></h2>
+<p>When the cache is full, something must go. The policy decides what, and that decides the hit ratio. Think of a bookshelf: do you throw out the book you have not opened for longest, the one you open least often, or the oldest one?</p>
+<table>
+<tr><th>Policy</th><th>Evicts</th><th>Strength</th><th>Weakness</th></tr>
+<tr><td><b>FIFO</b> (first in, first out)</td><td>the oldest inserted</td><td>trivial, no bookkeeping on read</td><td>evicts hot entries just because they are old</td></tr>
+<tr><td><b>LRU</b> (least recently used)</td><td>the one unused for longest</td><td>adapts to recency; <code>LinkedHashMap(accessOrder=true)</code></td><td>one full scan (a batch job reading everything once) flushes all hot entries</td></tr>
+<tr><td><b>LFU</b> (least frequently used)</td><td>the one with the fewest hits</td><td>keeps truly popular items</td><td>old popular items never leave; counters cost memory</td></tr>
+<tr><td><b>W-TinyLFU</b> (Window Tiny LFU, Caffeine)</td><td>the candidate with the lower estimated frequency</td><td>near-optimal hit ratio on most workloads, scan resistant</td><td>more complex, you just use it</td></tr>
+<tr><td>Random</td><td>a random entry</td><td>cheap, no metadata</td><td>unpredictable</td></tr>
+</table>
+<h3>How W-TinyLFU works</h3>
+<figure>
+<svg viewBox="0 0 760 250" role="img" aria-label="Caffeine W-TinyLFU structure: window LRU, TinyLFU admission filter, main SLRU with probation and protected segments">
+  <g font-size="13">
+  <text x="20" y="30" font-weight="600">new entry</text>
+  <path class="line" d="M90,26 L128,26" marker-end="url(#ah)"/>
+  <rect class="box" x="130" y="10" width="150" height="56" rx="8"/><text x="205" y="34" text-anchor="middle" font-weight="600">Window LRU</text><text x="205" y="54" text-anchor="middle">~1% of capacity</text>
+  <path class="line" d="M280,38 L338,38" marker-end="url(#ah)"/>
+  <text x="290" y="28" font-size="11" class="muted">victim</text>
+  <rect class="box3" x="340" y="10" width="170" height="56" rx="8"/><text x="425" y="34" text-anchor="middle" font-weight="600">TinyLFU filter</text><text x="425" y="54" text-anchor="middle">freq(candidate) vs freq(victim)</text>
+  <path class="line" d="M510,38 L568,38" marker-end="url(#ah)"/>
+  <text x="520" y="28" font-size="11" class="muted">admit</text>
+  <rect class="box2" x="570" y="10" width="170" height="150" rx="8"/><text x="655" y="32" text-anchor="middle" font-weight="600">Main SLRU (~99%)</text>
+  <rect class="box" x="585" y="44" width="140" height="44" rx="6"/><text x="655" y="64" text-anchor="middle">probation (20%)</text><text x="655" y="80" text-anchor="middle" font-size="11">hit moves up</text>
+  <rect class="box" x="585" y="102" width="140" height="44" rx="6"/><text x="655" y="128" text-anchor="middle">protected (80%)</text>
+  <path class="line" d="M425,66 L425,120" marker-end="url(#ah)"/><text x="435" y="100" font-size="11" class="muted">reject: loser is dropped</text>
+  <rect class="box4" x="130" y="130" width="380" height="96" rx="8"/>
+  <text x="320" y="152" text-anchor="middle" font-weight="600">Count-Min Sketch (frequency histogram)</text>
+  <text x="320" y="174" text-anchor="middle">4-bit counters per hashed key, a few bytes per entry</text>
+  <text x="320" y="194" text-anchor="middle">every read increments, periodically all counters are halved</text>
+  <text x="320" y="214" text-anchor="middle">("aging"), so old popularity fades</text>
+  <path class="dash" d="M425,128 L425,124"/>
+  </g>
+</svg>
+<figcaption>Caffeine's W-TinyLFU: new entries land in a small LRU window (absorbs bursts). When the window overflows, its victim competes with the main area's victim; the TinyLFU filter admits whichever has been requested more often according to a compact frequency sketch. Caffeine also adapts the window size with hill climbing to the workload.</figcaption>
+</figure>
+<p>The key idea: <b>admission</b>, not only eviction. A one-hit wonder (requested once during a scan) never displaces a popular entry, because its estimated frequency is lower. The frequency sketch remembers keys even after they were evicted, so a returning popular key is recognized. Redis offers approximated LRU and LFU policies (<code>allkeys-lru</code>, <code>allkeys-lfu</code>, <code>volatile-ttl</code>…), see <a href="redis.html">Redis</a>.</p>
+
+<h2 id="http">HTTP caching <span class="lvl l2">How it works</span></h2>
+<p>The best cache hit never reaches your server. HTTP caching lets the browser, a CDN or a reverse proxy answer for you, and the server only says how long and under which conditions. The full HTTP background is in <a href="net-http-tls.html">HTTP and TLS</a>.</p>
+<h3>Cache-Control directives</h3>
+<table>
+<tr><th>Directive</th><th>Meaning</th></tr>
+<tr><td><code>max-age=600</code></td><td>fresh for 600 s; any cache may reuse it without asking</td></tr>
+<tr><td><code>s-maxage=3600</code></td><td>like max-age but only for shared caches (CDN, proxy); overrides max-age there</td></tr>
+<tr><td><code>public</code> / <code>private</code></td><td>may be stored by shared caches / only by the user's browser (use for personalized data)</td></tr>
+<tr><td><code>no-cache</code></td><td>may be stored, but must be <b>revalidated</b> with the server before each use (not "don't cache"!)</td></tr>
+<tr><td><code>no-store</code></td><td>never store anywhere (sensitive data)</td></tr>
+<tr><td><code>must-revalidate</code></td><td>once stale, do not serve without revalidating, even if the origin is down</td></tr>
+<tr><td><code>stale-while-revalidate=60</code></td><td>may serve stale for 60 s while refreshing in background (refresh-ahead for HTTP, RFC 5861)</td></tr>
+<tr><td><code>immutable</code></td><td>never changes during max-age; the browser skips revalidation on reload</td></tr>
+</table>
+<h3>Validation: ETag, Last-Modified and 304</h3>
+<p>When a cached response becomes stale, the cache does not have to download it again. It asks "has it changed since this version?" and the server answers <code>304 Not Modified</code> with no body if not.</p>
+<pre class="mermaid">
+sequenceDiagram
+  participant B as Browser
+  participant S as Spring app
+  B->>S: GET /api/products/42
+  S--&gt;>B: 200 OK, ETag "v7", Cache-Control max-age=60, body
+  Note over B: 60 s later the copy is stale
+  B->>S: GET /api/products/42 with If-None-Match "v7"
+  alt not changed
+    S--&gt;>B: 304 Not Modified, no body
+  else changed
+    S--&gt;>B: 200 OK, ETag "v8", new body
+  end
+</pre>
+<ul>
+<li><b>ETag</b> (entity tag): an opaque version identifier. Strong (<code>"v7"</code>) means byte-identical; weak (<code>W/"v7"</code>) means semantically equal. Request header: <code>If-None-Match</code>.</li>
+<li><b>Last-Modified</b>: a timestamp with 1 second precision. Request header: <code>If-Modified-Since</code>. ETag wins if both are present.</li>
+<li>ETags also enable optimistic locking for writes: <code>If-Match</code> on PUT returns <code>412 Precondition Failed</code> if someone else changed it (see <a href="api-design.html">API design</a>).</li>
+</ul>
+<h3>In Spring MVC</h3>
+<pre><code class="language-java">@GetMapping("/api/products/{id}")
+ResponseEntity&lt;ProductDto&gt; get(@PathVariable long id, WebRequest request) {
+    ProductDto p = service.find(id);
+    String etag = "\"" + p.version() + "\"";        // e.g. JPA @Version column
+    if (request.checkNotModified(etag)) {
+        return null;                                // Spring sends 304 with empty body
+    }
+    return ResponseEntity.ok()
+            .cacheControl(CacheControl.maxAge(Duration.ofMinutes(1)).cachePrivate())
+            .eTag(etag)
+            .body(p);
+}
+
+// Static assets: long cache + content hash in the file name
+// spring.web.resources.cache.cachecontrol.max-age=365d
+// spring.web.resources.chain.strategy.content.enabled=true   -&gt; /js/app-3f2a9c.js</code></pre>
+<p><b><code>ShallowEtagHeaderFilter</code></b> computes an MD5 hash of the response body as ETag and replies 304 when it matches. It is zero effort but "shallow": the controller still runs and the DB is still queried; you only save bandwidth. A deep ETag (from a version column, checked before loading the body) saves server work too.</p>
+<pre><code class="language-java">@Bean
+FilterRegistrationBean&lt;ShallowEtagHeaderFilter&gt; etagFilter() {
+    var reg = new FilterRegistrationBean&lt;&gt;(new ShallowEtagHeaderFilter());
+    reg.addUrlPatterns("/api/catalog/*");
+    return reg;
+}</code></pre>
+<h3>CDN cache keys</h3>
+<p>A CDN stores responses under a <b>cache key</b>, by default roughly scheme + host + path + query string. Anything else that changes the response must be added to the key, or users get the wrong variant; anything that does not change it should be removed, or the hit ratio collapses.</p>
+<ul>
+<li><code>Vary: Accept-Encoding</code> (gzip vs brotli) is fine. <code>Vary: Cookie</code> or <code>Vary: Authorization</code> effectively disables shared caching.</li>
+<li>Normalize or drop tracking query params (<code>utm_source</code>) and sort the rest.</li>
+<li>Never let a CDN cache personalized responses: send <code>Cache-Control: private</code> or <code>no-store</code> for anything user-specific. A wrongly cached <code>Set-Cookie</code> or account page is a data leak.</li>
+<li>Invalidate by versioned URLs (best), purge API, or surrogate keys/cache tags (purge all responses tagged <code>product-42</code>). GCP (Google Cloud Platform) Cloud CDN details: <a href="gcp.html">GCP</a>.</li>
+</ul>
+
+<h2 id="consistency">Consistency problems <span class="lvl l3">Deep dive</span></h2>
+<p>A cache is a second copy of the truth with no transaction spanning both copies. Every strategy has a window where they disagree; the goal is to keep that window short and bounded, never to make it zero.</p>
+<h3>Race 1: update the cache instead of deleting</h3>
+<pre class="mermaid">
+sequenceDiagram
+  participant W1 as Writer 1
+  participant W2 as Writer 2
+  participant D as Database
+  participant C as Cache
+  W1->>D: price = 10
+  W2->>D: price = 12 (DB final value)
+  W2->>C: SET price 12
+  W1->>C: SET price 10 (late)
+  Note over C: cache says 10, DB says 12, until TTL
+</pre>
+<p>Fix: delete on write instead of set. Deleting is order-independent.</p>
+<h3>Race 2: a slow reader re-caches an old value</h3>
+<pre class="mermaid">
+sequenceDiagram
+  participant R as Reader
+  participant W as Writer
+  participant D as Database
+  participant C as Cache
+  R->>C: GET 42
+  C--&gt;>R: miss
+  R->>D: SELECT 42, gets price 10
+  W->>D: UPDATE 42 price 12 and commit
+  W->>C: DEL 42
+  R->>C: SET 42 price 10 (stale, after the delete)
+  Note over C: stale until TTL expires
+</pre>
+<p>Rarer than race 1 (the reader must be slower than a whole write), but real under GC pauses or slow networks. Mitigations, from simple to strong:</p>
+<ol>
+<li><b>Short TTL</b> bounds the damage. Usually enough.</li>
+<li><b>Delayed double delete</b>: delete, write DB, then delete again after a delay longer than a typical read (e.g. 500 ms, scheduled or via a delayed message). Catches most slow readers; it is a heuristic, not a guarantee.</li>
+<li><b>Versioned values</b>: store <code>(version, value)</code> and only write if the cached version is older (a Lua script in Redis does compare-and-set atomically).</li>
+<li><b>CDC-driven invalidation</b> from the DB log: evictions happen in commit order, after commit, including writes from other systems.</li>
+<li><b>Lease</b> (Facebook memcache paper): a miss gets a lease token; a delete invalidates outstanding leases, so the slow reader's late <code>SET</code> is rejected.</li>
+</ol>
+<h3>Other sources of inconsistency</h3>
+<ul>
+<li><b>Local caches on N pods</b>: an evict on pod A does not reach pods B..N. Broadcast the eviction (Redis pub/sub, Kafka) or keep local TTLs short (seconds).</li>
+<li><b>Read-your-own-writes</b>: a user saves a profile and immediately sees the old one because the next request hits another pod. Evict synchronously on the writing path and route reads after a write to the source, or put the new value in the cache via write-through.</li>
+<li><b>Cache and DB replica lag</b>: invalidate, then a reader loads from a lagging read replica and caches old data. Load cache entries from the primary or delay the delete.</li>
+</ul>
+
+<h2 id="stampede">Stampede, penetration, avalanche, hot keys <span class="lvl l3">Deep dive</span></h2>
+<p>These are the four classic ways a cache fails under load. All of them have the same shape: suddenly many requests reach the source at once.</p>
+<pre class="mermaid">
+flowchart LR
+  S["Stampede: one hot key expires, 1000 concurrent misses"] --> DB[(Database overload)]
+  P["Penetration: keys that do not exist always miss"] --> DB
+  A["Avalanche: many keys expire together, or the cache restarts"] --> DB
+  H["Hot key: one key gets most traffic, one Redis shard melts"] --> R[(One Redis node overload)]
+</pre>
+
+<h3>Cache stampede (thundering herd, dog-piling)</h3>
+<p>A popular entry expires. Before the first request has reloaded it, hundreds of others miss too and all run the same expensive query.</p>
+<table>
+<tr><th>Technique</th><th>How</th><th>Scope</th></tr>
+<tr><td><b>Request coalescing</b> (single flight)</td><td>Only the first miss loads; the others wait for its result. Caffeine <code>get(key, loader)</code> does this per key; in Spring <code>@Cacheable(sync = true)</code>.</td><td>one JVM</td></tr>
+<tr><td><b>Distributed lock</b></td><td><code>SET lock:product:42 token NX PX 5000</code>; the winner loads and fills, the losers wait briefly and re-read the cache, or serve the stale value. Redisson or ShedLock style.</td><td>all pods</td></tr>
+<tr><td><b>Refresh-ahead</b></td><td>Refresh before expiry (Caffeine <code>refreshAfterWrite</code>, HTTP <code>stale-while-revalidate</code>), so the entry never disappears while hot.</td><td>per cache</td></tr>
+<tr><td><b>Probabilistic early expiration</b> (XFetch)</td><td>Each reader recomputes early with a probability that rises as expiry nears: recompute if <code>now - delta * beta * ln(random()) &gt;= expiry</code>, where <code>delta</code> is the load time. Spreads reloads without coordination.</td><td>all pods, no lock</td></tr>
+<tr><td><b>Serve stale</b></td><td>Keep a soft expiry in the value and a longer hard TTL; after soft expiry one request refreshes while others still get the old value.</td><td>all pods</td></tr>
+</table>
+<pre><code class="language-java">// sync = true: concurrent misses for the same key in THIS JVM call the method once
+@Cacheable(cacheNames = "productPage", key = "#id", sync = true)
+public ProductPage page(long id) { return expensiveAssembly(id); }</code></pre>
+<div class="callout warn"><b class="t"><code>sync = true</code> restrictions</b>Only one cache name, no <code>unless</code>, and it cannot be combined with other cache annotations on the same method. Synchronization is per JVM and per cache implementation (<code>RedisCache</code> does not lock across pods). For async methods the cache must support <code>CompletableFuture</code>-based retrieval (Caffeine in async mode).</div>
+<pre><code class="language-java">// XFetch: probabilistic early recomputation (beta = 1.0 is a good default)
+record Entry&lt;V&gt;(V value, long deltaMillis, long expiresAtMillis) { }
+
+&lt;V&gt; V get(String key, Supplier&lt;V&gt; loader, Duration ttl) {
+    Entry&lt;V&gt; e = store.get(key);
+    long now = System.currentTimeMillis();
+    double early = e == null ? 0 : e.deltaMillis() * 1.0 * -Math.log(ThreadLocalRandom.current().nextDouble());
+    if (e == null || now + early &gt;= e.expiresAtMillis()) {
+        long start = System.currentTimeMillis();
+        V v = loader.get();
+        long delta = System.currentTimeMillis() - start;
+        store.put(key, new Entry&lt;&gt;(v, delta, System.currentTimeMillis() + ttl.toMillis()));
+        return v;
+    }
+    return e.value();
+}</code></pre>
+
+<h3 id="penetration">Cache penetration</h3>
+<p>Requests for keys that do not exist (bad ids, or an attacker iterating ids) always miss, because "nothing" was never cached. Every request reaches the DB.</p>
+<ul>
+<li><b>Cache the null</b> with a short TTL (30 to 60 s). In Spring: allow null values in the cache and do not use <code>unless = "#result == null"</code> for that cache.</li>
+<li><b>Bloom filter</b> of all existing ids in front of the cache: "definitely not present" answers are reliable, "maybe present" go on to the cache. Redis has Bloom filters (<code>BF.ADD</code>/<code>BF.EXISTS</code>, in Redis Stack and Redis 8); Guava has <code>BloomFilter</code> for local use. Remember to add ids on insert; a plain Bloom filter cannot delete.</li>
+<li><b>Validate input</b> at the edge (id format, range) and rate-limit per client.</li>
+</ul>
+<pre class="mermaid">
+flowchart LR
+  Rq[Request id 999999] --> BF{Bloom filter}
+  BF -- "definitely absent" --> N[404 without DB]
+  BF -- "maybe present" --> C{Cache}
+  C -- hit --> OK[Return]
+  C -- "miss" --> D[(DB)]
+  D -- "row or null" --> C
+</pre>
+
+<h3 id="avalanche">Cache avalanche</h3>
+<p>Many keys expire at the same moment (all loaded by the same warm-up job with the same TTL), or the whole cache restarts empty. The DB receives the full traffic at once.</p>
+<ul>
+<li><b>Jittered TTL</b>: <code>ttl = base + random(0..10%)</code>. With Spring Data Redis use a <code>TtlFunction</code>; with Caffeine an <code>Expiry</code> implementation.</li>
+<li><b>High availability</b> for the cache (Redis replicas with Sentinel, or Redis Cluster) so one node failure does not empty it.</li>
+<li><b>Warm up</b> gradually after deploy, and protect the DB with a bulkhead or rate limiter and circuit breaker (see <a href="resilience.html">resilience</a>).</li>
+<li><b>Two levels</b>: a local L1 absorbs much of the load if L2 is empty or down.</li>
+</ul>
+<pre><code class="language-java">// Spring Data Redis 3.2+: TTL computed per entry, with ±10% jitter
+RedisCacheConfiguration jittered = RedisCacheConfiguration.defaultCacheConfig()
+        .entryTtl((key, value) -&gt; {
+            long base = Duration.ofMinutes(10).toMillis();
+            return Duration.ofMillis(base + ThreadLocalRandom.current().nextLong(-base / 10, base / 10));
+        });</code></pre>
+
+<h3>Hot keys and big keys</h3>
+<p>In Redis Cluster each key lives on one shard. If one key (the homepage, a celebrity profile, a flash-sale product) gets 50% of the traffic, that node's single command thread saturates while the others idle.</p>
+<ul>
+<li><b>Find them</b>: <code>redis-cli --hotkeys</code> (needs an LFU <code>maxmemory-policy</code>), <code>redis-cli --bigkeys</code>, client-side metrics per key prefix.</li>
+<li><b>Local L1 cache</b> for the hottest keys: even a 1 to 5 second Caffeine TTL removes almost all Redis traffic for them.</li>
+<li><b>Key replication</b>: store <code>home:0</code>…<code>home:9</code> (same value), readers pick a random suffix, so the load spreads across shards.</li>
+<li><b>Read from replicas</b> (Lettuce <code>ReadFrom.REPLICA_PREFERRED</code>) if slightly stale reads are fine.</li>
+<li><b>Big keys</b> (a 10 MB JSON, a hash with millions of fields) block Redis during serialization and network transfer. Split them and keep values small (ideally under a few KB to 100 KB).</li>
+</ul>
+
+<h2 id="two-level">Two-level caching: Caffeine in front of Redis <span class="lvl l3">Deep dive</span></h2>
+<p>L1 (Caffeine, per pod) gives nanosecond hits and shields Redis from hot keys; L2 (Redis, shared) gives a large shared cache that survives pod restarts. The hard part is keeping the L1 copies on all pods in sync.</p>
+<pre class="mermaid">
+flowchart LR
+  subgraph Pod1[Pod 1]
+    A1[App] --> L1a[Caffeine L1]
+  end
+  subgraph Pod2[Pod 2]
+    A2[App] --> L1b[Caffeine L1]
+  end
+  L1a -- miss --> R[(Redis L2)]
+  L1b -- miss --> R
+  R -- miss --> DB[(Database)]
+  A1 -- "evict 42: publish" --> PS[["Redis pub/sub channel cache-evict"]]
+  PS -- "evict 42 locally" --> L1b
+  PS --> L1a
+</pre>
+<p><code>CompositeCacheManager</code> does not do this: it only picks the first manager that knows a cache name. You either write a small <code>Cache</code> decorator or use a library (JetCache, Redisson's <code>RLocalCachedMap</code>, or Redis 6+ client-side caching with server-assisted invalidation, see <a href="redis.html">Redis</a>).</p>
+<pre><code class="language-java">// Minimal two-level Cache. Register one per cache name in a custom CacheManager.
+class TwoLevelCache extends AbstractValueAdaptingCache {
+    private final String name;
+    private final Cache l1;              // CaffeineCache, short TTL (e.g. 30 s)
+    private final Cache l2;              // RedisCache, longer TTL
+    private final StringRedisTemplate redis;
+
+    TwoLevelCache(String name, Cache l1, Cache l2, StringRedisTemplate redis) {
+        super(true);                     // allow null values (negative caching)
+        this.name = name; this.l1 = l1; this.l2 = l2; this.redis = redis;
+    }
+
+    @Override protected Object lookup(Object key) {
+        Cache.ValueWrapper v = l1.get(key);
+        if (v != null) return toStoreValue(v.get());
+        v = l2.get(key);
+        if (v != null) l1.put(key, v.get());           // promote to L1
+        return v == null ? null : toStoreValue(v.get());
+    }
+
+    @Override public void put(Object key, Object value) {
+        l2.put(key, value);
+        l1.put(key, value);
+        broadcastEvict(key);                           // other pods drop their L1 copy
+    }
+
+    @Override public void evict(Object key) {
+        l2.evict(key);
+        l1.evict(key);
+        broadcastEvict(key);
+    }
+
+    @Override public void clear() { l2.clear(); l1.clear(); broadcastEvict("*"); }
+
+    @SuppressWarnings("unchecked")
+    @Override public synchronized &lt;T&gt; T get(Object key, Callable&lt;T&gt; loader) {   // used by sync = true
+        ValueWrapper v = get(key);
+        if (v != null) return (T) v.get();
+        try { T value = loader.call(); put(key, value); return value; }
+        catch (Exception e) { throw new ValueRetrievalException(key, loader, e); }
+    }
+
+    private void broadcastEvict(Object key) {
+        redis.convertAndSend("cache-evict:" + name, String.valueOf(key));
+    }
+
+    void onRemoteEvict(String key) {                   // called by a RedisMessageListenerContainer
+        if ("*".equals(key)) l1.clear(); else l1.evict(key);   // shortcut: keys compared as strings, use String/Long keys only
+    }
+
+    @Override public String getName() { return name; }
+    @Override public Object getNativeCache() { return l2.getNativeCache(); }
+}</code></pre>
+<div class="callout"><b class="t">Design notes</b><ul>
+<li>Pub/sub is fire-and-forget: a pod that is reconnecting misses the message. That is why the L1 TTL must be short; it is the safety net.</li>
+<li>The writing pod also receives its own message; evicting its fresh L1 entry again is harmless (one extra Redis read).</li>
+<li>Only put things in L1 that tolerate staleness of a few seconds.</li>
+</ul></div>
+
+<h2 id="reactive">Reactive caching with WebFlux <span class="lvl l3">Deep dive</span></h2>
+<p>In a reactive app (see <a href="webflux.html">WebFlux</a> and <a href="reactive-reactor.html">Reactor</a>) a method returns a <code>Mono</code> or <code>Flux</code>, a description of future work. Caching the <code>Mono</code> object itself would be meaningless; you must cache the value it eventually emits, without blocking the event loop.</p>
+<ul>
+<li><b>Since Spring Framework 6.1</b>, <code>@Cacheable</code> understands <code>CompletableFuture</code>, <code>Mono</code> and <code>Flux</code>: the emitted value is cached when available; a <code>Flux</code> is collected into a <code>List</code> and cached when complete, and a hit is replayed as a new <code>Flux</code>.</li>
+<li>The cache must support async retrieval (<code>Cache.retrieve</code>): Caffeine with <code>setAsyncCacheMode(true)</code>, <code>ConcurrentMapCache</code>, and <code>RedisCache</code> when the writer supports async (Spring Data Redis 3.2+).</li>
+<li>With <code>sync = true</code> the cache subscribes to the publisher itself, so the caller's Reactor <code>Context</code> (security context, tracing) is not propagated into the loading call.</li>
+<li>Annotation caching is not suited for complex reactive composition, long or infinite <code>Flux</code>es, or backpressure. For those, cache explicitly.</li>
+</ul>
+<div class="callout bad"><b class="t">Blocking cache on the event loop</b>Calling a blocking cache (a synchronous <code>RedisTemplate</code>, JDBC (Java Database Connectivity) based cache) from a <code>Mono</code> chain blocks a Netty thread and can stall the whole server. Use <code>ReactiveRedisTemplate</code> or an <code>AsyncCache</code>.</div>
+<pre><code class="language-java">// Explicit reactive cache-aside with ReactiveRedisTemplate
+Mono&lt;ProductDto&gt; find(long id) {
+    String key = "products::" + id;
+    return redis.opsForValue().get(key)                               // Mono&lt;ProductDto&gt;, empty on miss
+            .switchIfEmpty(Mono.defer(() -&gt; repo.findById(id)          // R2DBC repository
+                    .map(ProductDto::from)
+                    .flatMap(p -&gt; redis.opsForValue()
+                            .set(key, p, Duration.ofMinutes(10))
+                            .thenReturn(p))));
+}
+
+// Caffeine AsyncCache: per-key single flight, non-blocking
+AsyncCache&lt;Long, ProductDto&gt; cache = Caffeine.newBuilder()
+        .maximumSize(10_000).expireAfterWrite(Duration.ofMinutes(5)).buildAsync();
+
+Mono&lt;ProductDto&gt; findLocal(long id) {
+    return Mono.fromFuture(() -&gt; cache.get(id, (k, executor) -&gt; find(k).toFuture()));
+}</code></pre>
+<p>Reactor's own <code>Mono.cache()</code> / <code>cache(Duration)</code> caches the result of <b>one</b> publisher instance (memoization), useful for a single shared value such as a token or a config document. It is not a keyed cache.</p>
+
+<h2 id="db-caching">Database-side caching: PostgreSQL and Hibernate <span class="lvl l3">Deep dive</span></h2>
+<p>Before adding Redis, remember the database already caches aggressively. Knowing these layers helps you decide whether an application cache is needed at all.</p>
+<h3>PostgreSQL shared buffers and the OS page cache</h3>
+<ul>
+<li><b><code>shared_buffers</code></b>: PostgreSQL's own cache of 8 KB data pages, in shared memory. Common starting point: about 25% of RAM. Pages are evicted with a clock-sweep algorithm (an LRU approximation with usage counts).</li>
+<li>PostgreSQL also relies on the <b>OS page cache</b> for the rest of RAM ("double buffering"). <code>effective_cache_size</code> does not allocate memory; it tells the planner how much cache to assume (often 50 to 75% of RAM).</li>
+<li>See it per query: <code>EXPLAIN (ANALYZE, BUFFERS)</code> shows <code>shared hit</code> (from buffers) vs <code>read</code> (from OS/disk). The <code>pg_buffercache</code> extension shows what is in the buffers; <code>pg_stat_database</code> gives the overall hit ratio (aim for above 99% on OLTP (online transaction processing) workloads).</li>
+<li>PostgreSQL has <b>no query result cache</b>. Repeated identical queries are fast because pages are hot, not because results are stored.</li>
+</ul>
+<pre><code class="language-sql">EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM orders WHERE customer_id = 42;
+--  Index Scan using orders_customer_idx on orders ...
+--    Buffers: shared hit=12 read=3      &lt;-- 12 pages from cache, 3 from disk
+
+SELECT round(100.0 * sum(blks_hit) / nullif(sum(blks_hit) + sum(blks_read), 0), 2) AS hit_pct
+FROM pg_stat_database;</code></pre>
+<h3>Materialized views: a cache inside the database</h3>
+<p>A materialized view stores the <b>result</b> of a query as a table. Perfect for expensive aggregations (dashboards, reports) that may be minutes old.</p>
+<pre><code class="language-sql">CREATE MATERIALIZED VIEW sales_per_day AS
+SELECT date_trunc('day', created_at) AS day, product_id, sum(amount) AS total
+FROM orders GROUP BY 1, 2;
+
+CREATE UNIQUE INDEX ON sales_per_day (day, product_id);   -- required for CONCURRENTLY
+
+-- refresh without blocking readers (run from a scheduled job or pg_cron)
+REFRESH MATERIALIZED VIEW CONCURRENTLY sales_per_day;</code></pre>
+<p>Plain <code>REFRESH</code> locks out readers while it runs; <code>CONCURRENTLY</code> needs a unique index and is slower but readers keep the old data meanwhile. There is no incremental refresh in core PostgreSQL. More in <a href="postgresql.html">PostgreSQL</a>.</p>
+
+<h3>Hibernate first-level cache</h3>
+<p>The persistence context (one per <code>EntityManager</code>/transaction) is an identity map: loading the same entity id twice in one transaction returns the same Java object and runs only one <code>SELECT</code>. Always on, cannot be disabled, gone when the transaction ends. It is about identity and dirty checking more than performance. Pitfall: in big batch jobs it grows without limit, so call <code>flush()</code> and <code>clear()</code> every N rows. Details in <a href="jpa-hibernate.html">JPA and Hibernate</a>.</p>
+<h3>Hibernate second-level cache (2LC) and query cache</h3>
+<pre class="mermaid">
+flowchart LR
+  Q["em.find(Product, 42)"] --> L1{"1st level: persistence context"}
+  L1 -- hit --> R[Same object]
+  L1 -- miss --> L2{"2nd level: region cache (JCache, Ehcache, Infinispan)"}
+  L2 -- hit --> H[Hydrate entity from cached state]
+  L2 -- miss --> DB[(SQL SELECT)]
+  DB --> L2
+</pre>
+<p>The 2LC is shared by all sessions in the JVM (or cluster, with a distributed provider). It stores entity <b>state</b> (disassembled field values), not objects. Good for read-mostly reference entities (countries, currencies, product categories).</p>
+<pre><code class="language-yaml"># dependencies: org.hibernate.orm:hibernate-jcache + org.ehcache:ehcache (jakarta classifier)
+spring:
+  jpa:
+    properties:
+      hibernate:
+        cache:
+          use_second_level_cache: true
+          use_query_cache: true
+          region:
+            factory_class: jcache
+        javax:
+          cache:
+            uri: classpath:ehcache.xml
+            provider: org.ehcache.jsr107.EhcacheCachingProvider
+        generate_statistics: true      # shows 2LC hits/misses, dev only</code></pre>
+<pre><code class="language-java">@Entity
+@jakarta.persistence.Cacheable
+@org.hibernate.annotations.Cache(usage = CacheConcurrencyStrategy.READ_WRITE)
+class Category {
+    @Id Long id;
+    String name;
+
+    @OneToMany(mappedBy = "category")
+    @org.hibernate.annotations.Cache(usage = CacheConcurrencyStrategy.READ_WRITE)  // collection cache: ids only
+    Set&lt;Product&gt; products;
+}
+
+// Query cache: caches the list of ids for this query + parameters
+List&lt;Category&gt; all = em.createQuery("from Category order by name", Category.class)
+        .setHint("org.hibernate.cacheable", true)
+        .getResultList();</code></pre>
+<table>
+<tr><th>Concurrency strategy</th><th>Use for</th></tr>
+<tr><td><code>READ_ONLY</code></td><td>never updated (fastest, updates throw)</td></tr>
+<tr><td><code>NONSTRICT_READ_WRITE</code></td><td>rarely updated, a short stale window is fine</td></tr>
+<tr><td><code>READ_WRITE</code></td><td>updated sometimes; uses soft locks for consistency</td></tr>
+<tr><td><code>TRANSACTIONAL</code></td><td>JTA (Java Transaction API) providers only</td></tr>
+</table>
+<div class="callout warn"><b class="t">Hibernate cache pitfalls</b><ul>
+<li>Writes that bypass Hibernate (another service, a DBA script) do not invalidate the 2LC. A native update query run through Hibernate invalidates the <b>whole</b> 2LC unless you declare the affected entities (<code>addSynchronizedEntityClass</code>).</li>
+<li>The <b>query cache</b> stores ids for entities that are in the 2LC; if they are evicted, every hit turns into N+1 selects (since Hibernate 6.5 non-cacheable entities are stored in full, see <code>hibernate.cache.query_cache_layout</code>). It is invalidated whenever <b>any</b> row of a queried table changes, so it only helps for tables that rarely change.</li>
+<li>With several pods and a local provider (Ehcache heap), each pod has its own 2LC and they do not invalidate each other. Use a clustered provider or keep it to truly static data.</li>
+<li>Often a Spring <code>@Cacheable</code> on a service method returning DTOs is simpler and more predictable than the 2LC.</li>
+</ul></div>
+
+<h2 id="metrics">Cache metrics with Actuator and Micrometer <span class="lvl l3">Deep dive</span></h2>
+<p>A cache without a hit-ratio graph is a guess. Spring Boot Actuator binds every cache it knows about to Micrometer automatically.</p>
+<ul>
+<li>Caffeine needs <code>recordStats</code> in the spec; Redis needs <code>spring.cache.redis.enable-statistics=true</code>.</li>
+<li>Only caches that exist at startup are bound. Caches created on the fly later must be registered via the <code>CacheMetricsRegistrar</code> bean.</li>
+<li>Main meters: <code>cache.gets{result=hit|miss}</code>, <code>cache.puts</code>, <code>cache.evictions</code>, <code>cache.size</code> (Caffeine), <code>cache.load.duration</code>. Tags: <code>cache</code>, <code>cache.manager</code>.</li>
+<li><code>/actuator/caches</code> lists caches; <code>DELETE /actuator/caches/products</code> clears one (protect this endpoint!).</li>
+</ul>
+<pre><code class="language-yaml">management:
+  endpoints:
+    web:
+      exposure:
+        include: health,metrics,caches,prometheus</code></pre>
+<pre><code class="language-bash"># hit ratio in PromQL (Prometheus query language)
+sum(rate(cache_gets_total{cache="products",result="hit"}[5m]))
+  / sum(rate(cache_gets_total{cache="products"}[5m]))</code></pre>
+<p>Alert on a sudden drop of hit ratio (bad deploy, key change, Redis flush) and on rising <code>cache.evictions</code> (cache too small). More on dashboards in <a href="observability.html">observability</a>.</p>
+
+<h2 id="testing">Testing caches <span class="lvl l3">Deep dive</span></h2>
+<p>Test two things: that the cache is actually used (proxy works, keys are right), and that the app is correct without a cache (it must never be required for correctness).</p>
+<pre><code class="language-java">@SpringBootTest(properties = "spring.cache.type=simple")   // in-memory, no Redis needed
+class ProductServiceCacheTest {
+
+    @Autowired ProductService service;
+    @Autowired CacheManager cacheManager;
+    @MockitoBean ProductRepository repo;                   // Spring Framework 6.2+ (was @MockBean)
+
+    @BeforeEach
+    void clearCaches() {
+        cacheManager.getCacheNames().forEach(n -&gt; cacheManager.getCache(n).clear());
+    }
+
+    @Test
+    void secondCallIsServedFromCache() {
+        when(repo.findById(42L)).thenReturn(Optional.of(new Product(42L, "Mug")));
+
+        service.find(42L);
+        service.find(42L);
+
+        verify(repo, times(1)).findById(42L);              // proves the proxy and key work
+        assertThat(cacheManager.getCache("products").get(42L)).isNotNull();
+    }
+
+    @Test
+    void deleteEvicts() {
+        when(repo.findById(42L)).thenReturn(Optional.of(new Product(42L, "Mug")));
+        service.find(42L);
+        service.delete(42L);
+        assertThat(cacheManager.getCache("products").get(42L)).isNull();
+    }
+}</code></pre>
+<ul>
+<li>Clear caches between tests (or use <code>@DirtiesContext</code>, slower), otherwise tests influence each other through cached state.</li>
+<li>For other test classes, disable caching with <code>spring.cache.type=none</code> or <code>@AutoConfigureCache</code> (default <code>NONE</code>) so you test business logic, not cache contents.</li>
+<li>Test real serialization and TTL against Redis with Testcontainers (<code>@ServiceConnection</code> on a <code>RedisContainer</code> / <code>GenericContainer("redis:8")</code>). JSON serialization bugs only show up there. See <a href="spring-testing.html">Spring testing</a>.</li>
+<li>Test expiry with Caffeine's <code>ticker(...)</code> and a fake ticker instead of <code>Thread.sleep</code>.</li>
+<li>Load-test cold start: flush the cache and check the DB survives the first minute.</li>
+</ul>
+
+<h2 id="interview">Interview questions <span class="lvl l3">Deep dive</span></h2>
+<p>Basic caching strategy questions are also in <a href="q-distributed.html#q51">distributed Q&amp;A</a>; these go further.</p>
+<details class="qa"><summary><span class="qn">Q1</span>Why delete the cache entry on write instead of updating it?</summary><div class="ans">Deletion is order-independent: two writers that set the cache in the opposite order to their DB commits leave an old value cached; a delete just makes the next reader load the current row. Do it after commit. The remaining slow-reader race is bounded by TTL (details in <a href="#consistency">consistency</a>).</div></details>
+<details class="qa"><summary><span class="qn">Q2</span>Your @Cacheable method is never cached. What do you check?</summary><div class="ans"><code>@EnableCaching</code> present; the call goes through the proxy (no <code>this.method()</code> self-invocation, not called from the constructor or <code>@PostConstruct</code>); method public and not final; the key is stable (arguments with correct <code>equals</code>/<code>hashCode</code>, no timestamps or random values in the key); <code>condition</code>/<code>unless</code> not vetoing; <code>spring.cache.type</code> not <code>none</code>; the bean is not created with <code>new</code>.</div></details>
+<details class="qa"><summary><span class="qn">Q3</span>What is a cache stampede and how do you prevent it?</summary><div class="ans">A hot key expires and many concurrent misses hit the source together. One JVM: <code>@Cacheable(sync = true)</code> or Caffeine <code>get(key, loader)</code>. Cluster: distributed lock with stale serving, refresh-ahead, or XFetch. Plus jittered TTLs (see <a href="#stampede">stampede</a>).</div></details>
+<details class="qa"><summary><span class="qn">Q4</span>Penetration vs avalanche vs hot key?</summary><div class="ans">Penetration: non-existent keys always miss (cache nulls briefly, Bloom filter, validate input). Avalanche: many keys expire at once or the cache restarts (jitter, HA (high availability) Redis, warm-up, rate-limit the DB). Hot key: one key overloads one node (L1 cache, key replicas, read replicas).</div></details>
+<details class="qa"><summary><span class="qn">Q5</span>Why does Caffeine usually beat a simple LRU cache?</summary><div class="ans">W-TinyLFU decides on <b>admission</b> with a Count-Min Sketch: a newcomer replaces an old entry only if it is requested more often, so a one-off scan cannot flush the hot set, while a small adaptive LRU window still absorbs bursts. Reads are recorded in ring buffers, so it stays fast under concurrency.</div></details>
+<details class="qa"><summary><span class="qn">Q6</span>How do you set different TTLs per cache with Redis in Spring Boot?</summary><div class="ans">Annotations have no TTL. A base <code>RedisCacheConfiguration</code> bean plus a <code>RedisCacheManagerBuilderCustomizer</code> calling <code>withCacheConfiguration("name", base.entryTtl(...))</code>; per entry, <code>entryTtl(TtlFunction)</code> (Spring Data Redis 3.2+).</div></details>
+<details class="qa"><summary><span class="qn">Q7</span>Local cache, distributed cache or both?</summary><div class="ans">Local: fastest, no network, no serialization, but per pod (N copies, N times the misses, invalidation needs broadcasting) and limited by heap. Distributed: one shared copy, survives app restarts, larger, but a network hop and an extra component that can fail. Both: Caffeine L1 with a short TTL in front of Redis L2, with pub/sub eviction, for hot read-heavy data that tolerates seconds of staleness.</div></details>
+<details class="qa"><summary><span class="qn">Q8</span>What is the difference between no-cache and no-store? What does a 304 save?</summary><div class="ans"><code>no-cache</code> allows storing but forces revalidation before each use; <code>no-store</code> forbids storing at all. A <code>304 Not Modified</code> saves the body transfer. With <code>ShallowEtagHeaderFilter</code> the server still does all the work (the ETag is a hash of the generated body); a deep ETag from a version column checked first also saves the DB work.</div></details>
+<details class="qa"><summary><span class="qn">Q9</span>When would you use the Hibernate second-level cache, and when not?</summary><div class="ans">Use for read-mostly reference entities loaded by id (categories, countries) in a system where all writes go through Hibernate. Avoid for frequently updated data, for multi-pod deployments with a non-clustered provider, or when other systems write the same tables. The query cache helps only for tables that rarely change, because any change to a table invalidates every cached query touching it.</div></details>
+<details class="qa"><summary><span class="qn">Q10</span>How do you cache in a WebFlux application?</summary><div class="ans">Never block the event loop. Since Spring 6.1 <code>@Cacheable</code> handles <code>Mono</code>/<code>Flux</code>/<code>CompletableFuture</code> if the cache supports async retrieval; otherwise cache explicitly with <code>ReactiveRedisTemplate</code> or a Caffeine <code>AsyncCache</code>. <code>Mono.cache()</code> memoizes one publisher, it is not a keyed cache.</div></details>
+<details class="qa"><summary><span class="qn">Q11</span>Redis goes down. What happens to your app?</summary><div class="ans">By default cache exceptions fail the request. Add a <code>CacheErrorHandler</code> that treats errors as misses, short Lettuce timeouts, and a circuit breaker or bulkhead in front of the DB. A local L1 softens the blow.</div></details>
+
+<h3>Cheat sheet</h3>
+<table>
+<tr><th>Need</th><th>Use</th></tr>
+<tr><td>Cache a method result</td><td><code>@Cacheable(cacheNames = "x", key = "#id")</code></td></tr>
+<tr><td>Refresh on update / remove on delete</td><td><code>@CachePut</code> / <code>@CacheEvict</code> (prefer evict after commit)</td></tr>
+<tr><td>Stop concurrent duplicate loads</td><td><code>sync = true</code> (one JVM), lock or XFetch (cluster)</td></tr>
+<tr><td>Do not cache empty results</td><td><code>unless = "#result == null"</code></td></tr>
+<tr><td>Local cache with size and TTL</td><td>Caffeine, <code>maximumSize</code> + <code>expireAfterWrite</code></td></tr>
+<tr><td>Shared cache, per-cache TTL</td><td><code>RedisCacheConfiguration</code> + <code>RedisCacheManagerBuilderCustomizer</code>, JSON serializer</td></tr>
+<tr><td>Avoid synchronized expiry</td><td>jittered TTL</td></tr>
+<tr><td>Missing keys flooding the DB</td><td>null caching with short TTL, Bloom filter</td></tr>
+<tr><td>Browser / CDN caching</td><td><code>CacheControl.maxAge(...)</code>, ETag + <code>checkNotModified</code>, versioned static URLs</td></tr>
+<tr><td>Disable in tests</td><td><code>spring.cache.type=none</code></td></tr>
+<tr><td>See if it works</td><td><code>cache.gets{result=hit}</code> / total, <code>/actuator/caches</code></td></tr>
+</table>
+
+<h2 id="sources">Sources and further reading</h2>
+<ul class="sources">
+<li><a href="https://docs.spring.io/spring-framework/reference/integration/cache.html">Spring Framework reference: Cache Abstraction</a> (annotations, SpEL, sync, reactive support, proxy mode)</li>
+<li><a href="https://docs.spring.io/spring-boot/reference/io/caching.html">Spring Boot reference: Caching</a> (providers, Caffeine and Redis configuration, spring.cache.type=none)</li>
+<li><a href="https://docs.spring.io/spring-boot/reference/actuator/metrics.html#actuator.metrics.supported.cache">Spring Boot reference: cache metrics</a></li>
+<li><a href="https://docs.spring.io/spring-data/redis/reference/redis/redis-cache.html">Spring Data Redis: Redis Cache</a> and <a href="https://docs.spring.io/spring-data/redis/reference/4.0/upgrading.html">Spring Data Redis 4.0 upgrade notes (Jackson 3 serializers)</a></li>
+<li><a href="https://github.com/ben-manes/caffeine/wiki">Caffeine wiki</a> (population, eviction, refresh, efficiency / W-TinyLFU design)</li>
+<li><a href="https://redis.io/docs/latest/develop/reference/eviction/">redis.io: key eviction</a> and <a href="https://redis.io/docs/latest/develop/reference/client-side-caching/">client-side caching</a></li>
+<li><a href="https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Caching">MDN: HTTP caching</a> and <a href="https://www.rfc-editor.org/rfc/rfc9111">RFC 9111 HTTP Caching</a></li>
+<li><a href="https://www.postgresql.org/docs/current/runtime-config-resource.html">PostgreSQL: resource consumption (shared_buffers)</a> and <a href="https://www.postgresql.org/docs/current/rules-materializedviews.html">materialized views</a></li>
+<li><a href="https://docs.jboss.org/hibernate/orm/current/userguide/html_single/Hibernate_User_Guide.html#caching">Hibernate ORM user guide: Caching</a></li>
+<li><a href="https://www.baeldung.com/spring-cache-tutorial">Baeldung: A Guide to Caching in Spring</a>, <a href="https://www.baeldung.com/spring-boot-caffeine-cache">Spring Boot and Caffeine Cache</a>, <a href="https://www.baeldung.com/spring-boot-redis-cache">Spring Boot Cache with Redis</a></li>
+<li><a href="https://cseweb.ucsd.edu/~avattani/papers/cache_stampede.pdf">Vattani et al.: Optimal Probabilistic Cache Stampede Prevention (XFetch)</a></li>
+<li><a href="https://www.usenix.org/system/files/conference/nsdi13/nsdi13-final170_update.pdf">Nishtala et al.: Scaling Memcache at Facebook (leases)</a></li>
+</ul>
+</main>
+</body>
+</html>

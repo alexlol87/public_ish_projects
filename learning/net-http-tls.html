@@ -1,0 +1,629 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HTTP, HTTPS and TLS</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/http.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"></script>
+<script src="assets/site.js"></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs></svg>
+<main>
+<h1>From browser to server: HTTP, HTTPS and TLS</h1>
+<p class="lead">What really happens between typing a URL and seeing a page: network layers, DNS, TCP, TLS 1.3, HTTP/1.1 to HTTP/3, certificates, mTLS, proxies, load balancers, and the cloud network (VPC) your services live in. After this page you can read a TLS error, configure HTTPS and mutual TLS in Spring Boot, and draw the whole request path on a whiteboard.</p>
+<div class="tldr"><b>In 30 seconds</b><ul>
+<li>A request goes <b>URL → DNS (name to IP) → TCP connection → TLS handshake → HTTP request → load balancer → your app → database</b>, and back.</li>
+<li><b>HTTP</b> is plain text messages (method, path, headers, body). <b>HTTPS</b> is the same HTTP inside a <b>TLS</b> tunnel that gives encryption, integrity and server identity.</li>
+<li><b>TLS 1.3</b> needs one round trip: the client sends its key share in the first message, both sides derive the same keys (ECDHE), the server proves its identity with a <b>certificate</b> signed by a trusted CA (Certificate Authority).</li>
+<li><b>HTTP/2</b> multiplexes many requests over one TCP connection; <b>HTTP/3</b> runs over <b>QUIC</b> (UDP) to avoid TCP head-of-line blocking.</li>
+<li><b>mTLS</b> (mutual TLS): the client also presents a certificate. Used between services (service mesh) and with B2B partners.</li>
+<li>In the cloud your services sit in a <b>VPC</b> (Virtual Private Cloud): private subnets, firewall rules, NAT for outbound traffic, a load balancer as the only public entry.</li>
+</ul></div>
+
+<h2 id="layers">Network layers: OSI vs TCP/IP <span class="lvl l1">Basics</span></h2>
+<p>Networking is built in layers, like sending a letter: you write the text (application), put it in an envelope with a name (transport), the post office adds a street address (network), and a truck physically carries it (link). Each layer only talks to the layer directly above and below.</p>
+<table>
+<tr><th>OSI (Open Systems Interconnection) model, 7 layers</th><th>TCP/IP model, 4 layers</th><th>Examples</th><th>Unit of data</th></tr>
+<tr><td>7 Application, 6 Presentation, 5 Session</td><td>Application</td><td>HTTP, DNS, gRPC, SMTP, TLS (sort of, see below)</td><td>message</td></tr>
+<tr><td>4 Transport</td><td>Transport</td><td>TCP, UDP, QUIC (on top of UDP)</td><td>segment / datagram</td></tr>
+<tr><td>3 Network</td><td>Internet</td><td>IP (IPv4, IPv6), ICMP (ping)</td><td>packet</td></tr>
+<tr><td>2 Data link, 1 Physical</td><td>Link</td><td>Ethernet, Wi-Fi, MAC (Media Access Control) addresses</td><td>frame / bits</td></tr>
+</table>
+<p>OSI is the teaching model; TCP/IP is what the internet actually implements. TLS (Transport Layer Security) does not fit neatly: it sits on top of TCP and below HTTP, so people call it "layer 4.5" or put it in OSI layers 5–6. When someone says "an L4 load balancer" they mean it routes by IP and port (TCP/UDP); "L7" means it understands HTTP (paths, headers, cookies).</p>
+<figure>
+<svg viewBox="0 0 760 230" role="img" aria-label="Encapsulation: HTTP data wrapped in TCP header, IP header and Ethernet frame">
+  <rect class="box" x="10" y="15" width="740" height="40" rx="6"/><text x="380" y="40" text-anchor="middle">Ethernet header | IP header | TCP header | TLS record | <tspan font-weight="700">HTTP request</tspan> | Ethernet trailer</text>
+  <rect class="box2" x="110" y="75" width="560" height="34" rx="6"/><text x="390" y="97" text-anchor="middle">IP packet: source IP 10.0.1.5 → destination IP 34.120.10.7</text>
+  <rect class="box3" x="200" y="125" width="420" height="34" rx="6"/><text x="410" y="147" text-anchor="middle">TCP segment: source port 51544 → destination port 443</text>
+  <rect class="box4" x="290" y="175" width="280" height="34" rx="6"/><text x="430" y="197" text-anchor="middle">encrypted: GET /orders HTTP/1.1 ...</text>
+</svg>
+<figcaption>Encapsulation: each layer wraps the data from the layer above with its own header. The receiver unwraps in reverse order.</figcaption>
+</figure>
+
+<h3>IP addresses and ports</h3>
+<ul>
+<li><b>IP (Internet Protocol) address</b> identifies a machine (network interface). IPv4: 32 bits, e.g. <code>203.0.113.7</code>. IPv6: 128 bits, e.g. <code>2001:db8::1</code>.</li>
+<li><b>Private ranges</b> (RFC 1918) are not routable on the public internet: <code>10.0.0.0/8</code>, <code>172.16.0.0/12</code>, <code>192.168.0.0/16</code>. Your pods, VMs and laptop at home use these.</li>
+<li><b>Port</b> (0–65535) identifies a process on that machine. Well known: 22 SSH, 53 DNS, 80 HTTP, 443 HTTPS, 5432 PostgreSQL, 6379 Redis, 5672 AMQP (RabbitMQ), 9092 Kafka, 8080 typical Spring Boot.</li>
+<li>A connection is identified by the <b>4-tuple</b> (source IP, source port, destination IP, destination port). The client's source port is random ("ephemeral"), which is why one machine can open thousands of connections to the same server.</li>
+</ul>
+
+<h3>TCP vs UDP</h3>
+<div class="grid2">
+<div class="card"><h4>TCP (Transmission Control Protocol)</h4>
+<ul><li>Connection-oriented: 3-way handshake first.</li>
+<li>Reliable, ordered byte stream: lost segments are resent, the receiver reorders.</li>
+<li>Flow control and congestion control (slows down when the network is busy).</li>
+<li>Cost: handshake latency, and <b>head-of-line blocking</b>: one lost packet stalls everything behind it.</li>
+<li>Used by: HTTP/1.1, HTTP/2, databases, Kafka, AMQP.</li></ul></div>
+<div class="card"><h4>UDP (User Datagram Protocol)</h4>
+<ul><li>No connection, no handshake: just send datagrams.</li>
+<li>No guarantee of delivery or order; the application decides what to do.</li>
+<li>Very low overhead.</li>
+<li>Used by: DNS (mostly), video/voice, games, and <b>QUIC</b> (which rebuilds reliability and encryption on top of UDP for HTTP/3).</li></ul></div>
+</div>
+<pre class="mermaid">
+sequenceDiagram
+  participant C as Client
+  participant S as Server
+  C->>S: SYN (seq=x)
+  S->>C: SYN-ACK (seq=y, ack=x+1)
+  C->>S: ACK (ack=y+1)
+  Note over C,S: Connection open. 1 RTT spent before any data
+  C->>S: data...
+  C->>S: FIN
+  S->>C: ACK + FIN
+  C->>S: ACK
+</pre>
+<p>RTT (Round-Trip Time) is the time for a message to go there and back. From Europe to a US region it is often 80–150 ms, so every handshake round trip is expensive. That is the main reason TLS 1.3, connection pooling, keep-alive and HTTP/3 exist.</p>
+
+<h2 id="request-flow">The full journey of one request <span class="lvl l1">Basics</span></h2>
+<p>Let's follow <code>https://shop.example.com/orders/42</code> from the address bar to the rendered page. Every later section of this page zooms into one step of this diagram.</p>
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant B as Browser
+  participant D as DNS resolver
+  participant LB as Load balancer
+  participant A as Spring Boot app
+  participant DB as PostgreSQL
+  B->>B: Parse URL, check HSTS and caches
+  B->>D: Where is shop.example.com
+  D-->>B: A record 34.120.10.7
+  B->>LB: TCP SYN to port 443
+  LB-->>B: SYN-ACK
+  B->>LB: ACK
+  B->>LB: TLS ClientHello (SNI, key share)
+  LB-->>B: ServerHello, certificate, Finished
+  B->>LB: Finished + GET /orders/42
+  LB->>A: GET /orders/42 (plain HTTP or new TLS)
+  A->>A: Filters, security, controller
+  A->>DB: SELECT from orders where id = 42
+  DB-->>A: row
+  A-->>LB: 200 OK JSON
+  LB-->>B: 200 OK (encrypted)
+  B->>B: Parse, fetch CSS and JS, render
+</pre>
+<ol>
+<li><b>URL parsing</b>: scheme <code>https</code>, host <code>shop.example.com</code>, default port 443, path <code>/orders/42</code>. If the site sent HSTS (HTTP Strict Transport Security) before, the browser refuses plain HTTP and goes straight to HTTPS.</li>
+<li><b>DNS (Domain Name System) resolution</b>: turn the name into an IP (details below).</li>
+<li><b>TCP handshake</b>: 1 RTT.</li>
+<li><b>TLS handshake</b>: 1 RTT with TLS 1.3 (2 with TLS 1.2). The browser checks the certificate.</li>
+<li><b>HTTP request</b> travels encrypted to the <b>load balancer</b>, which often <b>terminates TLS</b> (decrypts), picks a healthy backend and forwards the request, adding headers like <code>X-Forwarded-For</code>.</li>
+<li><b>App server</b>: Tomcat (or Netty) parses HTTP, runs the filter chain (Spring Security), the <code>DispatcherServlet</code>, your controller, service, repository. See <a href="spring-basics.html">Spring Boot basics</a> for this part.</li>
+<li><b>Database</b> call over a pooled TCP connection (HikariCP), often itself over TLS.</li>
+<li><b>Response</b> flows back. The browser parses HTML, discovers CSS/JS/images, fetches them (reusing the connection), builds the DOM (Document Object Model), lays out and paints.</li>
+</ol>
+
+<h3>DNS resolution step by step</h3>
+<pre class="mermaid">
+flowchart LR
+  B[Browser cache] -->|miss| OS[OS cache and hosts file]
+  OS -->|miss| R["Recursive resolver (ISP, 8.8.8.8, VPC DNS)"]
+  R -->|1 where is .com| ROOT[Root server]
+  R -->|2 where is example.com| TLD[".com TLD server"]
+  R -->|3 IP of shop.example.com| AUTH[Authoritative server for example.com]
+  AUTH -->|"A 34.120.10.7, TTL 300"| R
+</pre>
+<ul>
+<li>Every answer has a <b>TTL</b> (Time To Live) in seconds; caches keep it that long. Low TTL = faster failover, more DNS traffic. The JVM also caches DNS (<code>networkaddress.cache.ttl</code> security property): relevant when a cloud endpoint changes IP.</li>
+<li>Record types: <b>A</b> (IPv4), <b>AAAA</b> (IPv6), <b>CNAME</b> (alias to another name), <b>MX</b> (mail), <b>TXT</b> (verification, SPF), <b>SRV</b> (service + port), <b>NS</b> (who is authoritative).</li>
+<li>TLD = Top-Level Domain. DNS mostly uses UDP port 53; DoH (DNS over HTTPS) and DoT (DNS over TLS) encrypt it.</li>
+<li>Inside Kubernetes, <code>orders.default.svc.cluster.local</code> is resolved by CoreDNS to a Service IP (see <a href="arch-kubernetes.html">Kubernetes</a>).</li>
+</ul>
+
+<h2 id="http">HTTP basics <span class="lvl l1">Basics</span></h2>
+<p>HTTP (HyperText Transfer Protocol) is a request/response protocol: the client sends a method and a path, the server answers with a status code. Semantics (what methods and codes <i>mean</i>) are defined once in RFC 9110 and shared by HTTP/1.1, /2 and /3.</p>
+<pre><code class="language-http">POST /api/orders HTTP/1.1
+Host: shop.example.com
+Content-Type: application/json
+Authorization: Bearer eyJhbGciOiJSUzI1NiIs...
+Idempotency-Key: 8f14e45f-ceea-467a-9575-1a2b3c4d5e6f
+Content-Length: 39
+
+{"productId": 7, "quantity": 2}
+
+HTTP/1.1 201 Created
+Location: /api/orders/42
+Content-Type: application/json
+Cache-Control: no-store
+
+{"id": 42, "status": "NEW"}</code></pre>
+
+<h3>Methods, safety and idempotency</h3>
+<p><b>Safe</b> = does not change server state (read only). <b>Idempotent</b> = doing it twice has the same effect as doing it once. Idempotency matters because networks fail: if a response is lost, clients, proxies and retry libraries may resend the request.</p>
+<table>
+<tr><th>Method</th><th>Use</th><th>Safe</th><th>Idempotent</th><th>Body</th></tr>
+<tr><td>GET</td><td>read a resource</td><td>yes</td><td>yes</td><td>no</td></tr>
+<tr><td>HEAD</td><td>like GET, headers only</td><td>yes</td><td>yes</td><td>no</td></tr>
+<tr><td>OPTIONS</td><td>what is allowed (CORS preflight)</td><td>yes</td><td>yes</td><td>rare</td></tr>
+<tr><td>POST</td><td>create / process / anything else</td><td>no</td><td><b>no</b></td><td>yes</td></tr>
+<tr><td>PUT</td><td>replace the whole resource</td><td>no</td><td>yes</td><td>yes</td></tr>
+<tr><td>PATCH</td><td>partial update</td><td>no</td><td>not guaranteed</td><td>yes</td></tr>
+<tr><td>DELETE</td><td>delete</td><td>no</td><td>yes</td><td>rare</td></tr>
+</table>
+<div class="callout warn"><b class="t">POST is not idempotent</b>Retrying a "create payment" POST can charge twice. Use an <code>Idempotency-Key</code> header that the server stores with the result, and returns the stored result for a repeat. See <a href="api-design.html">API design</a> and <a href="resilience.html">Resilience</a>.</div>
+
+<h3>Status codes</h3>
+<table>
+<tr><th>Class</th><th>Meaning</th><th>Most useful codes</th></tr>
+<tr><td>1xx</td><td>informational</td><td>101 Switching Protocols (WebSocket upgrade), 103 Early Hints</td></tr>
+<tr><td>2xx</td><td>success</td><td>200 OK, 201 Created, 202 Accepted (async), 204 No Content</td></tr>
+<tr><td>3xx</td><td>redirect</td><td>301/308 permanent, 302/307 temporary (307/308 keep the method), 304 Not Modified (cache)</td></tr>
+<tr><td>4xx</td><td>client error</td><td>400 Bad Request, <b>401 Unauthorized</b> (= not authenticated), <b>403 Forbidden</b> (= authenticated but not allowed), 404, 405, 409 Conflict, 412 Precondition Failed, 415, 422 Unprocessable Content, 429 Too Many Requests</td></tr>
+<tr><td>5xx</td><td>server error</td><td>500, 502 Bad Gateway (proxy got a bad answer), 503 Service Unavailable, 504 Gateway Timeout</td></tr>
+</table>
+
+<h3>Headers you meet every day</h3>
+<ul>
+<li><b>Content negotiation</b>: <code>Content-Type</code> (what I send), <code>Accept</code> (what I want), <code>Accept-Encoding: gzip, br</code>.</li>
+<li><b>Caching</b>: <code>Cache-Control</code>, <code>ETag</code> + <code>If-None-Match</code> (→ 304), <code>Last-Modified</code>. See <a href="caching.html">Caching</a>.</li>
+<li><b>Auth</b>: <code>Authorization</code>, <code>WWW-Authenticate</code> (sent with 401). See <a href="net-auth.html">Authentication and authorization</a>.</li>
+<li><b>Proxies</b>: <code>X-Forwarded-For</code>, <code>X-Forwarded-Proto</code>, standard <code>Forwarded</code>. In Spring Boot set <code>server.forward-headers-strategy=framework</code> (or <code>native</code>) so redirects and <code>request.isSecure()</code> see the original HTTPS scheme.</li>
+<li><b>Security</b>: <code>Strict-Transport-Security</code>, <code>Content-Security-Policy</code>, <code>X-Content-Type-Options: nosniff</code>, <code>Set-Cookie</code>.</li>
+<li><b>Tracing</b>: <code>traceparent</code> (W3C Trace Context). See <a href="observability.html">Observability</a>.</li>
+</ul>
+
+<h3>Keep-alive and connection pools</h3>
+<p>Opening a connection costs TCP + TLS round trips. HTTP/1.1 keeps connections open by default (<b>persistent connections</b>, "keep-alive") so the next request skips the handshakes. In Java, every HTTP client (JDK <code>HttpClient</code>, Apache HttpClient 5, Reactor Netty) keeps a <b>connection pool</b> per host. Create the client once (a Spring bean) and reuse it; creating a new client per request throws the pool away and pays the handshakes every time.</p>
+<div class="callout warn"><b class="t">Idle timeouts must line up</b>If the load balancer closes idle connections after 60 s but your client pool keeps them for 5 minutes, the client will sometimes write to a dead connection and get "Connection reset". Keep the client idle timeout <i>shorter</i> than every proxy in between.</div>
+
+<h2 id="http-versions">HTTP/1.1 vs HTTP/2 vs HTTP/3 <span class="lvl l2">How it works</span></h2>
+<p>Same methods, headers and status codes; different ways of putting them on the wire. HTTP/1.1 is a single-lane road with one car at a time per lane, HTTP/2 lets many cars share one lane in interleaved slices, and HTTP/3 gives each car its own lane so one crash does not block the others.</p>
+<figure>
+<svg viewBox="0 0 760 250" role="img" aria-label="Comparison of HTTP/1.1, HTTP/2 and HTTP/3 connection usage">
+  <text x="10" y="22" font-weight="700">HTTP/1.1: one request at a time per connection (browsers open ~6 connections)</text>
+  <rect class="box" x="10" y="32" width="160" height="26" rx="4"/><text x="90" y="50" text-anchor="middle" font-size="13">req A → resp A</text>
+  <rect class="box" x="175" y="32" width="160" height="26" rx="4"/><text x="255" y="50" text-anchor="middle" font-size="13">req B → resp B</text>
+  <rect class="box" x="340" y="32" width="160" height="26" rx="4"/><text x="420" y="50" text-anchor="middle" font-size="13">req C → resp C</text>
+  <text x="10" y="102" font-weight="700">HTTP/2: many streams interleaved as frames on ONE TCP connection</text>
+  <g font-size="12">
+  <rect class="box2" x="10" y="112" width="50" height="26" rx="4"/><text x="35" y="130" text-anchor="middle">A1</text>
+  <rect class="box3" x="62" y="112" width="50" height="26" rx="4"/><text x="87" y="130" text-anchor="middle">B1</text>
+  <rect class="box4" x="114" y="112" width="50" height="26" rx="4"/><text x="139" y="130" text-anchor="middle">C1</text>
+  <rect class="box2" x="166" y="112" width="50" height="26" rx="4"/><text x="191" y="130" text-anchor="middle">A2</text>
+  <rect class="box3" x="218" y="112" width="50" height="26" rx="4"/><text x="243" y="130" text-anchor="middle">B2</text>
+  </g>
+  <text x="290" y="130" font-size="13" class="muted">lost TCP packet → ALL streams wait (TCP head-of-line blocking)</text>
+  <text x="10" y="182" font-weight="700">HTTP/3: streams over QUIC (UDP); loss only delays the affected stream</text>
+  <g font-size="12">
+  <rect class="box2" x="10" y="192" width="110" height="20" rx="4"/><text x="65" y="207" text-anchor="middle">stream A</text>
+  <rect class="box3" x="10" y="216" width="110" height="20" rx="4"/><text x="65" y="231" text-anchor="middle">stream B</text>
+  <rect class="box4" x="130" y="192" width="110" height="20" rx="4"/><text x="185" y="207" text-anchor="middle">stream C</text>
+  </g>
+</svg>
+<figcaption>How the three versions use connections.</figcaption>
+</figure>
+<table>
+<tr><th></th><th>HTTP/1.1 (RFC 9112)</th><th>HTTP/2 (RFC 9113)</th><th>HTTP/3 (RFC 9114)</th></tr>
+<tr><td>Transport</td><td>TCP</td><td>TCP</td><td>QUIC over UDP (RFC 9000)</td></tr>
+<tr><td>Format</td><td>text</td><td>binary frames</td><td>binary frames</td></tr>
+<tr><td>Concurrency</td><td>one request in flight per connection (pipelining exists but is not used)</td><td><b>multiplexing</b>: many streams on one connection</td><td>multiplexing with independent streams</td></tr>
+<tr><td>Header compression</td><td>none</td><td><b>HPACK</b> (RFC 7541)</td><td><b>QPACK</b> (RFC 9204)</td></tr>
+<tr><td>Head-of-line blocking</td><td>per connection</td><td>at TCP level</td><td>none across streams</td></tr>
+<tr><td>Encryption</td><td>optional</td><td>practically always TLS (browsers require it)</td><td>always, TLS 1.3 built into QUIC</td></tr>
+<tr><td>Handshake to first byte</td><td>TCP + TLS = 2 RTT (TLS 1.3)</td><td>same</td><td>1 RTT combined, 0-RTT on resume</td></tr>
+</table>
+<ul>
+<li><b>HPACK</b>: both sides keep a table of headers already sent. A repeated <code>Authorization</code> or <code>User-Agent</code> becomes a small index number instead of hundreds of bytes. It uses static Huffman coding and was designed to resist the CRIME compression attack.</li>
+<li><b>Version negotiation</b>: HTTP/2 is chosen inside the TLS handshake via ALPN (Application-Layer Protocol Negotiation, value <code>h2</code>). HTTP/3 is advertised by the server with the <code>Alt-Svc: h3=":443"</code> header or the DNS HTTPS record; the browser then tries QUIC.</li>
+<li><b>QUIC connection IDs</b> survive IP changes, so a phone switching from Wi-Fi to 4G keeps its connection.</li>
+<li><b>In Spring Boot</b>: <code>server.http2.enabled=true</code> enables HTTP/2 on Tomcat/Jetty/Netty (with TLS, or h2c cleartext). gRPC requires HTTP/2. HTTP/3 is usually terminated at the edge (CDN, cloud load balancer) rather than in the JVM.</li>
+</ul>
+
+<h2 id="https">HTTP vs HTTPS and what TLS gives you <span class="lvl l2">How it works</span></h2>
+<p>HTTPS is HTTP sent through a TLS-encrypted tunnel. TLS is the armoured truck; HTTP is the parcel inside. TLS gives three guarantees:</p>
+<ol>
+<li><b>Confidentiality</b>: nobody on the path (Wi-Fi owner, ISP, attacker) can read the data.</li>
+<li><b>Integrity</b>: nobody can change it without detection (AEAD (Authenticated Encryption with Associated Data) ciphers like AES-GCM).</li>
+<li><b>Authentication</b> of the server (and with mTLS, the client): the certificate proves you are talking to <code>shop.example.com</code> and not an impostor.</li>
+</ol>
+<p>What TLS does <b>not</b> hide: the server IP, the port, roughly how much data flows, and (unless ECH (Encrypted Client Hello) is used) the hostname in SNI. Also, TLS protects data <i>in transit</i> only: once decrypted on the server it is plain again. See <a href="net-crypto-tokens.html">Cryptography, signatures and tokens</a> for encryption at rest.</p>
+<p>History: SSL 2.0/3.0 (Secure Sockets Layer) are broken; TLS 1.0 and 1.1 are deprecated (RFC 8996); use <b>TLS 1.2 and 1.3</b> only. People still say "SSL certificate" out of habit.</p>
+
+<h2 id="tls13">The TLS 1.3 handshake in detail <span class="lvl l2">How it works</span></h2>
+<p>In one sentence: the client guesses the key-exchange method and sends its half of a Diffie-Hellman exchange immediately; the server answers with its half plus its certificate and a signature; from that moment both compute the same secret and everything else is encrypted. (Diffie-Hellman is explained in <a href="net-crypto-tokens.html#key-exchange">the crypto page</a>.)</p>
+<pre class="mermaid">
+sequenceDiagram
+  participant C as Client
+  participant S as Server
+  C->>S: ClientHello (versions, cipher suites, key_share X25519 pubkey, SNI, ALPN h2, random)
+  Note right of S: Server picks suite and group. Computes shared secret via ECDHE. Derives handshake keys with HKDF
+  S->>C: ServerHello (chosen suite, server key_share, random)
+  Note over C,S: Everything below is encrypted with handshake keys
+  S->>C: EncryptedExtensions (ALPN result, etc.)
+  S->>C: Certificate (server cert chain)
+  S->>C: CertificateVerify (signature over the transcript with cert private key)
+  S->>C: Finished (MAC over the transcript)
+  Note left of C: Client derives same secret, validates chain and hostname, checks signature and Finished
+  C->>S: Finished
+  C->>S: HTTP request (application data keys)
+  S->>C: HTTP response
+  S-->>C: NewSessionTicket (for later resumption)
+</pre>
+<table>
+<tr><th>Message</th><th>What it carries and why</th></tr>
+<tr><td><b>ClientHello</b></td><td>Supported versions (TLS 1.3 announced in the <code>supported_versions</code> extension), cipher suites, supported groups (X25519, P-256, and in 2025+ the hybrid post-quantum <code>X25519MLKEM768</code>), <b>key_share</b> (the client's ephemeral public key for its preferred group), <b>SNI</b> (Server Name Indication: which hostname it wants), ALPN (<code>h2</code>, <code>http/1.1</code>), signature algorithms, a 32-byte random.</td></tr>
+<tr><td><b>ServerHello</b></td><td>The chosen cipher suite and the server's key_share. Now both sides have the ECDHE shared secret. If the client guessed the wrong group, the server sends <b>HelloRetryRequest</b> (costs an extra RTT).</td></tr>
+<tr><td>EncryptedExtensions</td><td>Other negotiated parameters, already encrypted.</td></tr>
+<tr><td><b>Certificate</b></td><td>The server's X.509 certificate plus intermediates (the chain), encrypted (in TLS 1.2 it was sent in clear).</td></tr>
+<tr><td><b>CertificateVerify</b></td><td>A signature, made with the certificate's private key, over the hash of all handshake messages so far. Proves the server actually owns the certificate and binds it to <i>this</i> handshake (no replay).</td></tr>
+<tr><td><b>Finished</b></td><td>An HMAC over the whole transcript with a key derived from the handshake secret. Detects any tampering with earlier messages (e.g. an attacker deleting strong cipher suites from ClientHello: a downgrade attack).</td></tr>
+</table>
+<p>Keys are derived with <b>HKDF</b> (HMAC-based Key Derivation Function, RFC 5869) in a "key schedule": early secret → handshake secret → master secret, each step mixing in the transcript hash. Separate keys protect each direction.</p>
+
+<h3>TLS 1.2 vs TLS 1.3</h3>
+<pre class="mermaid">
+sequenceDiagram
+  participant C as Client
+  participant S as Server
+  Note over C,S: TLS 1.2 (2 RTT)
+  C->>S: ClientHello
+  S->>C: ServerHello, Certificate, ServerKeyExchange, ServerHelloDone
+  C->>S: ClientKeyExchange, ChangeCipherSpec, Finished
+  S->>C: ChangeCipherSpec, Finished
+  C->>S: HTTP request
+  Note over C,S: TLS 1.3 (1 RTT)
+  C->>S: ClientHello + key_share
+  S->>C: ServerHello + key_share, encrypted Cert, CertVerify, Finished
+  C->>S: Finished + HTTP request
+</pre>
+<table>
+<tr><th>Aspect</th><th>TLS 1.2 (RFC 5246)</th><th>TLS 1.3 (RFC 8446)</th></tr>
+<tr><td>Round trips</td><td>2 RTT</td><td>1 RTT, 0-RTT on resumption</td></tr>
+<tr><td>Key exchange</td><td>RSA key transport or (EC)DHE</td><td><b>only (EC)DHE</b>: forward secrecy is mandatory</td></tr>
+<tr><td>Ciphers</td><td>many, incl. CBC (Cipher Block Chaining), RC4, 3DES</td><td>5 AEAD suites only</td></tr>
+<tr><td>Certificate</td><td>sent in clear</td><td>encrypted</td></tr>
+<tr><td>Renegotiation, compression</td><td>exist (and caused attacks)</td><td>removed</td></tr>
+<tr><td>Java</td><td>all supported JDKs</td><td>since JDK 11, enabled by default (also backported to 8u261)</td></tr>
+</table>
+
+<h3>0-RTT (early data) and its catch</h3>
+<p>When a client reconnects, it can use the <b>PSK</b> (Pre-Shared Key) from a <code>NewSessionTicket</code> and send the HTTP request <i>inside the first flight</i>, together with ClientHello. That is 0 round trips of handshake latency. The catch: early data <b>can be replayed</b> by an attacker who records it. Only allow 0-RTT for idempotent, safe requests (GET without side effects). Many servers and CDNs restrict it this way, and the <code>425 Too Early</code> status exists for it.</p>
+
+<h2 id="certs">Certificates, X.509 and the chain of trust <span class="lvl l2">How it works</span></h2>
+<p>A certificate is an ID card for a public key: "the key 04:a3:… belongs to shop.example.com, valid until June 2026, signed: Let's Encrypt". You believe the card because you trust whoever signed it, and you trust them because your OS or JVM ships their root certificate.</p>
+<h3>What is inside an X.509 certificate</h3>
+<ul>
+<li><b>Subject</b> (who, e.g. <code>CN=shop.example.com</code>) and <b>SAN</b> (Subject Alternative Name: the DNS names/IPs it is valid for; browsers check SAN, not CN).</li>
+<li><b>Issuer</b> (the CA that signed it), serial number, validity (<code>notBefore</code>, <code>notAfter</code>).</li>
+<li><b>Subject public key</b> (RSA or EC).</li>
+<li>Extensions: Key Usage, Extended Key Usage (<code>serverAuth</code>, <code>clientAuth</code>), Basic Constraints (is it a CA?), CRL (Certificate Revocation List) and OCSP URLs, SCTs (Signed Certificate Timestamps) for Certificate Transparency.</li>
+<li>The <b>CA's signature</b> over all of the above.</li>
+</ul>
+<pre class="mermaid">
+flowchart BT
+  LEAF["Leaf: shop.example.com (public key, SAN)"] -->|signed by| INT["Intermediate CA (e.g. R11)"]
+  INT -->|signed by| ROOT["Root CA (self-signed, in truststore)"]
+  TS[("Browser / JVM truststore")] -.->|contains| ROOT
+</pre>
+<p><b>Validation</b> by the client: build a path from leaf to a trusted root, check each signature, check validity dates, check the hostname matches a SAN entry, check key usage, check revocation (if configured). The server must send the leaf <b>and the intermediates</b>; forgetting the intermediate is the classic "works in Chrome, fails in Java" bug (browsers sometimes fetch or cache missing intermediates, the JVM does not).</p>
+<p>Root CAs sign offline and rarely; intermediates do daily signing so a compromised intermediate can be revoked without replacing the root everywhere. Certificate lifetimes are getting shorter: CA/Browser Forum ballot SC-081 (April 2025) cut maximum public TLS certificate validity from 398 days to 200 days on 15 March 2026, and it drops to 100 days on 15 March 2027 and 47 days on 15 March 2029. Automate renewal (ACME (Automatic Certificate Management Environment) protocol, cert-manager in Kubernetes, managed certificates on the cloud load balancer).</p>
+
+<h3>SNI, OCSP, pinning</h3>
+<ul>
+<li><b>SNI (Server Name Indication)</b>: one IP can host many HTTPS sites. The client sends the hostname in ClientHello so the server can choose the right certificate. Without SNI you get the default certificate and a hostname mismatch error. ECH (Encrypted Client Hello) is the newer extension that encrypts it.</li>
+<li><b>Revocation</b>: a CRL is a list of revoked serial numbers; <b>OCSP</b> (Online Certificate Status Protocol) asks the CA "is serial X still valid?". OCSP leaks browsing to the CA and adds latency, so <b>OCSP stapling</b> lets the server attach a fresh signed OCSP answer to the handshake. The industry is moving away from OCSP: CA/B Forum made it optional in 2023, and Let's Encrypt stopped its OCSP service in 2025, relying on CRLs and short-lived certificates instead.</li>
+<li><b>Certificate pinning</b>: the client only accepts a specific certificate or public key, not any CA-signed one. Protects against a rogue CA but breaks when the certificate rotates. Browsers removed HPKP (HTTP Public Key Pinning). Today pinning is mainly used in mobile apps and for internal service-to-service trust (which is really "use a private CA truststore"). Pin the public key (SPKI hash), always ship a backup pin.</li>
+<li><b>Certificate Transparency (CT)</b>: every public certificate is logged publicly, so domain owners can detect mis-issued certificates (search on crt.sh).</li>
+</ul>
+
+<h2 id="ciphers">Cipher suites and forward secrecy <span class="lvl l2">How it works</span></h2>
+<p>A cipher suite is the recipe the two sides agree on: how to exchange keys, how to prove identity, how to encrypt, and which hash to use.</p>
+<figure>
+<svg viewBox="0 0 760 170" role="img" aria-label="Parts of a TLS 1.2 cipher suite name">
+  <text x="380" y="30" text-anchor="middle" font-size="18" font-weight="700">TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256</text>
+  <path class="line" d="M135,40 L80,90" marker-end="url(#ah)"/><path class="line" d="M215,40 L230,90" marker-end="url(#ah)"/>
+  <path class="line" d="M370,40 L400,90" marker-end="url(#ah)"/><path class="line" d="M540,40 L600,90" marker-end="url(#ah)"/>
+  <rect class="box" x="10" y="95" width="150" height="62" rx="6"/><text x="85" y="117" text-anchor="middle" font-weight="600">ECDHE</text><text x="85" y="137" text-anchor="middle" font-size="12">key exchange</text><text x="85" y="151" text-anchor="middle" font-size="12">(forward secret)</text>
+  <rect class="box2" x="170" y="95" width="150" height="62" rx="6"/><text x="245" y="117" text-anchor="middle" font-weight="600">RSA</text><text x="245" y="137" text-anchor="middle" font-size="12">authentication</text><text x="245" y="151" text-anchor="middle" font-size="12">(cert signature)</text>
+  <rect class="box3" x="330" y="95" width="170" height="62" rx="6"/><text x="415" y="117" text-anchor="middle" font-weight="600">AES_128_GCM</text><text x="415" y="137" text-anchor="middle" font-size="12">bulk encryption</text><text x="415" y="151" text-anchor="middle" font-size="12">(AEAD)</text>
+  <rect class="box4" x="510" y="95" width="180" height="62" rx="6"/><text x="600" y="117" text-anchor="middle" font-weight="600">SHA256</text><text x="600" y="137" text-anchor="middle" font-size="12">hash for PRF / HKDF</text>
+</svg>
+<figcaption>A TLS 1.2 suite name lists every building block. PRF = Pseudo-Random Function.</figcaption>
+</figure>
+<p>TLS 1.3 separated these concerns: the suite only names the AEAD cipher and hash; key exchange is negotiated through <code>supported_groups</code>/<code>key_share</code>, authentication through <code>signature_algorithms</code>. The five TLS 1.3 suites:</p>
+<table>
+<tr><th>Suite</th><th>Notes</th></tr>
+<tr><td><code>TLS_AES_128_GCM_SHA256</code></td><td>mandatory to implement, fast with AES-NI CPU instructions</td></tr>
+<tr><td><code>TLS_AES_256_GCM_SHA384</code></td><td>larger key</td></tr>
+<tr><td><code>TLS_CHACHA20_POLY1305_SHA256</code></td><td>fast on CPUs without AES hardware (phones)</td></tr>
+<tr><td><code>TLS_AES_128_CCM_SHA256</code>, <code>TLS_AES_128_CCM_8_SHA256</code></td><td>IoT, rarely enabled</td></tr>
+</table>
+<p><b>Forward secrecy</b> (also "perfect forward secrecy", PFS): each connection uses fresh, ephemeral (EC)DH keys that are thrown away afterwards. If the server's private key is stolen next year, recorded traffic from today still cannot be decrypted, because the private key was only used to <i>sign</i>, not to encrypt the session key. With old TLS 1.2 "RSA key transport" suites (<code>TLS_RSA_WITH_...</code>), the client encrypted the secret with the server's RSA key, so one stolen key decrypts all recorded history. TLS 1.3 removed that option.</p>
+<div class="callout"><b class="t">Post-quantum key exchange</b>"Harvest now, decrypt later": an attacker records traffic today and decrypts it with a future quantum computer. Hybrid groups such as <code>X25519MLKEM768</code> (classical X25519 + ML-KEM, NIST FIPS 203) are already the default in Chrome, Firefox and Cloudflare. In the JDK, ML-KEM and ML-DSA arrived as APIs in JDK 24 (JEPs 496/497), and JDK 27 adds the hybrid TLS 1.3 groups (JEP 527: <code>X25519MLKEM768</code>, enabled by default and preferred first, plus <code>SecP256r1MLKEM768</code> and <code>SecP384r1MLKEM1024</code>). Java 25 LTS does not have them, so on 25 terminate TLS at a proxy or load balancer that does post-quantum key exchange.</div>
+
+<h2 id="mtls">Mutual TLS (mTLS) <span class="lvl l2">How it works</span></h2>
+<p>Normal TLS is like showing your passport to a hotel; the hotel does not show you anything back except its sign over the door. With mTLS both sides show a passport: the server asks the client for a certificate too, so the server knows <i>which service or partner</i> is calling, before any HTTP is parsed.</p>
+<pre class="mermaid">
+sequenceDiagram
+  participant C as Client service
+  participant S as Server service
+  C->>S: ClientHello
+  S->>C: ServerHello, Certificate, CertificateRequest (acceptable CAs)
+  S->>C: CertificateVerify, Finished
+  Note left of C: Validates server cert against its truststore
+  C->>S: Certificate (client cert chain)
+  C->>S: CertificateVerify (signed with client private key)
+  C->>S: Finished
+  Note right of S: Validates client cert against its truststore, maps subject or SAN to an identity
+  C->>S: HTTP request
+</pre>
+<ul>
+<li><b>Service mesh</b> (Istio, Linkerd): sidecar proxies do mTLS automatically between pods with short-lived certificates from the mesh CA. Identity is a SPIFFE (Secure Production Identity Framework For Everyone) ID like <code>spiffe://cluster.local/ns/shop/sa/orders</code> in the SAN. Your app speaks plain HTTP to its local sidecar.</li>
+<li><b>B2B</b> (business to business): banks, payment providers and Open Banking (PSD2 (Payment Services Directive 2) uses eIDAS QWAC certificates) require mTLS from partners.</li>
+<li><b>OAuth</b>: RFC 8705 uses mTLS for client authentication and for certificate-bound access tokens (see <a href="net-auth.html">auth page</a>).</li>
+<li>Behind a load balancer that terminates TLS, the client certificate does not reach your app; the LB must do mTLS itself and forward the verified identity in a header (e.g. <code>X-Client-Cert</code>), and your app must accept that header only from the LB.</li>
+</ul>
+
+<h2 id="java-tls">Keystores, truststores and Spring Boot SSL bundles <span class="lvl l3">Deep dive</span></h2>
+<div class="grid2">
+<div class="card"><h4>Keystore = "who I am"</h4><p>Your private key + your certificate chain. Server: to present its cert. Client in mTLS: to present the client cert. Keep it secret.</p></div>
+<div class="card"><h4>Truststore = "who I trust"</h4><p>CA certificates (public only) you accept. JVM default: <code>$JAVA_HOME/lib/security/cacerts</code> (password <code>changeit</code>). Add your private CA here (or better, in a separate truststore).</p></div>
+</div>
+<p>Formats: <b>PKCS12</b> (<code>.p12</code>/<code>.pfx</code>, Public-Key Cryptography Standards #12) is the default keystore type since Java 9 and the portable choice; <b>JKS</b> (Java KeyStore) is legacy; <b>PEM</b> (Privacy-Enhanced Mail, the <code>-----BEGIN CERTIFICATE-----</code> text format) is what Kubernetes secrets and cert-manager give you.</p>
+<pre><code class="language-bash"># Create a key pair + self-signed cert in a PKCS12 keystore
+keytool -genkeypair -alias server -keyalg EC -groupname secp256r1 -validity 365 \
+  -dname "CN=orders.internal" -ext "SAN=dns:orders.internal,dns:localhost" \
+  -keystore server.p12 -storetype PKCS12 -storepass changeit
+
+# Export the cert and import it into a client truststore
+keytool -exportcert -alias server -keystore server.p12 -storepass changeit -rfc -file server.crt
+keytool -importcert -alias orders-ca -file server.crt -keystore client-trust.p12 -storepass changeit -noprompt
+
+# Inspect what a server actually sends (chain, protocol, cipher)
+openssl s_client -connect shop.example.com:443 -servername shop.example.com -showcerts
+keytool -list -v -keystore server.p12 -storepass changeit</code></pre>
+
+<h3>Spring Boot SSL bundles (since Boot 3.1)</h3>
+<p>An <b>SSL bundle</b> is a named set of keystore + truststore + protocol settings, defined once and referenced by the embedded server, HTTP clients, Redis, Kafka, data stores, etc. It supports JKS/PKCS12 and PEM files directly, and with <code>reload-on-update</code> hot-reloads rotated certificates.</p>
+<pre><code class="language-yaml">spring:
+  ssl:
+    bundle:
+      pem:
+        server:                      # bundle name
+          reload-on-update: true     # pick up renewed certs from cert-manager
+          keystore:
+            certificate: "file:/etc/tls/tls.crt"
+            private-key: "file:/etc/tls/tls.key"
+          truststore:
+            certificate: "file:/etc/tls/ca.crt"
+      jks:
+        partner-client:
+          key:
+            alias: "client"
+          keystore:
+            location: "classpath:client.p12"
+            password: "${CLIENT_KEYSTORE_PASSWORD}"
+            type: "PKCS12"
+          truststore:
+            location: "classpath:partner-trust.p12"
+            password: "${TRUSTSTORE_PASSWORD}"
+server:
+  port: 8443
+  ssl:
+    bundle: "server"
+    client-auth: need                # require client certificates = mTLS on the server
+    enabled-protocols: "TLSv1.3,TLSv1.2"</code></pre>
+<pre><code class="language-java">@Configuration
+class PartnerClientConfig {
+    @Bean
+    RestClient partnerClient(RestClient.Builder builder, RestClientSsl ssl) {
+        return builder
+                .baseUrl("https://api.partner.example")
+                .apply(ssl.fromBundle("partner-client"))   // presents client cert, trusts partner CA
+                .build();
+    }
+}
+// WebClient has the same idea: WebClientSsl.fromBundle("partner-client")</code></pre>
+<p>Reading the client identity on the server side (mTLS with Tomcat): the servlet attribute <code>jakarta.servlet.request.X509Certificate</code> contains the verified chain. Spring Security can map it to a user with <code>http.x509(...)</code>; see <a href="spring-security.html">Spring Security</a>.</p>
+<div class="callout bad"><b class="t">Never "trust all certificates"</b>A <code>TrustManager</code> that accepts everything, or <code>HostnameVerifier</code> returning <code>true</code>, turns HTTPS into "encrypted to whoever answers", including an attacker. Fix the truststore instead. Debug handshakes with <code>-Djavax.net.debug=ssl:handshake</code>.</div>
+<table>
+<tr><th>Error</th><th>Usual cause</th></tr>
+<tr><td><code>PKIX path building failed: unable to find valid certification path</code></td><td>CA not in truststore, or server not sending the intermediate</td></tr>
+<tr><td><code>No subject alternative DNS name matching x found</code></td><td>hostname not in SAN (calling by IP, wrong host)</td></tr>
+<tr><td><code>Received fatal alert: handshake_failure</code></td><td>no common protocol/cipher, or server required a client cert you did not send</td></tr>
+<tr><td><code>certificate_unknown</code> / <code>bad_certificate</code> alert from server</td><td>server rejected your client certificate (mTLS)</td></tr>
+<tr><td><code>CertificateExpiredException</code></td><td>expired cert (or clock skew on the machine)</td></tr>
+</table>
+
+<h2 id="browser-security">CORS and cookies <span class="lvl l3">Deep dive</span></h2>
+<h3>CORS (Cross-Origin Resource Sharing)</h3>
+<p>Browsers enforce the <b>same-origin policy</b>: JavaScript from <code>https://app.example.com</code> may not read responses from <code>https://api.example.com</code> (different origin = different scheme, host or port) unless the API explicitly allows it with CORS headers. CORS is a <i>relaxation</i> of a browser protection, not a server security feature: curl and other servers ignore it completely.</p>
+<pre class="mermaid">
+sequenceDiagram
+  participant JS as JS on app.example.com
+  participant API as api.example.com
+  JS->>API: OPTIONS /orders (Origin, Access-Control-Request-Method PUT, Request-Headers authorization)
+  API-->>JS: 204 Access-Control-Allow-Origin app.example.com, Allow-Methods PUT, Allow-Headers authorization, Max-Age 3600
+  JS->>API: PUT /orders/42 (Origin app.example.com)
+  API-->>JS: 200 + Access-Control-Allow-Origin app.example.com
+</pre>
+<ul>
+<li>"Simple" requests (GET/POST with simple headers and form content types) skip the <b>preflight</b> <code>OPTIONS</code>; anything with <code>Authorization</code>, JSON content type or PUT/DELETE gets one.</li>
+<li><code>Access-Control-Allow-Origin: *</code> cannot be combined with <code>Access-Control-Allow-Credentials: true</code> (cookies). List exact origins.</li>
+<li>In Spring: <code>@CrossOrigin</code> or a global <code>CorsConfigurationSource</code> bean; with Spring Security enable <code>http.cors(...)</code> so the preflight is answered before authentication. See <a href="spring-web.html">Spring Web</a>.</li>
+</ul>
+
+<h3>Cookies and their security attributes</h3>
+<pre><code class="language-http">Set-Cookie: SESSION=7f3a...; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=1800
+Set-Cookie: __Host-csrf=abc...; Path=/; Secure; SameSite=Strict</code></pre>
+<table>
+<tr><th>Attribute</th><th>Effect</th></tr>
+<tr><td><code>Secure</code></td><td>only sent over HTTPS</td></tr>
+<tr><td><code>HttpOnly</code></td><td>not readable by JavaScript (<code>document.cookie</code>), so XSS (Cross-Site Scripting) cannot steal it</td></tr>
+<tr><td><code>SameSite=Strict</code></td><td>never sent on cross-site requests (even clicking a link from another site)</td></tr>
+<tr><td><code>SameSite=Lax</code></td><td>sent on top-level GET navigations from other sites, not on cross-site POST/iframe/fetch. Browser default when unset (Chrome). A strong CSRF (Cross-Site Request Forgery) mitigation, but not a full replacement for CSRF tokens (same-site subdomains, GET with side effects).</td></tr>
+<tr><td><code>SameSite=None</code></td><td>always sent cross-site; requires <code>Secure</code>. Needed for embedded widgets and some SSO flows.</td></tr>
+<tr><td><code>Domain</code> / <code>Path</code></td><td>scope. Omitting <code>Domain</code> = host-only (safer). <code>__Host-</code> prefix forces Secure, Path=/ and no Domain.</td></tr>
+<tr><td><code>Max-Age</code> / <code>Expires</code></td><td>persistent cookie; without them it is a session cookie (gone when browser closes)</td></tr>
+</table>
+<p>Spring Boot: <code>server.servlet.session.cookie.secure=true</code>, <code>.http-only=true</code>, <code>.same-site=lax</code>. CSRF and XSS attacks are covered on the <a href="net-auth.html#vulns">auth page</a>.</p>
+
+<h2 id="proxies">Proxies, load balancers and NAT <span class="lvl l3">Deep dive</span></h2>
+<div class="grid2">
+<div class="card"><h4>Forward proxy</h4><p>Sits in front of <b>clients</b> and acts on their behalf: corporate egress proxy, filtering, caching. The server sees the proxy's IP. Java: <code>-Dhttps.proxyHost</code>, <code>HttpClient.newBuilder().proxy(...)</code>, <code>HTTPS_PROXY</code> env var for many tools.</p></div>
+<div class="card"><h4>Reverse proxy</h4><p>Sits in front of <b>servers</b>: Nginx, Envoy, HAProxy, cloud load balancers, API gateways. Clients think it is the server. Does TLS termination, routing, compression, caching, rate limiting, auth.</p></div>
+</div>
+<pre class="mermaid">
+flowchart LR
+  U[Users] -->|HTTPS| CDN["CDN / WAF"]
+  CDN -->|HTTPS| LB["L7 load balancer (TLS termination)"]
+  LB -->|HTTP or re-encrypted| G[API gateway]
+  G --> S1[orders pod 1]
+  G --> S2[orders pod 2]
+  G --> S3[payments pod]
+  S1 --> NAT[NAT gateway]
+  NAT -->|outbound| EXT[Partner API]
+</pre>
+<h3>Load balancers</h3>
+<ul>
+<li><b>L4</b> (TCP/UDP): forwards connections by IP:port, does not read HTTP. Fast; can pass TLS through untouched (needed if the backend does mTLS itself).</li>
+<li><b>L7</b> (HTTP): reads requests, routes by host/path/header, terminates TLS, adds <code>X-Forwarded-*</code>, can retry, does sticky sessions with cookies.</li>
+<li>Algorithms: round robin, least connections, weighted, consistent hashing (same key → same backend).</li>
+<li><b>Health checks</b>: the LB only sends traffic to backends that pass. Map them to Spring Boot Actuator readiness (<code>/actuator/health/readiness</code>).</li>
+<li><b>TLS termination vs passthrough vs re-encryption</b>: terminate at the LB (simple, LB sees plaintext), re-encrypt to the backend (zero-trust networks, compliance), or pass through (end-to-end, LB is L4 only).</li>
+<li>WAF (Web Application Firewall) and CDN (Content Delivery Network) are usually reverse proxies in front of everything.</li>
+</ul>
+<h3>NAT (Network Address Translation)</h3>
+<p>NAT rewrites private source addresses to a public one on the way out and maps replies back. Your home router does it; in the cloud a <b>NAT gateway</b> lets private VMs/pods call the internet without having public IPs themselves. Consequences: partners see the NAT's IP (give them that IP for allowlisting, and reserve a static one), and a NAT gateway has a limited number of source ports per IP, so thousands of short-lived outbound connections can cause port exhaustion: reuse connections.</p>
+
+<h2 id="service-comm">Communication between services <span class="lvl l3">Deep dive</span></h2>
+<table>
+<tr><th>Style</th><th>Transport</th><th>Strengths</th><th>Watch out</th></tr>
+<tr><td><b>REST</b> / JSON</td><td>HTTP/1.1 or 2</td><td>universal, easy to debug, cacheable</td><td>verbose, no schema enforcement unless OpenAPI</td></tr>
+<tr><td><b>gRPC</b></td><td>HTTP/2, Protocol Buffers</td><td>typed contracts, fast binary, streaming both ways, deadlines</td><td>needs HTTP/2 end-to-end (some LBs), not browser-native</td></tr>
+<tr><td><b>Messaging</b> (Kafka, RabbitMQ)</td><td>TCP to a broker</td><td>decoupled in time, buffering, fan-out</td><td>eventual consistency, duplicates, ordering</td></tr>
+<tr><td><b>WebSocket</b> / SSE</td><td>HTTP upgrade / long-lived HTTP</td><td>server push to browsers</td><td>sticky connections, scaling</td></tr>
+</table>
+<p>See <a href="arch-microservices.html">Microservices</a>, <a href="arch-messaging.html">Messaging</a>, <a href="kafka.html">Kafka</a>.</p>
+<h3>Service mesh and sidecars</h3>
+<pre class="mermaid">
+flowchart LR
+  subgraph PodA[Pod: orders]
+    A[orders app] -->|plain HTTP localhost| PA[Envoy sidecar]
+  end
+  subgraph PodB[Pod: payments]
+    PB[Envoy sidecar] -->|plain HTTP localhost| B[payments app]
+  end
+  PA ==>|mTLS, retries, metrics| PB
+  CP[Mesh control plane: certs, routing rules] -.-> PA
+  CP -.-> PB
+</pre>
+<p>A <b>sidecar</b> is a proxy container next to your app in the same pod. All traffic goes through it, so the mesh can add mTLS, retries, timeouts, traffic splitting (canary), and metrics/tracing without code changes. Istio's "ambient mode" replaces per-pod sidecars with per-node proxies (ztunnel) plus optional waypoint proxies. Trade-offs: extra latency hop, memory per pod, operational complexity, and double retries if both your code and the mesh retry.</p>
+
+<h2 id="vpc">Cloud networking: VPC and friends <span class="lvl l3">Deep dive</span></h2>
+<p>A VPC (Virtual Private Cloud) is your own private network inside the cloud provider: an office building where you decide the floors (subnets), the doors (firewall rules), and the one reception desk facing the street (load balancer).</p>
+<pre class="mermaid">
+flowchart TB
+  NET((Internet)) --> LB["External load balancer (public IP)"]
+  subgraph VPC["VPC 10.0.0.0/16"]
+    subgraph PUB["Public subnet 10.0.0.0/24"]
+      LB
+      BAST[Bastion / IAP]
+    end
+    subgraph PRIV["Private subnet 10.0.1.0/24"]
+      APP1[App VM / GKE node]
+      APP2[App VM / GKE node]
+    end
+    subgraph DATA["Private subnet 10.0.2.0/24"]
+      DB[(Cloud SQL via private IP)]
+    end
+    NATG[NAT gateway]
+  end
+  LB --> APP1
+  LB --> APP2
+  APP1 --> DB
+  APP1 --> NATG --> NET
+  VPC <-->|peering or VPN| ONP[On-prem / other VPC]
+</pre>
+<ul>
+<li><b>CIDR</b> (Classless Inter-Domain Routing) notation: <code>10.0.0.0/16</code> = the first 16 bits are fixed, so 2<sup>16</sup> = 65,536 addresses; <code>/24</code> = 256 addresses. Plan ranges so they do not overlap with other VPCs or on-prem networks you might connect later.</li>
+<li><b>Subnets</b>: <i>public</i> = has a route to the internet gateway and resources may have public IPs; <i>private</i> = no direct inbound route from the internet. Put apps and databases in private subnets. (On GCP, subnets are regional and "public/private" is defined by whether VMs get external IPs and by firewall rules; on AWS it is the route table.)</li>
+<li><b>Route tables</b>: which destination CIDR goes to which next hop (internet gateway, NAT, peering, VPN).</li>
+<li><b>NAT gateway</b> (Cloud NAT on GCP): outbound-only internet access for private resources.</li>
+<li><b>Firewall rules / security groups</b>: allow lists by source, port and target (tags or service accounts on GCP). Default-deny inbound. Stateful: replies to allowed traffic are allowed automatically.</li>
+<li><b>VPC peering</b>: connect two VPCs privately (not transitive). <b>Shared VPC</b> (GCP): one host project owns the network, service projects use it.</li>
+<li><b>Private endpoints</b>: reach managed services (Cloud SQL, storage, other companies' SaaS) by a private IP inside your VPC instead of over the internet: Private Service Connect (GCP), PrivateLink (AWS/Azure), Private Google Access.</li>
+<li><b>VPN</b> (Virtual Private Network) / interconnect: encrypted IPsec tunnel or dedicated link to on-prem.</li>
+</ul>
+<p>More on GCP specifics in <a href="gcp.html">GCP</a> and on pod networking in <a href="arch-kubernetes.html">Kubernetes</a>.</p>
+
+<h2 id="websockets">WebSockets <span class="lvl l3">Deep dive</span></h2>
+<p>HTTP is "client asks, server answers". A WebSocket (RFC 6455) turns one HTTP connection into a long-lived, two-way channel where either side can send messages at any time: chat, live dashboards, notifications.</p>
+<pre class="mermaid">
+sequenceDiagram
+  participant B as Browser
+  participant S as Server
+  B->>S: GET /ws (Upgrade websocket, Connection Upgrade, Sec-WebSocket-Key)
+  S-->>B: 101 Switching Protocols (Sec-WebSocket-Accept)
+  Note over B,S: Same TCP+TLS connection, now WebSocket frames
+  B->>S: text frame (subscribe orders)
+  S->>B: text frame (order 42 shipped)
+  S->>B: ping
+  B->>S: pong
+  B->>S: close frame
+</pre>
+<ul>
+<li>URLs are <code>ws://</code> and <code>wss://</code> (over TLS, always use this). The handshake is a normal HTTP request, so cookies and auth headers apply only to that first request; validate the <code>Origin</code> header to block cross-site WebSocket hijacking.</li>
+<li>Proxies and LBs must allow the upgrade and long idle times; send pings so idle timeouts don't kill the connection.</li>
+<li>Scaling: each client holds a connection to one instance, so broadcasting needs a shared broker (Redis pub/sub, RabbitMQ STOMP relay).</li>
+<li>Alternatives: <b>SSE</b> (Server-Sent Events, one-way server push over plain HTTP, auto-reconnect), long polling, gRPC streaming between services.</li>
+<li>Spring: <code>spring-boot-starter-websocket</code> with STOMP (<code>@MessageMapping</code>), or WebFlux <code>WebSocketHandler</code> (see <a href="webflux.html">WebFlux</a>).</li>
+</ul>
+
+<h2 id="interview">Interview questions <span class="lvl l3">Deep dive</span></h2>
+<details class="qa"><summary><span class="qn">Q1</span>What happens when you type a URL and press Enter?</summary><div class="ans">URL parsed, HSTS checked; DNS resolution (browser, OS, recursive resolver, root, TLD, authoritative); TCP 3-way handshake; TLS handshake with certificate validation (1 RTT in TLS 1.3); HTTP request; CDN/LB terminates TLS and routes to a backend; app runs filters and controller, queries DB; response returned; browser parses HTML, fetches sub-resources over the same connection (HTTP/2 multiplexing), renders.</div></details>
+<details class="qa"><summary><span class="qn">Q2</span>Why is TLS 1.3 faster and safer than 1.2?</summary><div class="ans">The client sends its key share in ClientHello, so keys exist after one round trip (and 0-RTT on resume). It removed RSA key transport (forward secrecy mandatory), CBC/RC4/SHA-1, compression and renegotiation; only AEAD ciphers remain; the certificate is encrypted; the whole transcript is signed (CertificateVerify) and MACed (Finished), preventing downgrades.</div></details>
+<details class="qa"><summary><span class="qn">Q3</span>What is forward secrecy?</summary><div class="ans">Session keys come from ephemeral Diffie-Hellman keys that are discarded. The long-term private key only signs. Stealing it later does not let an attacker decrypt previously recorded sessions.</div></details>
+<details class="qa"><summary><span class="qn">Q4</span>"PKIX path building failed" in Java. What do you check?</summary><div class="ans">Run <code>openssl s_client -showcerts</code>: is the intermediate sent? Is the root/private CA in the truststore the JVM actually uses (<code>javax.net.ssl.trustStore</code>, SSL bundle, container image's cacerts)? Is it the right environment (corporate TLS-inspecting proxy adds its own CA)? Never fix it with a trust-all manager.</div></details>
+<details class="qa"><summary><span class="qn">Q5</span>Difference between keystore and truststore?</summary><div class="ans">Keystore holds your own private key + certificate chain (identity you present). Truststore holds CA certificates you accept from the other side. A server needs a keystore; with mTLS it also needs a truststore for client certs. A client needs a truststore, and a keystore for mTLS.</div></details>
+<details class="qa"><summary><span class="qn">Q6</span>HTTP/2 vs HTTP/3?</summary><div class="ans">Both multiplex streams with binary framing and header compression (HPACK vs QPACK). HTTP/2 runs over TCP, so one lost packet blocks all streams. HTTP/3 runs over QUIC (UDP) with per-stream loss recovery, built-in TLS 1.3, combined transport+crypto handshake, and connection migration.</div></details>
+<details class="qa"><summary><span class="qn">Q7</span>Which HTTP methods are idempotent and why care?</summary><div class="ans">GET, HEAD, OPTIONS, PUT, DELETE (and TRACE). POST and PATCH are not guaranteed. Retries (client libraries, proxies, mesh, 0-RTT replays) are only safe for idempotent requests; for POST use idempotency keys.</div></details>
+<details class="qa"><summary><span class="qn">Q8</span>Where would you use mTLS, and what are the operational challenges?</summary><div class="ans">Service-to-service in a zero-trust network (usually via a mesh), B2B APIs, IoT devices, certificate-bound OAuth tokens. Challenges: issuing and rotating many short-lived certificates (automate with a mesh CA, cert-manager, SPIFFE), revocation, TLS termination at LBs losing the client cert, debugging handshake failures.</div></details>
+<details class="qa"><summary><span class="qn">Q9</span>401 vs 403?</summary><div class="ans">401 Unauthorized means "I do not know who you are" (missing/invalid credentials, comes with <code>WWW-Authenticate</code>). 403 Forbidden means "I know who you are, and you may not do this".</div></details>
+<details class="qa"><summary><span class="qn">Q10</span>Does CORS protect my API?</summary><div class="ans">No. CORS tells browsers when they may let JavaScript from another origin read your responses. Non-browser clients ignore it. Protect the API with authentication and authorization; use CORS only to allow your legitimate front-end origins.</div></details>
+<details class="qa"><summary><span class="qn">Q11</span>How do private services call the internet in a VPC, and what can go wrong?</summary><div class="ans">Through a NAT gateway (no public IPs on the VMs). Partners must allowlist the NAT's static IP; port exhaustion happens with many short connections to the same destination; use connection pooling and enough NAT IPs/ports.</div></details>
+
+<h2 id="sources">Sources and further reading</h2>
+<ul class="sources">
+<li><a href="https://www.rfc-editor.org/rfc/rfc8446">RFC 8446: The Transport Layer Security (TLS) Protocol Version 1.3</a></li>
+<li><a href="https://www.rfc-editor.org/rfc/rfc9110">RFC 9110: HTTP Semantics</a>, <a href="https://www.rfc-editor.org/rfc/rfc9113">RFC 9113: HTTP/2</a>, <a href="https://www.rfc-editor.org/rfc/rfc9114">RFC 9114: HTTP/3</a>, <a href="https://www.rfc-editor.org/rfc/rfc9000">RFC 9000: QUIC</a></li>
+<li><a href="https://www.rfc-editor.org/rfc/rfc7541">RFC 7541: HPACK</a>, <a href="https://www.rfc-editor.org/rfc/rfc6455">RFC 6455: WebSocket</a>, <a href="https://www.rfc-editor.org/rfc/rfc8996">RFC 8996: Deprecating TLS 1.0 and 1.1</a></li>
+<li><a href="https://developer.mozilla.org/en-US/docs/Web/HTTP/CORS">MDN: Cross-Origin Resource Sharing</a> and <a href="https://developer.mozilla.org/en-US/docs/Web/HTTP/Cookies">MDN: Using HTTP cookies</a></li>
+<li><a href="https://docs.spring.io/spring-boot/reference/features/ssl.html">Spring Boot reference: SSL bundles</a></li>
+<li><a href="https://cloud.google.com/vpc/docs/vpc">Google Cloud: VPC networks overview</a>, <a href="https://cloud.google.com/nat/docs/overview">Cloud NAT overview</a></li>
+<li><a href="https://cabforum.org/working-groups/server/baseline-requirements/">CA/Browser Forum Baseline Requirements</a>, <a href="https://cabforum.org/2025/04/11/ballot-sc081v3-introduce-schedule-of-reducing-validity-and-data-reuse-periods/">Ballot SC-081v3: schedule of reducing validity periods</a></li>
+<li><a href="https://openjdk.org/jeps/527">JEP 527: Post-Quantum Hybrid Key Exchange for TLS 1.3</a></li>
+<li><a href="https://letsencrypt.org/2024/12/05/ending-ocsp/">Let's Encrypt: Ending OCSP support</a></li>
+<li><a href="https://cheatsheetseries.owasp.org/cheatsheets/Transport_Layer_Security_Cheat_Sheet.html">OWASP Transport Layer Security Cheat Sheet</a></li>
+<li><a href="https://www.baeldung.com/java-ssl">Baeldung: Introduction to SSL in Java</a>, <a href="https://www.baeldung.com/spring-boot-https-self-signed-certificate">Baeldung: HTTPS using a self-signed certificate in Spring Boot</a></li>
+<li><a href="https://tls13.xargs.org/">The Illustrated TLS 1.3 Connection</a></li>
+</ul>
+</main>
+</body>
+</html>

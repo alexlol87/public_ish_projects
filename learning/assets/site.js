@@ -3,12 +3,54 @@ const PAGES = [
   { group: 'Start here' },
   { href: 'index.html', title: 'Home & glossary' },
   { href: 'spring-basics.html', title: 'Spring Boot basics' },
+  { group: 'Java (up to 25)' },
+  { href: 'java-jvm.html', title: 'How the JVM works' },
+  { href: 'java-language.html', title: 'Classes, types & modern Java' },
+  { href: 'java-streams.html', title: 'Streams API & data transfer' },
+  { href: 'java-performance.html', title: 'Performance in Java' },
   { group: 'Concurrency' },
   { href: 'multithreading.html', title: '1. Multithreading (Java 25)' },
   { href: 'webflux.html', title: '2. Reactive WebFlux & Netty' },
   { href: 'sync-tools.html', title: '3. Locks, atomics, futures, virtual threads' },
   { href: 'producer-consumer.html', title: '4. Producer-consumer & utilities' },
-  { group: '5. Interview questions' },
+  { group: 'Spring Boot' },
+  { href: 'spring-core.html', title: 'Container, beans & configuration' },
+  { href: 'spring-web.html', title: 'Web applications (MVC)' },
+  { href: 'spring-testing.html', title: 'Testing Spring Boot' },
+  { href: 'jpa-hibernate.html', title: 'JPA, Hibernate & Spring Data' },
+  { href: 'spring-security.html', title: 'Spring Security' },
+  { group: 'Reactive (WebFlux)' },
+  { href: 'reactive-reactor.html', title: 'Reactor: Mono, Flux & operators' },
+  { href: 'reactive-data-testing.html', title: 'WebClient, R2DBC & testing' },
+  { group: 'Design patterns' },
+  { href: 'patterns-code.html', title: 'Patterns for code' },
+  { href: 'patterns-system.html', title: 'Patterns for systems' },
+  { group: 'Data' },
+  { href: 'sql-basics.html', title: 'SQL: queries to schema design' },
+  { href: 'sql-performance.html', title: 'Indexes & query optimization' },
+  { href: 'postgresql.html', title: 'PostgreSQL in depth' },
+  { href: 'redis.html', title: 'Redis' },
+  { href: 'caching.html', title: 'Caching' },
+  { group: 'Architecture' },
+  { href: 'arch-system-design.html', title: 'System design' },
+  { href: 'arch-microservices.html', title: 'Microservices' },
+  { href: 'arch-messaging.html', title: 'Queues & pub/sub' },
+  { href: 'kafka.html', title: 'Apache Kafka' },
+  { href: 'arch-kubernetes.html', title: 'Kubernetes' },
+  { href: 'api-design.html', title: 'API design' },
+  { href: 'resilience.html', title: 'Resilience' },
+  { href: 'observability.html', title: 'Observability' },
+  { group: 'Cloud & DevOps' },
+  { href: 'gcp.html', title: 'Google Cloud Platform' },
+  { href: 'devops-docker.html', title: 'Docker & containers' },
+  { href: 'devops-cicd.html', title: 'CI/CD, GitHub Actions, Artifactory' },
+  { group: 'Networking & security' },
+  { href: 'net-http-tls.html', title: 'HTTP, HTTPS & TLS' },
+  { href: 'net-crypto-tokens.html', title: 'Crypto, HMAC, seals & JWT' },
+  { href: 'net-auth.html', title: 'Authentication & authorization' },
+  { group: 'Craft' },
+  { href: 'best-practices.html', title: 'Best practices' },
+  { group: 'Interview questions' },
   { href: 'q-spring.html', title: 'Q31–45 Spring Framework' },
   { href: 'q-distributed.html', title: 'Q46–55 Distributed & caching' },
   { href: 'q-rabbitmq.html', title: 'Q56–65 RabbitMQ' },
@@ -36,7 +78,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   const nav = document.createElement('nav');
   nav.className = 'side';
-  let html = '<a class="brand" href="index.html">☕ Java & Spring Learning</a>';
+  let html = '<a class="brand" href="index.html">☕ Learning</a>';
   for (const p of PAGES) {
     if (p.group) { html += `<div class="group">${p.group}</div>`; continue; }
     const active = p.href === here;
@@ -56,7 +98,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   const top = document.createElement('div');
   top.className = 'topbar';
-  top.innerHTML = '<button type="button" aria-label="Open menu">☰ Menu</button><b>Java & Spring Learning</b>';
+  top.innerHTML = '<button type="button" aria-label="Open menu">☰ Menu</button><b>Learning</b>';
   document.body.insertBefore(top, layout);
   top.querySelector('button').onclick = () => nav.classList.toggle('open');
   nav.addEventListener('click', e => { if (e.target.tagName === 'A') nav.classList.remove('open'); });

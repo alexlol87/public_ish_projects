@@ -1,0 +1,596 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SQL from queries to schema design</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"></script>
+<script src="assets/site.js"></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs></svg>
+<main>
+<h1>SQL from queries to schema design</h1>
+<p class="lead">One small shop database, used from the first <code>SELECT</code> to joins, window functions, upserts, keys, normalization and transaction isolation. After this page you can read and write real-world SQL and design a schema that keeps data correct.</p>
+<div class="tldr"><b>In 30 seconds</b><ul>
+<li>SQL (Structured Query Language) describes <i>what</i> rows you want; the database decides <i>how</i> to get them. Clauses run in a fixed logical order: FROM, WHERE, GROUP BY, HAVING, SELECT, ORDER BY, LIMIT.</li>
+<li><code>NULL</code> means "unknown", so comparisons with it give UNKNOWN, not true or false. Use <code>IS NULL</code>, and beware <code>NOT IN</code> with NULLs.</li>
+<li>Joins combine tables; LEFT JOIN keeps unmatched left rows; <code>EXISTS</code>/<code>NOT EXISTS</code> are the clean way to say "has / has no match". Window functions compute per-row values (rank, running total) without collapsing rows.</li>
+<li>Good schemas use keys and constraints so bad data cannot get in, and are normalized (each fact stored once) until measurement says otherwise.</li>
+<li>Transactions give ACID; isolation levels decide which concurrency anomalies you can still see. Defaults (Read Committed in PostgreSQL) still allow lost updates and write skew.</li>
+</ul></div>
+
+<p>Related pages: <a href="sql-performance.html">Efficient SQL, indexes and optimization</a>, <a href="postgresql.html">PostgreSQL in depth</a>, <a href="jpa-hibernate.html">JPA and Hibernate</a>, and the interview answers in <a href="q-nosql-sql.html">SQL and NoSQL Q&amp;A</a>.</p>
+
+<h2 id="schema">The running example: a small shop <span class="lvl l1">Basics</span></h2>
+<p>Every example on this page (and on the <a href="sql-performance.html">performance</a> and <a href="postgresql.html">PostgreSQL</a> pages) uses the same five tables. Think of them as five spreadsheets that point at each other by id.</p>
+<pre class="mermaid">erDiagram
+  CUSTOMERS ||--o{ ORDERS : places
+  CUSTOMERS |o--o{ CUSTOMERS : "referred by"
+  ORDERS ||--|{ ORDER_ITEMS : contains
+  PRODUCTS ||--o{ ORDER_ITEMS : "sold as"
+  CATEGORIES ||--o{ PRODUCTS : groups
+  CATEGORIES |o--o{ CATEGORIES : "parent of"
+  CUSTOMERS {
+    bigint id PK
+    text email UK
+    text name
+    text country
+    bigint referred_by FK
+    timestamptz created_at
+  }
+  ORDERS {
+    bigint id PK
+    bigint customer_id FK "NULL for guest checkout"
+    text status
+    numeric total
+    timestamptz created_at
+  }
+  ORDER_ITEMS {
+    bigint order_id PK, FK
+    bigint product_id PK, FK
+    int quantity
+    numeric unit_price
+  }
+  PRODUCTS {
+    bigint id PK
+    text sku UK
+    text name
+    numeric price
+    int stock
+    bigint category_id FK
+  }
+  CATEGORIES {
+    bigint id PK
+    bigint parent_id FK
+    text name
+  }
+</pre>
+<p>How to read the crow's feet: <code>||</code> means "exactly one", <code>o{</code> means "zero or more", <code>|{</code> means "one or more", <code>|o</code> means "zero or one". So: a customer places zero or more orders; an order contains one or more items.</p>
+<details class="qa"><summary><span class="qn">DDL</span>The CREATE TABLE statements (PostgreSQL)</summary><div class="ans">
+<pre><code class="language-sql">CREATE TABLE customers (
+  id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  email       text NOT NULL UNIQUE,
+  name        text NOT NULL,
+  country     text NOT NULL,
+  referred_by bigint REFERENCES customers(id) ON DELETE SET NULL,
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE categories (
+  id        bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  parent_id bigint REFERENCES categories(id),
+  name      text NOT NULL
+);
+
+CREATE TABLE products (
+  id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  sku         text NOT NULL UNIQUE,
+  name        text NOT NULL,
+  price       numeric(10,2) NOT NULL CHECK (price &gt;= 0),
+  stock       int NOT NULL DEFAULT 0 CHECK (stock &gt;= 0),
+  category_id bigint NOT NULL REFERENCES categories(id)
+);
+
+CREATE TABLE orders (
+  id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  customer_id bigint REFERENCES customers(id) ON DELETE RESTRICT, -- NULL = guest
+  status      text NOT NULL DEFAULT 'NEW'
+              CHECK (status IN ('NEW','PAID','SHIPPED','CANCELLED')),
+  total       numeric(12,2) NOT NULL DEFAULT 0,
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE order_items (
+  order_id   bigint NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  product_id bigint NOT NULL REFERENCES products(id),
+  quantity   int    NOT NULL CHECK (quantity &gt; 0),
+  unit_price numeric(10,2) NOT NULL,          -- price at time of purchase
+  PRIMARY KEY (order_id, product_id)
+);</code></pre>
+<p>The vocabulary: DDL (Data Definition Language) is <code>CREATE/ALTER/DROP</code>; DML (Data Manipulation Language) is <code>SELECT/INSERT/UPDATE/DELETE/MERGE</code>.</p>
+</div></details>
+
+<p>Sample rows used in the join examples below:</p>
+<div class="grid2">
+<div class="card"><h4>customers</h4>
+<table><tr><th>id</th><th>name</th><th>country</th><th>referred_by</th></tr>
+<tr><td>1</td><td>Ana</td><td>PT</td><td>NULL</td></tr>
+<tr><td>2</td><td>Ben</td><td>DE</td><td>1</td></tr>
+<tr><td>3</td><td>Cleo</td><td>PT</td><td>1</td></tr></table></div>
+<div class="card"><h4>orders</h4>
+<table><tr><th>id</th><th>customer_id</th><th>status</th><th>total</th></tr>
+<tr><td>101</td><td>1</td><td>PAID</td><td>40</td></tr>
+<tr><td>102</td><td>1</td><td>NEW</td><td>15</td></tr>
+<tr><td>103</td><td>2</td><td>PAID</td><td>99</td></tr>
+<tr><td>104</td><td>NULL</td><td>PAID</td><td>20</td></tr></table></div>
+</div>
+<p>Cleo (3) has no orders. Order 104 is a guest order with no customer. These two "orphans" are what make the different joins behave differently.</p>
+
+<h2 id="select">SELECT anatomy and execution order <span class="lvl l1">Basics</span></h2>
+<p>You <i>write</i> a query top-down starting with SELECT, but the database <i>thinks</i> about it starting with FROM. Like a recipe: first get the ingredients (FROM), throw away the bad ones (WHERE), group them, then plate (SELECT) and arrange (ORDER BY).</p>
+<pre><code class="language-sql">SELECT   c.country, count(*) AS paid_orders, sum(o.total) AS revenue   -- 5
+FROM     orders o JOIN customers c ON c.id = o.customer_id              -- 1
+WHERE    o.status = 'PAID'                                              -- 2
+GROUP BY c.country                                                      -- 3
+HAVING   sum(o.total) &gt; 50                                              -- 4
+ORDER BY revenue DESC                                                   -- 6
+LIMIT    10;                                                            -- 7</code></pre>
+<pre class="mermaid">flowchart LR
+  F["1 FROM + JOIN<br/>build the row set"] --> W["2 WHERE<br/>filter rows"]
+  W --> G["3 GROUP BY<br/>make groups"]
+  G --> H["4 HAVING<br/>filter groups"]
+  H --> S["5 SELECT<br/>compute columns,<br/>windows, DISTINCT"]
+  S --> O["6 ORDER BY<br/>sort"]
+  O --> L["7 LIMIT / OFFSET<br/>cut"]
+</pre>
+<p>This logical order explains many "why does this not work" moments:</p>
+<ul>
+<li><b>You cannot use a SELECT alias in WHERE</b> (<code>WHERE revenue &gt; 50</code> fails) because WHERE runs before SELECT. You <i>can</i> use it in ORDER BY, which runs after.</li>
+<li><b>You cannot use aggregates in WHERE</b>; that is what HAVING is for (it runs after grouping).</li>
+<li><b>Window functions</b> are computed in step 5, so you cannot filter on them in WHERE; wrap the query in a subquery or CTE (Common Table Expression) first.</li>
+<li>The planner may physically execute things in a different order (for example push a filter into a join), but the result is always as if this order was followed. See <a href="sql-performance.html#pipeline">how a query is executed</a>.</li>
+</ul>
+
+<h2 id="filter">Filtering rows <span class="lvl l1">Basics</span></h2>
+<p>WHERE is a yes/no test applied to each row; only rows where the test is <b>true</b> survive (not false, not unknown).</p>
+<pre><code class="language-sql">SELECT * FROM products
+WHERE  price BETWEEN 10 AND 50            -- inclusive on both ends
+  AND  category_id IN (1, 2, 3)
+  AND  name ILIKE '%mug%'                 -- ILIKE = case-insensitive LIKE (PostgreSQL)
+  AND  sku NOT LIKE 'TMP-%';
+
+-- dates: use half-open ranges, not BETWEEN, so midnight edge cases are right
+SELECT * FROM orders
+WHERE  created_at &gt;= DATE '2026-11-01'
+  AND  created_at &lt;  DATE '2026-12-01';</code></pre>
+<div class="callout warn"><b class="t">AND binds tighter than OR</b><code>WHERE status = 'PAID' OR status = 'NEW' AND total &gt; 100</code> means <code>PAID OR (NEW AND total &gt; 100)</code>. Use parentheses, or <code>status IN ('PAID','NEW')</code>.</div>
+
+<h2 id="null">NULL and three-valued logic <span class="lvl l1">Basics</span></h2>
+<p>NULL is not a value, it is "I don't know". Is unknown equal to 5? Unknown. Is unknown equal to unknown? Also unknown. So SQL has three truth values: TRUE, FALSE and UNKNOWN.</p>
+<table>
+<tr><th>a</th><th>b</th><th>a AND b</th><th>a OR b</th><th>NOT a</th></tr>
+<tr><td>TRUE</td><td>UNKNOWN</td><td>UNKNOWN</td><td>TRUE</td><td>FALSE</td></tr>
+<tr><td>FALSE</td><td>UNKNOWN</td><td>FALSE</td><td>UNKNOWN</td><td>TRUE</td></tr>
+<tr><td>UNKNOWN</td><td>UNKNOWN</td><td>UNKNOWN</td><td>UNKNOWN</td><td>UNKNOWN</td></tr>
+</table>
+<p>Rule of thumb: FALSE wins an AND, TRUE wins an OR, anything else with UNKNOWN stays UNKNOWN. WHERE and JOIN ... ON keep only TRUE; CHECK constraints reject only FALSE (so a CHECK passes on NULL).</p>
+<pre><code class="language-sql">SELECT * FROM customers WHERE referred_by = NULL;      -- always 0 rows!
+SELECT * FROM customers WHERE referred_by IS NULL;     -- correct
+SELECT * FROM customers WHERE referred_by IS DISTINCT FROM 2;  -- NULL-safe "not equal"
+SELECT coalesce(referred_by, 0) FROM customers;        -- first non-NULL argument
+SELECT total / nullif(quantity, 0) ...                 -- turn 0 into NULL to avoid division error</code></pre>
+<div class="callout bad"><b class="t">The NOT IN trap</b>
+<p><code>SELECT * FROM customers WHERE id NOT IN (SELECT customer_id FROM orders)</code> returns <b>zero rows</b> because order 104 has <code>customer_id = NULL</code>. <code>3 NOT IN (1, 2, NULL)</code> means <code>3&lt;&gt;1 AND 3&lt;&gt;2 AND 3&lt;&gt;NULL</code> = TRUE AND TRUE AND UNKNOWN = UNKNOWN. Use <code>NOT EXISTS</code> instead (see <a href="#joins">anti-join</a>).</p></div>
+<p>More NULL facts: aggregates ignore NULLs (<code>count(col)</code> counts non-NULL values, <code>count(*)</code> counts rows; <code>sum</code> of no rows is NULL, not 0); <code>GROUP BY</code> and <code>DISTINCT</code> treat all NULLs as one group; a <code>UNIQUE</code> column allows many NULLs by default (PostgreSQL 15+ has <code>UNIQUE NULLS NOT DISTINCT</code> to forbid that); <code>ORDER BY</code> puts NULLs last ascending in PostgreSQL (<code>NULLS FIRST/LAST</code> to override).</p>
+
+<h2 id="aggregates">Aggregates, GROUP BY and HAVING <span class="lvl l1">Basics</span></h2>
+<p>An aggregate squashes many rows into one number. GROUP BY says "squash per bucket" instead of "squash everything".</p>
+<pre><code class="language-sql">SELECT c.country,
+       count(*)                                 AS orders,
+       count(DISTINCT o.customer_id)            AS buyers,
+       sum(o.total)                             AS revenue,
+       avg(o.total)::numeric(10,2)              AS avg_order,
+       count(*) FILTER (WHERE o.status = 'NEW') AS open_orders,   -- PostgreSQL / SQL standard
+       string_agg(DISTINCT c.name, ', ')        AS names
+FROM   orders o JOIN customers c ON c.id = o.customer_id
+GROUP  BY c.country
+HAVING count(*) &gt;= 2;</code></pre>
+<figure><svg viewBox="0 0 720 170" role="img" aria-label="Rows grouped by country then collapsed into one row per group">
+<g font-size="13">
+<rect class="box" x="10" y="10" width="170" height="28"/><text x="20" y="29">101 · PT · 40</text>
+<rect class="box" x="10" y="42" width="170" height="28"/><text x="20" y="61">102 · PT · 15</text>
+<rect class="box2" x="10" y="74" width="170" height="28"/><text x="20" y="93">103 · DE · 99</text>
+<text x="10" y="130" class="muted">joined rows (WHERE applied)</text>
+<path class="line" d="M185,40 L300,40" marker-end="url(#ah)"/><path class="line" d="M185,88 L300,100" marker-end="url(#ah)"/>
+<rect class="box" x="305" y="10" width="160" height="62" rx="6"/><text x="315" y="30" font-weight="600">group PT</text><text x="315" y="50">40, 15</text>
+<rect class="box2" x="305" y="82" width="160" height="36" rx="6"/><text x="315" y="104" font-weight="600">group DE: 99</text>
+<text x="305" y="140" class="muted">GROUP BY country</text>
+<path class="line" d="M470,40 L560,40" marker-end="url(#ah)"/><path class="line" d="M470,100 L560,100" marker-end="url(#ah)"/>
+<rect class="box3" x="565" y="22" width="145" height="30"/><text x="575" y="42">PT · 2 · 55</text>
+<rect class="box3" x="565" y="85" width="145" height="30"/><text x="575" y="105">DE · 1 · 99</text>
+<text x="565" y="140" class="muted">one row per group</text>
+</g></svg><figcaption>GROUP BY turns many rows into one row per group. HAVING count(*) &gt;= 2 would then drop DE.</figcaption></figure>
+<div class="callout warn"><b class="t">Every selected column must be grouped or aggregated</b><code>SELECT country, name, count(*) ... GROUP BY country</code> fails: which name should be shown for PT? (PostgreSQL allows it only when you group by the primary key, because then all other columns of that table are functionally dependent on it.)</div>
+<p>Extra grouping tools: <code>GROUP BY ROLLUP(country, status)</code> adds subtotals and a grand total; <code>CUBE</code> gives all combinations; <code>GROUPING SETS</code> lets you list exactly which.</p>
+
+<h2 id="joins">Joins, with result rows <span class="lvl l2">How it works</span></h2>
+<p>A join glues rows from two tables side by side whenever the ON condition is true. The join type only decides what happens to rows that find <b>no partner</b>. For the classic Venn pictures see <a href="q-nosql-sql.html#q73">Q73</a>; here we look at the actual rows, which is where the Venn analogy breaks down (a join can multiply rows, a Venn diagram cannot).</p>
+<pre><code class="language-sql">SELECT c.name, o.id AS order_id
+FROM customers c
+[INNER | LEFT | RIGHT | FULL] JOIN orders o ON o.customer_id = c.id;</code></pre>
+<table>
+<tr><th>Join</th><th>Rows returned (name, order_id)</th><th>Keeps unmatched…</th></tr>
+<tr><td><b>INNER JOIN</b></td><td>Ana 101, Ana 102, Ben 103</td><td>nothing</td></tr>
+<tr><td><b>LEFT JOIN</b></td><td>Ana 101, Ana 102, Ben 103, <b>Cleo NULL</b></td><td>left rows (customers)</td></tr>
+<tr><td><b>RIGHT JOIN</b></td><td>Ana 101, Ana 102, Ben 103, <b>NULL 104</b></td><td>right rows (orders)</td></tr>
+<tr><td><b>FULL JOIN</b></td><td>Ana 101, Ana 102, Ben 103, <b>Cleo NULL</b>, <b>NULL 104</b></td><td>both sides</td></tr>
+<tr><td><b>CROSS JOIN</b></td><td>3 customers × 4 orders = 12 rows, every combination</td><td>(no ON at all)</td></tr>
+</table>
+<p>Notice Ana appears twice: she has two orders. A join returns one row per <i>matching pair</i>, so joining a 1:N relationship repeats the "1" side. That is why <code>sum(c.some_column)</code> after a join to orders double-counts.</p>
+<figure><svg viewBox="0 0 720 180" role="img" aria-label="Lines connecting customers to their orders, showing Cleo and order 104 unmatched">
+<g font-size="13">
+<text x="60" y="20" font-weight="700">customers</text><text x="560" y="20" font-weight="700">orders</text>
+<rect class="box" x="40" y="35" width="120" height="30" rx="6"/><text x="60" y="55">1 Ana</text>
+<rect class="box" x="40" y="80" width="120" height="30" rx="6"/><text x="60" y="100">2 Ben</text>
+<rect class="box4" x="40" y="125" width="120" height="30" rx="6"/><text x="60" y="145">3 Cleo</text>
+<rect class="box2" x="540" y="30" width="130" height="28" rx="6"/><text x="555" y="49">101 (cust 1)</text>
+<rect class="box2" x="540" y="65" width="130" height="28" rx="6"/><text x="555" y="84">102 (cust 1)</text>
+<rect class="box2" x="540" y="100" width="130" height="28" rx="6"/><text x="555" y="119">103 (cust 2)</text>
+<rect class="box4" x="540" y="135" width="130" height="28" rx="6"/><text x="555" y="154">104 (NULL)</text>
+<path class="line" d="M160,50 L538,44"/><path class="line" d="M160,50 L538,79"/><path class="line" d="M160,95 L538,114"/>
+<text x="200" y="145" class="muted">Cleo: kept only by LEFT / FULL</text>
+<text x="300" y="172" class="muted">104: kept only by RIGHT / FULL</text>
+</g></svg><figcaption>Three matching pairs. The highlighted rows have no partner; the join type decides whether they survive (with NULLs on the other side).</figcaption></figure>
+
+<h3>Self-join</h3>
+<p>A table joined to itself under two aliases. Who referred whom:</p>
+<pre><code class="language-sql">SELECT c.name AS customer, r.name AS referred_by
+FROM customers c LEFT JOIN customers r ON r.id = c.referred_by;
+-- Ana NULL, Ben Ana, Cleo Ana</code></pre>
+
+<h3>Semi-join (EXISTS) and anti-join (NOT EXISTS)</h3>
+<p>Often you do not want the order columns, you only want to know "does a matching order exist?". A <b>semi-join</b> returns each left row at most once if it has a match; an <b>anti-join</b> returns left rows with no match.</p>
+<div class="grid2">
+<div class="card"><h4>Semi-join: customers who ordered</h4>
+<pre><code class="language-sql">SELECT c.* FROM customers c
+WHERE EXISTS (
+  SELECT 1 FROM orders o
+  WHERE o.customer_id = c.id);
+-- Ana, Ben (Ana once, not twice)</code></pre></div>
+<div class="card"><h4>Anti-join: customers who never ordered</h4>
+<pre><code class="language-sql">SELECT c.* FROM customers c
+WHERE NOT EXISTS (
+  SELECT 1 FROM orders o
+  WHERE o.customer_id = c.id);
+-- Cleo  (NULL-safe, unlike NOT IN)</code></pre></div>
+</div>
+<p>The other anti-join spelling is <code>LEFT JOIN orders o ON ... WHERE o.id IS NULL</code>. PostgreSQL plans both <code>NOT EXISTS</code> and this form as an anti-join (e.g. "Hash Anti Join"); <code>NOT IN (subquery)</code> usually cannot be, and has the NULL trap. <code>IN (subquery)</code> and <code>EXISTS</code> are both planned as semi-joins.</p>
+<div class="callout warn"><b class="t">LEFT JOIN + WHERE on the right table = INNER JOIN</b><code>FROM customers c LEFT JOIN orders o ON o.customer_id = c.id WHERE o.status = 'PAID'</code> drops Cleo, because her <code>o.status</code> is NULL and the WHERE removes it. Put the condition in the ON clause if you want to keep unmatched customers: <code>ON o.customer_id = c.id AND o.status = 'PAID'</code>.</div>
+<p>LATERAL: <code>FROM customers c CROSS JOIN LATERAL (SELECT ... FROM orders o WHERE o.customer_id = c.id ORDER BY created_at DESC LIMIT 3) last3</code> runs the subquery per customer and can refer to <code>c</code>. It is the clean "top N per group" join.</p>
+
+<h2 id="cte">Subqueries vs CTEs, and recursive CTEs <span class="lvl l2">How it works</span></h2>
+<p>A subquery is a query nested inside another. A CTE (Common Table Expression, the <code>WITH</code> clause) is the same thing given a name up front, so you can read the query top to bottom like steps of a recipe.</p>
+<div class="grid2">
+<div class="card"><h4>Subquery</h4>
+<pre><code class="language-sql">SELECT name FROM customers
+WHERE id IN (
+  SELECT customer_id FROM orders
+  WHERE total &gt; (SELECT avg(total)
+                 FROM orders));</code></pre></div>
+<div class="card"><h4>CTE</h4>
+<pre><code class="language-sql">WITH avg_order AS (
+  SELECT avg(total) AS v FROM orders
+), big AS (
+  SELECT customer_id FROM orders, avg_order
+  WHERE total &gt; avg_order.v
+)
+SELECT name FROM customers
+WHERE id IN (SELECT customer_id FROM big);</code></pre></div>
+</div>
+<ul>
+<li><b>Scalar subquery</b>: returns one value (<code>(SELECT avg(total) FROM orders)</code>). <b>Correlated subquery</b>: refers to the outer row (like the EXISTS above), logically re-evaluated per row; the planner often turns it into a join.</li>
+<li><b>Performance</b>: since PostgreSQL 12, a non-recursive CTE referenced once is inlined like a subquery. Before 12 a CTE was always an "optimization fence" (materialized). You can force either with <code>WITH x AS MATERIALIZED (...)</code> / <code>NOT MATERIALIZED</code>.</li>
+<li>A CTE can contain <code>INSERT/UPDATE/DELETE ... RETURNING</code> (a "data-modifying CTE"), e.g. move rows to an archive table in one statement.</li>
+</ul>
+<h3>Recursive CTEs: walking a tree</h3>
+<p>Categories form a tree (Kitchen → Mugs → Espresso cups). A recursive CTE has a starting row (anchor) and a step that joins back to what was found so far, repeated until the step finds nothing new.</p>
+<pre><code class="language-sql">WITH RECURSIVE tree AS (
+  SELECT id, name, parent_id, 1 AS depth, name::text AS path
+  FROM categories WHERE parent_id IS NULL             -- anchor: the roots
+  UNION ALL
+  SELECT c.id, c.name, c.parent_id, t.depth + 1, t.path || ' &gt; ' || c.name
+  FROM categories c JOIN tree t ON c.parent_id = t.id -- step: children of found rows
+)
+SELECT * FROM tree ORDER BY path;</code></pre>
+<pre class="mermaid">flowchart LR
+  A["anchor: roots<br/>Kitchen"] --> B["iteration 1<br/>Mugs, Pans"]
+  B --> C["iteration 2<br/>Espresso cups"]
+  C --> D["iteration 3<br/>no rows: stop"]
+</pre>
+<div class="callout warn"><b class="t">Cycles</b>If data can loop (A's parent is B, B's parent is A) the query never ends. Use <code>UNION</code> instead of <code>UNION ALL</code> (drops duplicate rows, so it only helps when the recursive rows carry no ever-changing columns such as <code>depth</code> or <code>path</code> above), track a path array and stop when an id repeats, or use the <code>CYCLE id SET is_cycle USING path</code> clause (PostgreSQL 14+).</div>
+
+<h2 id="window">Window functions <span class="lvl l2">How it works</span></h2>
+<p>GROUP BY collapses rows; a window function keeps every row and adds a value computed over a "window" of related rows. Like writing each student's rank next to their grade without losing the list of students.</p>
+<pre><code class="language-sql">SELECT o.id, o.customer_id, o.created_at, o.total,
+  row_number() OVER w                         AS nth_order,      -- 1,2,3 per customer
+  rank()       OVER (ORDER BY o.total DESC)   AS rank_by_total,  -- 1,2,2,4 (gaps on ties)
+  dense_rank() OVER (ORDER BY o.total DESC)   AS dense,          -- 1,2,2,3 (no gaps)
+  lag(o.total) OVER w                         AS prev_total,     -- previous row's value
+  lead(o.created_at) OVER w                   AS next_order_at,
+  sum(o.total) OVER w                         AS running_total,
+  sum(o.total) OVER (PARTITION BY o.customer_id) AS customer_total,
+  avg(o.total) OVER (w ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS moving_avg3
+FROM orders o
+WINDOW w AS (PARTITION BY o.customer_id ORDER BY o.created_at);</code></pre>
+<table>
+<tr><th>id</th><th>customer_id</th><th>total</th><th>nth_order</th><th>prev_total</th><th>running_total</th><th>customer_total</th></tr>
+<tr><td>101</td><td>1</td><td>40</td><td>1</td><td>NULL</td><td>40</td><td>55</td></tr>
+<tr><td>102</td><td>1</td><td>15</td><td>2</td><td>40</td><td>55</td><td>55</td></tr>
+<tr><td>103</td><td>2</td><td>99</td><td>1</td><td>NULL</td><td>99</td><td>99</td></tr>
+</table>
+<ul>
+<li><b>PARTITION BY</b> splits rows into independent groups (like GROUP BY but without collapsing). <b>ORDER BY</b> inside OVER sets the order within each partition.</li>
+<li><b>Frame</b>: with ORDER BY, the default frame is <code>RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW</code>, which is why <code>sum() OVER (ORDER BY ...)</code> is a running total. With RANGE, rows tied on the ORDER BY value are all included at once; use <code>ROWS</code> for strict row-by-row.</li>
+<li><b>Top N per group</b>: filter the row_number in an outer query.</li>
+</ul>
+<pre><code class="language-sql">SELECT * FROM (
+  SELECT o.*, row_number() OVER (PARTITION BY customer_id ORDER BY created_at DESC) AS rn
+  FROM orders o
+) x WHERE rn = 1;      -- latest order per customer
+-- PostgreSQL shortcut: SELECT DISTINCT ON (customer_id) * FROM orders ORDER BY customer_id, created_at DESC;</code></pre>
+
+<h2 id="sets">Set operations <span class="lvl l2">How it works</span></h2>
+<p>Joins put tables side by side (more columns); set operations stack results on top of each other (more rows). Both inputs need the same number of columns with compatible types.</p>
+<table>
+<tr><th>Operator</th><th>Result</th><th>Duplicates</th></tr>
+<tr><td><code>UNION</code></td><td>rows in A or B</td><td>removed (costs a sort or hash)</td></tr>
+<tr><td><code>UNION ALL</code></td><td>A then B</td><td>kept; cheapest, use it when you know there are none or you want them</td></tr>
+<tr><td><code>INTERSECT</code></td><td>rows in both</td><td>removed (<code>INTERSECT ALL</code> keeps)</td></tr>
+<tr><td><code>EXCEPT</code></td><td>rows in A not in B (Oracle calls it <code>MINUS</code>)</td><td>removed (<code>EXCEPT ALL</code> keeps)</td></tr>
+</table>
+<pre><code class="language-sql">-- countries where we have customers but no paid orders yet
+SELECT country FROM customers
+EXCEPT
+SELECT c.country FROM orders o JOIN customers c ON c.id = o.customer_id WHERE o.status = 'PAID';</code></pre>
+<p>Unlike <code>=</code>, set operations treat two NULLs as equal (they compare "not distinct").</p>
+
+<h2 id="dml">INSERT, UPDATE, DELETE, UPSERT and MERGE <span class="lvl l2">How it works</span></h2>
+<p>Changing data is three verbs plus one combined verb: "insert, or if it already exists, update" (upsert).</p>
+<pre><code class="language-sql">INSERT INTO customers (email, name, country) VALUES
+  ('ana@example.com', 'Ana', 'PT'),
+  ('ben@example.com', 'Ben', 'DE')
+RETURNING id, created_at;                          -- get generated values back, no 2nd query
+
+UPDATE products SET price = price * 1.10
+WHERE  category_id = 2
+RETURNING id, price;
+
+UPDATE orders o SET total = s.sum                  -- UPDATE ... FROM (PostgreSQL)
+FROM  (SELECT order_id, sum(quantity * unit_price) AS sum
+       FROM order_items GROUP BY order_id) s
+WHERE  o.id = s.order_id;
+
+DELETE FROM orders WHERE status = 'CANCELLED' AND created_at &lt; now() - interval '2 years';</code></pre>
+<div class="callout bad"><b class="t">UPDATE or DELETE without WHERE</b>changes every row. In a console, start with <code>BEGIN;</code>, run it, look at the row count, then <code>COMMIT</code> or <code>ROLLBACK</code>.</div>
+<h3>Upsert with ON CONFLICT (PostgreSQL)</h3>
+<pre><code class="language-sql">INSERT INTO products (sku, name, price, category_id)
+VALUES ('MUG-01', 'Espresso mug', 9.90, 3)
+ON CONFLICT (sku)                                  -- needs a UNIQUE index / constraint on sku
+DO UPDATE SET price = EXCLUDED.price,              -- EXCLUDED = the row we tried to insert
+              name  = EXCLUDED.name
+WHERE products.price IS DISTINCT FROM EXCLUDED.price;   -- skip no-op updates
+
+INSERT INTO order_items VALUES (101, 7, 1, 9.90)
+ON CONFLICT (order_id, product_id) DO NOTHING;</code></pre>
+<p><code>ON CONFLICT</code> is atomic even under concurrency: two sessions inserting the same sku cannot both insert. The "SELECT then INSERT if missing" pattern in Java is not safe without it.</p>
+<h3>MERGE (SQL standard; PostgreSQL 15+, Oracle, SQL Server)</h3>
+<pre><code class="language-sql">MERGE INTO products p
+USING staging_prices s ON p.sku = s.sku
+WHEN MATCHED AND s.discontinued THEN DELETE
+WHEN MATCHED THEN UPDATE SET price = s.price
+WHEN NOT MATCHED THEN INSERT (sku, name, price, category_id)
+                      VALUES (s.sku, s.name, s.price, s.category_id)
+RETURNING merge_action(), p.sku;                   -- RETURNING on MERGE: PostgreSQL 17+</code></pre>
+<p>Use MERGE for batch sync from a staging table with several outcomes. For single-row upserts in PostgreSQL prefer <code>ON CONFLICT</code>: MERGE in PostgreSQL can still fail with a unique violation if a concurrent session inserts the same key, while ON CONFLICT handles that case. PostgreSQL 18 also lets <code>RETURNING</code> name <code>old</code> and <code>new</code> values (<code>RETURNING old.price, new.price</code>).</p>
+
+<h2 id="relationships">Relationships between tables <span class="lvl l2">How it works</span></h2>
+<p>A relationship is just a column in one table that holds the key of a row in another (a foreign key). Where you put that column decides the cardinality.</p>
+<pre class="mermaid">erDiagram
+  CUSTOMERS ||--o| CUSTOMER_PROFILES : "1:1 has"
+  CUSTOMERS ||--o{ ORDERS : "1:N places"
+  ORDERS ||--|{ ORDER_ITEMS : "N:M via"
+  PRODUCTS ||--o{ ORDER_ITEMS : "N:M via"
+</pre>
+<table>
+<tr><th>Kind</th><th>Example</th><th>How to model</th></tr>
+<tr><td><b>1:1</b></td><td>customer ↔ profile (big optional data)</td><td>FK in the child that is <i>also</i> its PK or UNIQUE: <code>customer_profiles.customer_id bigint PRIMARY KEY REFERENCES customers</code>. Often just extra columns in the same table are better.</td></tr>
+<tr><td><b>1:N</b></td><td>customer → orders</td><td>FK on the "many" side: <code>orders.customer_id</code>. Index it (PostgreSQL does not do so automatically).</td></tr>
+<tr><td><b>N:M</b></td><td>orders ↔ products</td><td>A join table (also called junction, link or associative table) with two FKs and a composite PK: <code>order_items(order_id, product_id)</code>. It can carry its own attributes (quantity, unit_price).</td></tr>
+</table>
+<div class="callout"><b class="t">From the Java side</b>In JPA, the FK side is the owning side (<code>@ManyToOne</code> on <code>Order.customer</code>). A pure <code>@ManyToMany</code> hides the join table; as soon as the link has attributes (quantity) map it as its own entity. See <a href="jpa-hibernate.html">JPA and Hibernate</a>.</div>
+
+<h2 id="keys">Keys: primary, foreign, natural, surrogate <span class="lvl l2">How it works</span></h2>
+<p>A key is a set of columns that identifies a row. A primary key (PK) is the chosen one: unique and NOT NULL. A foreign key (FK) is a promise that the value exists as a key in another table.</p>
+<div class="grid2">
+<div class="card"><h4>Natural key</h4><p>A real-world identifier: email, ISBN, country code, SKU. Meaningful, but it can change (people change emails), may be long, and changing a PK cascades into every FK. Good for small stable lookup tables (<code>country_code char(2)</code>).</p></div>
+<div class="card"><h4>Surrogate key</h4><p>A meaningless generated id (<code>bigint</code> identity or UUID). Never changes, small, uniform. Keep the natural key too, as a <code>UNIQUE</code> constraint, so duplicates are still impossible.</p></div>
+</div>
+<h3>bigint identity vs UUID v4 vs UUID v7</h3>
+<table>
+<tr><th></th><th>bigint identity</th><th>UUID v4 (random)</th><th>UUID v7 (time-ordered)</th></tr>
+<tr><td>Size</td><td>8 bytes</td><td>16 bytes</td><td>16 bytes</td></tr>
+<tr><td>Generated</td><td>by the database (sequence)</td><td>anywhere</td><td>anywhere (app or DB)</td></tr>
+<tr><td>Index locality</td><td>excellent: always appends at the right edge of the B-tree</td><td>poor: random inserts touch random pages, page splits, cache misses</td><td>good: roughly increasing, like bigint</td></tr>
+<tr><td>Guessable / leaks count</td><td>yes</td><td>no</td><td>leaks creation time (milliseconds)</td></tr>
+<tr><td>Merging data across systems</td><td>collisions</td><td>safe</td><td>safe</td></tr>
+</table>
+<p>UUID v7 is defined in RFC 9562 (2024): a 48-bit Unix millisecond timestamp followed by random bits. PostgreSQL 18 added a built-in <code>uuidv7()</code> function. Default choice: <code>bigint GENERATED ALWAYS AS IDENTITY</code> for internal ids; UUID v7 when ids are created outside the database, exposed publicly, or merged across services. Avoid random v4 as a primary key on big, write-heavy tables.</p>
+<pre><code class="language-sql">CREATE TABLE events (
+  id      uuid PRIMARY KEY DEFAULT uuidv7(),   -- PostgreSQL 18+
+  payload jsonb NOT NULL
+);</code></pre>
+<p>Composite keys (several columns) are natural for join tables like <code>order_items(order_id, product_id)</code>.</p>
+
+<h2 id="constraints">Constraints <span class="lvl l3">Deep dive</span></h2>
+<p>Constraints are rules the database enforces on every write, no matter which app, script or intern runs it. Validation in Java is for nice error messages; constraints are what actually keep the data correct.</p>
+<table>
+<tr><th>Constraint</th><th>Example</th><th>Notes</th></tr>
+<tr><td><code>NOT NULL</code></td><td><code>email text NOT NULL</code></td><td>Make it the default; NULL should be a deliberate choice.</td></tr>
+<tr><td><code>UNIQUE</code></td><td><code>UNIQUE (email)</code></td><td>Creates a unique index. Multiple NULLs allowed unless <code>NULLS NOT DISTINCT</code>.</td></tr>
+<tr><td><code>PRIMARY KEY</code></td><td><code>PRIMARY KEY (order_id, product_id)</code></td><td>= UNIQUE + NOT NULL, one per table.</td></tr>
+<tr><td><code>CHECK</code></td><td><code>CHECK (quantity &gt; 0)</code>, <code>CHECK (end_at &gt; start_at)</code></td><td>Row-level rule. Passes when the expression is NULL.</td></tr>
+<tr><td><code>FOREIGN KEY</code></td><td><code>REFERENCES orders(id) ON DELETE CASCADE</code></td><td>Referenced column must be PK/UNIQUE. Index the referencing column yourself.</td></tr>
+<tr><td><code>EXCLUDE</code></td><td>no two overlapping bookings for one room</td><td>PostgreSQL only, generalizes UNIQUE to any operator (usually backed by a GiST index).</td></tr>
+</table>
+<h3>ON DELETE actions</h3>
+<table>
+<tr><th>Action</th><th>When the parent is deleted…</th><th>Use for</th></tr>
+<tr><td><code>NO ACTION</code> (default) / <code>RESTRICT</code></td><td>error if children exist (NO ACTION can be deferred to commit, RESTRICT cannot)</td><td>orders of a customer: don't silently lose them</td></tr>
+<tr><td><code>CASCADE</code></td><td>children are deleted too</td><td>order_items of an order: they make no sense alone</td></tr>
+<tr><td><code>SET NULL</code> / <code>SET DEFAULT</code></td><td>child FK set to NULL / default</td><td><code>customers.referred_by</code>: the referral link just disappears</td></tr>
+</table>
+<pre><code class="language-sql">-- exclusion constraint: no overlapping reservations of the same room
+CREATE EXTENSION IF NOT EXISTS btree_gist;     -- lets GiST handle "=" on plain columns
+CREATE TABLE reservations (
+  room_id int NOT NULL,
+  during  tstzrange NOT NULL,
+  EXCLUDE USING gist (room_id WITH =, during WITH &amp;&amp;)   -- &amp;&amp; = "overlaps"
+);
+-- PostgreSQL 18 alternative: PRIMARY KEY (room_id, during WITHOUT OVERLAPS)
+
+-- add a constraint to a big table without a long lock: validate later
+ALTER TABLE orders ADD CONSTRAINT total_nonneg CHECK (total &gt;= 0) NOT VALID;
+ALTER TABLE orders VALIDATE CONSTRAINT total_nonneg;</code></pre>
+<p>UNIQUE, PRIMARY KEY, FOREIGN KEY and EXCLUDE constraints (not CHECK or NOT NULL) can be <code>DEFERRABLE INITIALLY DEFERRED</code> (checked at COMMIT instead of per statement), useful when you swap two unique values or insert rows that reference each other.</p>
+
+<h2 id="normalization">Normalization 1NF to BCNF, and when to denormalize <span class="lvl l3">Deep dive</span></h2>
+<p>Normalization means "store each fact once". If a customer's country is written on every order, changing it means updating many rows, and missing one makes the data contradict itself. The normal forms are a checklist for spotting such duplication.</p>
+<p>Start from one flat spreadsheet:</p>
+<table>
+<tr><th>order_id</th><th>customer_email</th><th>customer_country</th><th>products</th><th>category_names</th></tr>
+<tr><td>101</td><td>ana@ex.com</td><td>PT</td><td>MUG-01, PAN-02</td><td>Mugs, Pans</td></tr>
+</table>
+<table>
+<tr><th>Form</th><th>Rule (simplified)</th><th>Violation above</th><th>Fix</th></tr>
+<tr><td><b>1NF</b></td><td>Each cell holds one atomic value; no repeating groups.</td><td><code>products</code> holds a list.</td><td>One row per order and product: <code>(order_id, sku, ...)</code>.</td></tr>
+<tr><td><b>2NF</b></td><td>1NF, and no non-key column depends on only <i>part</i> of a composite key.</td><td>With key <code>(order_id, sku)</code>, <code>customer_email</code> depends only on <code>order_id</code>; <code>product_name</code> only on <code>sku</code>.</td><td>Split into <code>orders</code>, <code>products</code>, <code>order_items</code>.</td></tr>
+<tr><td><b>3NF</b></td><td>2NF, and no non-key column depends on another non-key column (no transitive dependency).</td><td>In orders: <code>order_id → customer_email → customer_country</code>.</td><td>Move country to <code>customers</code>; orders keep only <code>customer_id</code>.</td></tr>
+<tr><td><b>BCNF</b> (Boyce-Codd)</td><td>For every dependency X → Y, X is a candidate key.</td><td>Rare in practice: e.g. <code>(student, course, teacher)</code> where each teacher teaches one course: <code>teacher → course</code> but teacher is not a key.</td><td>Split into <code>(teacher, course)</code> and <code>(student, teacher)</code>.</td></tr>
+</table>
+<p>The memory hook: every non-key column depends on "the key, the whole key, and nothing but the key".</p>
+<pre class="mermaid">flowchart LR
+  A["flat sheet<br/>lists in cells"] -->|"atomic values"| B["1NF"]
+  B -->|"no partial key deps"| C["2NF"]
+  C -->|"no transitive deps"| D["3NF"]
+  D -->|"every determinant is a key"| E["BCNF"]
+</pre>
+<div class="callout ok"><b class="t">When denormalizing is right</b>
+<ul>
+<li><b>Historical facts are not duplicates</b>: <code>order_items.unit_price</code> is the price <i>at purchase time</i>; copying it is correct, not a 3NF violation.</li>
+<li><b>Read-heavy derived values</b>: <code>orders.total</code> saves summing items on every list page. Keep it in sync in the same transaction (or a trigger), and accept the cost.</li>
+<li><b>Reporting</b>: star schemas, materialized views, search indexes (Elasticsearch) and caches are deliberate denormalized copies. See <a href="sql-performance.html#schema">schema optimization</a>.</li>
+<li>Rule: normalize first, denormalize a specific spot when a measured query needs it, and document who keeps the copy in sync.</li>
+</ul></div>
+
+<h2 id="types">Choosing data types <span class="lvl l3">Deep dive</span></h2>
+<p>The type is the first constraint: it rejects nonsense ("banana" as a date) and decides storage size and sort order.</p>
+<table>
+<tr><th>Data</th><th>Use (PostgreSQL)</th><th>Avoid</th></tr>
+<tr><td>Money</td><td><code>numeric(12,2)</code> (exact) or integer cents (<code>bigint</code>)</td><td><code>float</code>/<code>double precision</code>: 0.1 + 0.2 ≠ 0.3. PostgreSQL's <code>money</code> type depends on locale.</td></tr>
+<tr><td>Point in time</td><td><code>timestamptz</code> (stored as UTC, shown in session time zone)</td><td><code>timestamp</code> without zone for events; strings</td></tr>
+<tr><td>Calendar date / local time</td><td><code>date</code>, <code>timestamp</code> (e.g. "store opens at 9:00 local")</td><td></td></tr>
+<tr><td>Text</td><td><code>text</code> or <code>varchar(n)</code> when there is a real business limit (same performance in PostgreSQL)</td><td><code>char(n)</code> (pads with spaces)</td></tr>
+<tr><td>Ids</td><td><code>bigint</code> identity, <code>uuid</code></td><td><code>int</code> for tables that may grow past 2.1 billion; UUIDs stored as text (36+ bytes)</td></tr>
+<tr><td>Yes/no</td><td><code>boolean</code></td><td><code>char(1)</code> 'Y'/'N'</td></tr>
+<tr><td>Fixed set of values</td><td><code>text</code> + <code>CHECK (status IN (...))</code>, a lookup table, or an <code>enum</code></td><td>magic integers</td></tr>
+<tr><td>Semi-structured</td><td><code>jsonb</code> for truly variable attributes</td><td><code>json</code>/text, or jsonb for data you filter and join on all the time</td></tr>
+</table>
+<p>Java mapping: <code>numeric</code> → <code>BigDecimal</code>, <code>timestamptz</code> → <code>OffsetDateTime</code>/<code>Instant</code>, <code>date</code> → <code>LocalDate</code>, <code>uuid</code> → <code>UUID</code>. More in <a href="postgresql.html#types">PostgreSQL types</a>.</p>
+
+<h2 id="acid">Transactions and ACID <span class="lvl l3">Deep dive</span></h2>
+<p>A transaction is an all-or-nothing envelope around several statements. Placing an order (insert order, insert items, decrease stock) must either fully happen or not at all, even if the server crashes halfway.</p>
+<pre><code class="language-sql">BEGIN;
+INSERT INTO orders (customer_id) VALUES (1) RETURNING id;          -- say 105
+INSERT INTO order_items VALUES (105, 7, 2, 9.90);
+UPDATE products SET stock = stock - 2 WHERE id = 7 AND stock &gt;= 2;  -- 0 rows? then ROLLBACK
+COMMIT;</code></pre>
+<table>
+<tr><th>Letter</th><th>Means</th><th>How the database does it</th></tr>
+<tr><td><b>A</b>tomicity</td><td>all statements or none</td><td>undo on rollback; in PostgreSQL via MVCC (Multi-Version Concurrency Control) row versions that never become visible</td></tr>
+<tr><td><b>C</b>onsistency</td><td>constraints hold before and after</td><td>constraint checks; your business rules are your job</td></tr>
+<tr><td><b>I</b>solation</td><td>concurrent transactions don't see each other's half-done work</td><td>snapshots and locks, tunable by isolation level (below)</td></tr>
+<tr><td><b>D</b>urability</td><td>after COMMIT returns, the data survives a crash</td><td>WAL (Write-Ahead Log) flushed to disk at commit, see <a href="postgresql.html#wal">WAL</a></td></tr>
+</table>
+<p><code>SAVEPOINT s1; ... ROLLBACK TO s1;</code> undoes part of a transaction. In Spring, <code>@Transactional</code> wraps a method in BEGIN/COMMIT through a proxy (<a href="spring-basics.html">Spring basics</a>); in PostgreSQL any error aborts the whole transaction until you roll back.</p>
+
+<h2 id="isolation">Isolation levels and anomalies <span class="lvl l3">Deep dive</span></h2>
+<p>Perfect isolation (every transaction behaves as if it ran alone) is expensive, so SQL offers weaker levels that allow some anomalies in exchange for less waiting and fewer retries.</p>
+<table>
+<tr><th>Anomaly</th><th>What happens</th><th>Shop example</th></tr>
+<tr><td><b>Dirty read</b></td><td>read data another transaction has not committed (and may roll back)</td><td>report shows an order that is then rolled back</td></tr>
+<tr><td><b>Non-repeatable read</b></td><td>read the same row twice, get different values</td><td>price is 10, then 12 within one transaction</td></tr>
+<tr><td><b>Phantom read</b></td><td>re-run a range query, new rows appear</td><td><code>count(*) WHERE status='NEW'</code> is 5, then 6</td></tr>
+<tr><td><b>Lost update</b></td><td>two read-modify-write cycles; the second overwrites the first</td><td>both read stock 10, both write 9: one sale vanished</td></tr>
+<tr><td><b>Write skew</b></td><td>two transactions read overlapping data, each writes a different row, together they break a rule</td><td>rule "at least one admin": two admins each see the other and demote themselves</td></tr>
+</table>
+<table>
+<tr><th>Level</th><th>Dirty</th><th>Non-repeatable</th><th>Phantom</th><th>Lost update</th><th>Write skew</th></tr>
+<tr><td>Read Uncommitted (PG treats as Read Committed)</td><td>possible (not in PG)</td><td>possible</td><td>possible</td><td>possible</td><td>possible</td></tr>
+<tr><td><b>Read Committed</b> (PostgreSQL, Oracle default)</td><td>no</td><td>possible</td><td>possible</td><td>possible</td><td>possible</td></tr>
+<tr><td>Repeatable Read (MySQL InnoDB default)</td><td>no</td><td>no</td><td>standard: possible; <b>PG: no</b></td><td><b>PG: no</b> (serialization error)</td><td>possible</td></tr>
+<tr><td><b>Serializable</b></td><td>no</td><td>no</td><td>no</td><td>no</td><td>no</td></tr>
+</table>
+<p>PostgreSQL's Repeatable Read is snapshot isolation: the whole transaction sees one snapshot taken at its first statement, and if you try to update a row someone else changed since, you get <code>ERROR: could not serialize access due to concurrent update</code>. Serializable adds SSI (Serializable Snapshot Isolation), which detects dangerous read/write patterns and aborts one transaction with SQLSTATE <code>40001</code>. At these levels <b>the application must retry</b>.</p>
+<pre class="mermaid">sequenceDiagram
+  participant T1 as Tx 1
+  participant DB as products.stock
+  participant T2 as Tx 2
+  T1->>DB: SELECT stock (10)
+  T2->>DB: SELECT stock (10)
+  T1->>DB: UPDATE stock = 9, COMMIT
+  T2->>DB: UPDATE stock = 9, COMMIT
+  Note over DB: stock is 9 but 2 items were sold (lost update)
+</pre>
+<p>Ways to avoid the lost update, from simplest:</p>
+<ol>
+<li><b>Atomic update</b>: <code>UPDATE products SET stock = stock - 1 WHERE id = 7 AND stock &gt; 0</code>. The row lock serializes the two updates; the second sees the first's result.</li>
+<li><b>Pessimistic lock</b>: <code>SELECT ... FOR UPDATE</code> then update (see <a href="sql-performance.html#locking">locking</a>).</li>
+<li><b>Optimistic lock</b>: a <code>version</code> column, <code>UPDATE ... SET version = version + 1 WHERE id = ? AND version = ?</code>, 0 rows means retry. JPA's <code>@Version</code> does this.</li>
+<li><b>Repeatable Read / Serializable</b> plus a retry loop (Spring Retry or a simple loop on <code>40001</code>).</li>
+</ol>
+<p>In Spring: <code>@Transactional(isolation = Isolation.SERIALIZABLE)</code>. More concurrency answers in <a href="q-nosql-sql.html#q76">Q76</a> and <a href="q-nosql-sql.html#q80">Q80</a>.</p>
+
+<h2 id="interview">Interview questions <span class="lvl l3">Deep dive</span></h2>
+<details class="qa"><summary><span class="qn">Q1</span>Why can't I use a column alias from SELECT in WHERE?</summary><div class="ans"><p>Because WHERE is evaluated before SELECT in the logical order (FROM, WHERE, GROUP BY, HAVING, SELECT, ORDER BY, LIMIT). The alias does not exist yet. Repeat the expression, or compute it in a subquery/CTE/LATERAL and filter outside. ORDER BY can use it because it runs after SELECT.</p></div></details>
+<details class="qa"><summary><span class="qn">Q2</span>WHERE vs HAVING?</summary><div class="ans"><p>WHERE filters rows before grouping and cannot use aggregates; HAVING filters groups after aggregation. Put non-aggregate conditions in WHERE so fewer rows are grouped.</p></div></details>
+<details class="qa"><summary><span class="qn">Q3</span>Why does NOT IN return nothing when the subquery has a NULL?</summary><div class="ans"><p><code>x NOT IN (a, b, NULL)</code> expands to <code>x&lt;&gt;a AND x&lt;&gt;b AND x&lt;&gt;NULL</code>; the last part is UNKNOWN, so the whole thing is never TRUE. Use <code>NOT EXISTS</code>, which is NULL-safe and plans as an anti-join.</p></div></details>
+<details class="qa"><summary><span class="qn">Q4</span>count(*) vs count(col) vs count(DISTINCT col)?</summary><div class="ans"><p>Rows; non-NULL values of col; distinct non-NULL values. After a LEFT JOIN, <code>count(o.id)</code> gives 0 for customers without orders while <code>count(*)</code> gives 1.</p></div></details>
+<details class="qa"><summary><span class="qn">Q5</span>ROW_NUMBER vs RANK vs DENSE_RANK?</summary><div class="ans"><p>For totals 99, 40, 40, 15: row_number 1,2,3,4 (ties broken arbitrarily, add a tiebreaker to ORDER BY); rank 1,2,2,4; dense_rank 1,2,2,3.</p></div></details>
+<details class="qa"><summary><span class="qn">Q6</span>How do you get the latest order per customer?</summary><div class="ans"><p><code>row_number() OVER (PARTITION BY customer_id ORDER BY created_at DESC)</code> and keep <code>rn = 1</code>; in PostgreSQL also <code>DISTINCT ON (customer_id)</code> or a <code>LATERAL ... LIMIT 1</code> join, which is fastest with an index on <code>(customer_id, created_at DESC)</code>.</p></div></details>
+<details class="qa"><summary><span class="qn">Q7</span>UNION vs UNION ALL?</summary><div class="ans"><p>UNION removes duplicates (extra sort/hash step); UNION ALL just appends. Default to UNION ALL unless you need deduplication.</p></div></details>
+<details class="qa"><summary><span class="qn">Q8</span>How do you model a many-to-many relationship?</summary><div class="ans"><p>A join table with an FK to each side and a composite primary key (or a surrogate PK plus a UNIQUE on the pair). It can carry attributes of the relationship itself (quantity, role, since).</p></div></details>
+<details class="qa"><summary><span class="qn">Q9</span>Surrogate or natural primary key? UUID or bigint?</summary><div class="ans"><p>Usually a surrogate PK plus a UNIQUE constraint on the natural key. bigint identity is smallest and insert-friendly; UUID v7 if ids are generated outside the database or must not be guessable/counted; avoid random UUID v4 as PK on large write-heavy tables because random inserts scatter across the B-tree.</p></div></details>
+<details class="qa"><summary><span class="qn">Q10</span>Explain 3NF in one sentence, and give a valid reason to break it.</summary><div class="ans"><p>Every non-key column depends on the key, the whole key, and nothing but the key. Breaking it is fine for historical snapshots (price at purchase) and measured read-performance needs (a cached order total), as long as one place is responsible for keeping copies in sync.</p></div></details>
+<details class="qa"><summary><span class="qn">Q11</span>Which anomalies does Read Committed allow, and how do you prevent a lost update?</summary><div class="ans"><p>Non-repeatable reads, phantoms, lost updates, write skew. Prevent lost updates with an atomic <code>UPDATE ... SET x = x - 1</code>, <code>SELECT FOR UPDATE</code>, optimistic locking with a version column, or a higher isolation level with retries.</p></div></details>
+<details class="qa"><summary><span class="qn">Q12</span>What is write skew and which level prevents it?</summary><div class="ans"><p>Two transactions read the same set, each updates a different row, and the combination breaks an invariant. Snapshot isolation (PostgreSQL Repeatable Read) does not catch it because no row was written twice. Only Serializable (or explicit locks on the rows read, e.g. <code>FOR UPDATE</code>, or a constraint) prevents it.</p></div></details>
+<details class="qa"><summary><span class="qn">Q13</span>ON CONFLICT vs MERGE?</summary><div class="ans"><p>ON CONFLICT is PostgreSQL's concurrency-safe upsert keyed on a unique index. MERGE is the SQL-standard multi-branch statement (insert/update/delete) for syncing from a source; in PostgreSQL it does not guarantee safety against concurrent inserts of the same key, so use ON CONFLICT for single-row upserts.</p></div></details>
+
+<h2 id="sources">Sources and further reading</h2>
+<ul class="sources">
+<li><a href="https://www.postgresql.org/docs/current/queries.html">PostgreSQL docs: Queries (SELECT, joins, CTEs, set operations)</a></li>
+<li><a href="https://www.postgresql.org/docs/current/queries-with.html">PostgreSQL docs: WITH queries (recursive, MATERIALIZED, CYCLE)</a></li>
+<li><a href="https://www.postgresql.org/docs/current/tutorial-window.html">PostgreSQL docs: Window functions tutorial</a></li>
+<li><a href="https://www.postgresql.org/docs/current/sql-insert.html">PostgreSQL docs: INSERT and ON CONFLICT</a>, <a href="https://www.postgresql.org/docs/current/sql-merge.html">MERGE</a></li>
+<li><a href="https://www.postgresql.org/docs/current/ddl-constraints.html">PostgreSQL docs: Constraints</a></li>
+<li><a href="https://www.postgresql.org/docs/current/transaction-iso.html">PostgreSQL docs: Transaction isolation</a></li>
+<li><a href="https://www.postgresql.org/docs/release/18.0/">PostgreSQL 18 release notes (uuidv7, RETURNING old/new, WITHOUT OVERLAPS)</a></li>
+<li><a href="https://www.rfc-editor.org/rfc/rfc9562">RFC 9562: UUIDs (including version 7)</a></li>
+<li><a href="https://use-the-index-luke.com/">Use The Index, Luke (Markus Winand)</a></li>
+<li><a href="https://www.baeldung.com/sql/join-types">Baeldung: Guide to join types in SQL</a>, <a href="https://www.baeldung.com/sql/join-where-clause-vs-on">WHERE vs ON in joins</a>, <a href="https://www.baeldung.com/sql/join-vs-subquery">Joins vs subqueries</a></li>
+</ul>
+</main>
+</body>
+</html>

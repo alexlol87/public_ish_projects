@@ -1,0 +1,800 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Redis in depth</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"></script>
+<script src="assets/site.js"></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs></svg>
+<main>
+<h1>Redis in depth</h1>
+<p class="lead">What Redis is, why it is fast, every data type with <code>redis-cli</code> examples, expiry, eviction, persistence, replication, Sentinel and Cluster, the classic patterns (cache, rate limiter, lock, leaderboard, queue), and how to use it from Spring Boot. General caching strategy (cache-aside vs write-through, invalidation, stampedes) lives in <a href="caching.html">caching.html</a>; this page is about Redis itself.</p>
+<div class="tldr"><b>In 30 seconds</b><ul>
+<li>Redis is an <b>in-memory key-value server</b> whose values are real data structures: strings, lists, hashes, sets, sorted sets, streams, JSON, vectors and more.</li>
+<li>It is fast because data lives in RAM and <b>one thread executes all commands</b> in an event loop: no locks, every single command is atomic. Since Redis 8, extra I/O threads can do the network reading and writing.</li>
+<li>Keys can <b>expire</b> (TTL). When memory is full, an <b>eviction policy</b> (e.g. <code>allkeys-lru</code>) decides what to drop. <b>RDB</b> snapshots and the <b>AOF</b> log make data survive restarts.</li>
+<li>Scale reads with <b>replicas</b>, get automatic failover with <b>Sentinel</b>, and shard data over many nodes with <b>Redis Cluster</b> (16384 hash slots).</li>
+<li>From Spring Boot: <code>spring-boot-starter-data-redis</code> gives you Lettuce, <code>StringRedisTemplate</code>/<code>RedisTemplate</code>, and <code>@Cacheable</code> support. Pick serializers on purpose.</li>
+<li>License: Redis 7.4 moved to RSAL/SSPL (not open source), the community forked <b>Valkey</b>, and Redis 8 added <b>AGPLv3</b> as an option.</li>
+</ul></div>
+
+<!-- ============================================================ -->
+<h2 id="what">What Redis is <span class="lvl l1">Basics</span></h2>
+<p>Think of Redis as a <b>giant <code>ConcurrentHashMap</code> that lives in its own process</b>, is shared by all your app instances over the network, and whose values are not just blobs but lists, sets, counters and queues you can manipulate with one command.</p>
+<p>Redis (REmote DIctionary Server) was created by Salvatore Sanfilippo ("antirez") in 2009. Clients talk to it over TCP (Transmission Control Protocol, default port 6379) using a simple protocol called <b>RESP</b> (REdis Serialization Protocol; RESP3 since Redis 6). Typical uses: <b>cache</b>, <b>session store</b>, <b>counters and rate limiters</b>, <b>leaderboards</b>, <b>queues and lightweight messaging</b>, <b>locks and idempotency keys</b>, and with persistence on, a primary store for some data. Each is shown in <a href="#patterns">patterns</a>.</p>
+<p>Try it locally:</p>
+<pre><code class="language-bash">docker run -d --name redis -p 6379:6379 redis:8
+docker exec -it redis redis-cli
+127.0.0.1:6379&gt; PING
+PONG
+127.0.0.1:6379&gt; SET greeting "hello"
+OK
+127.0.0.1:6379&gt; GET greeting
+"hello"</code></pre>
+
+<!-- ============================================================ -->
+<h2 id="fast">Why Redis is fast <span class="lvl l1">Basics</span></h2>
+<p>A single chef who never has to share a knife with anyone works very fast: no waiting, no coordination. Redis is that chef. One thread runs every command, one after another, against data in memory.</p>
+<ul>
+<li><b>In memory</b>: a RAM access is around 100 ns; an SSD (Solid State Drive) read is around 100 µs. Most commands take a few microseconds; the network round trip (often 0.1–1 ms) dominates.</li>
+<li><b>Single-threaded command execution</b>: no locks, no context switches between commands, no race conditions inside Redis. Every command is <b>atomic</b>: <code>INCR</code> from 100 clients at once gives exactly +100.</li>
+<li><b>Event loop with I/O multiplexing</b>: one thread watches thousands of sockets with <code>epoll</code> (Linux) / <code>kqueue</code> (macOS), the same idea as Netty in <a href="webflux.html">webflux.html</a>.</li>
+<li><b>Efficient encodings</b>: small hashes, lists, sets and sorted sets are stored as compact <i>listpacks</i>; small integer sets as <i>intsets</i>. They switch to real hash tables / skip lists when they grow.</li>
+<li><b>I/O threads</b> (optional): since Redis 6 helper threads can read requests and write replies; Redis 8 reworked this (<code>io-threads 8</code>, default 1) so the main thread only executes commands. Redis reports up to roughly 2x throughput on many-core machines.</li>
+</ul>
+<pre class="mermaid">flowchart LR
+  C1[client A] --&gt; IO
+  C2[client B] --&gt; IO
+  C3[client C] --&gt; IO
+  IO["I/O threads (optional): read socket, parse RESP"] --&gt; Q[ready commands]
+  Q --&gt; M["main thread: execute ONE command at a time"]
+  M --&gt; W["I/O threads: write replies"]
+  M -.-&gt; BG["background threads: lazy free, fsync, close files"]
+  M -.-&gt; F["fork child: RDB / AOF rewrite"]</pre>
+<div class="callout warn"><b class="t">The flip side of one thread</b>One slow command blocks <i>everybody</i>. <code>KEYS *</code> on 10 million keys, <code>SMEMBERS</code> on a 2-million member set, or a long Lua script freezes every client for that time. See <a href="#pitfalls">pitfalls</a>.</div>
+<p>Because CPU is rarely the bottleneck, people scale Redis by adding nodes (Cluster) or by running several instances per machine, rather than more threads.</p>
+
+<!-- ============================================================ -->
+<h2 id="types">Data types with examples <span class="lvl l1">Basics</span></h2>
+<p>Every key has exactly one type. Choose the type by the operations you need, not by what the data "is". <code>TYPE key</code> tells you the type; <code>OBJECT ENCODING key</code> shows the internal encoding.</p>
+
+<h3 id="t-string">Strings</h3>
+<p>Binary-safe byte arrays up to 512 MB: text, JSON, serialized objects, integers, floats. The workhorse for caching and counters.</p>
+<pre><code class="language-bash">SET user:42:name "Alex"
+SET product:42 '{"id":42,"price":19.90}' EX 300   # with a 300 s TTL
+SET lock:order:7 "a1b2" NX PX 30000               # only if Not eXists, 30 s
+GET product:42
+INCR page:views            # atomic +1, returns new value
+INCRBY stock:42 -3
+INCRBYFLOAT balance:42 2.5
+MSET a 1 b 2               # many at once
+MGET a b
+GETDEL otp:42              # read once and delete (6.2+)
+SETRANGE / GETRANGE / APPEND / STRLEN</code></pre>
+
+<h3 id="t-list">Lists</h3>
+<p>Linked lists of strings (quicklist of listpacks). Fast push/pop at both ends, slow access by index in the middle. Use for queues, recent-items feeds, capped logs.</p>
+<pre><code class="language-bash">LPUSH feed:42 "post:9" "post:8"   # push left
+LTRIM feed:42 0 99                 # keep newest 100
+LRANGE feed:42 0 9                 # first 10
+RPUSH jobs '{"id":1}'              # producer
+BLPOP jobs 5                       # consumer: block up to 5 s
+LMOVE jobs jobs:processing LEFT RIGHT   # reliable-queue move (6.2+)</code></pre>
+
+<h3 id="t-hash">Hashes</h3>
+<p>A small map of field → value under one key. Ideal for objects you read or update field by field (user profile, session, cart). Since Redis 7.4 individual fields can expire.</p>
+<pre><code class="language-bash">HSET user:42 name "Alex" email "a@x.io" visits 0
+HGET user:42 email
+HINCRBY user:42 visits 1
+HGETALL user:42                # fine for small hashes only
+HEXPIRE session:9f2c 600 FIELDS 1 csrf    # per-field TTL (7.4+)
+HGETEX user:42 EX 60 FIELDS 1 name        # get and set field TTL (8.0+)</code></pre>
+
+<h3 id="t-set">Sets</h3>
+<p>Unordered unique strings. Membership tests, tags, "who liked this", and set algebra.</p>
+<pre><code class="language-bash">SADD post:9:likes u1 u2 u3
+SISMEMBER post:9:likes u2      # 1
+SCARD post:9:likes             # 3
+SINTER tags:java tags:spring   # posts tagged both
+SRANDMEMBER raffle 3
+SPOP raffle                    # remove a random member</code></pre>
+
+<h3 id="t-zset">Sorted sets (ZSET)</h3>
+<p>Unique members, each with a floating-point <b>score</b>, kept sorted. Implemented with a skip list plus a hash table, so rank queries are O(log N). Leaderboards, priority queues, time-indexed data (score = timestamp), sliding-window rate limiters.</p>
+<pre><code class="language-bash">ZADD leaderboard 1500 alice 1320 bob 1710 carol
+ZINCRBY leaderboard 50 bob
+ZRANGE leaderboard 0 2 REV WITHSCORES    # top 3 (REV since 6.2)
+ZRANK leaderboard bob                     # 0-based rank, ascending
+ZREVRANK leaderboard bob
+ZRANGE events 1732000000 1732003600 BYSCORE   # time range
+ZREMRANGEBYSCORE events -inf 1731990000       # trim old entries
+ZPOPMIN tasks                                 # lowest score first</code></pre>
+
+<h3 id="t-stream">Streams</h3>
+<p>An append-only log of entries (each a small map) with auto-generated IDs like <code>1732791000123-0</code> (milliseconds-sequence). Supports consumer groups with acknowledgements, like a mini Kafka. Details in <a href="#streams">pub/sub vs streams</a>.</p>
+<pre><code class="language-bash">XADD orders * orderId 7 total 49.90      # * = auto ID
+XADD orders MAXLEN ~ 100000 * orderId 8 total 10   # capped (approx)
+XRANGE orders - + COUNT 10
+XLEN orders</code></pre>
+
+<h3 id="t-bitmap">Bitmaps and bitfields</h3>
+<p>Not a separate type: bit operations on a string. 1 bit per user id, so 100 million users fit in about 12 MB. Daily active users, feature flags per user.</p>
+<pre><code class="language-bash">SETBIT dau:2026-11-28 42 1     # user 42 was active
+GETBIT dau:2026-11-28 42
+BITCOUNT dau:2026-11-28        # active users today
+BITOP AND both dau:2026-11-27 dau:2026-11-28   # active on both days</code></pre>
+
+<h3 id="t-hll">HyperLogLog</h3>
+<p>A probabilistic counter of <b>distinct</b> items using at most 12 KB per key with about 0.81% standard error. "How many unique visitors" without storing them.</p>
+<pre><code class="language-bash">PFADD visitors:2026-11-28 ip1 ip2 ip3 ip2
+PFCOUNT visitors:2026-11-28        # ~3
+PFMERGE visitors:week visitors:2026-11-27 visitors:2026-11-28</code></pre>
+
+<h3 id="t-geo">Geospatial</h3>
+<p>Longitude/latitude stored inside a sorted set (score = geohash). "Stores within 5 km."</p>
+<pre><code class="language-bash">GEOADD stores 13.405 52.52 berlin 11.576 48.137 munich
+GEODIST stores berlin munich km
+GEOSEARCH stores FROMLONLAT 13.4 52.5 BYRADIUS 50 km ASC WITHDIST</code></pre>
+
+<h3 id="t-json">JSON</h3>
+<p>Native JSON documents with JSONPath access and atomic partial updates. It was the RedisJSON module (Redis Stack); since <b>Redis 8</b> it ships in Redis Open Source, together with the <b>Redis Query Engine</b> (secondary indexes, full-text and vector search via <code>FT.CREATE</code>/<code>FT.SEARCH</code>), time series, and probabilistic types (Bloom, Cuckoo, Count-min sketch, Top-k, t-digest).</p>
+<pre><code class="language-bash">JSON.SET product:42 $ '{"name":"Mug","price":9.5,"tags":["kitchen"]}'
+JSON.GET product:42 $.price
+JSON.NUMINCRBY product:42 $.price 0.5
+JSON.ARRAPPEND product:42 $.tags '"gift"'</code></pre>
+
+<h3 id="t-vset">Vector sets (Redis 8, beta)</h3>
+<p>A new type by antirez for similarity search: each element has a vector (embedding), and <code>VSIM</code> returns the nearest neighbours using an HNSW (Hierarchical Navigable Small World) graph. It is marked <b>beta</b> in Redis 8: the API may still change.</p>
+<pre><code class="language-bash">VADD docs VALUES 3 0.1 0.9 0.2 doc:1
+VADD docs VALUES 3 0.2 0.8 0.1 doc:2
+VSIM docs VALUES 3 0.1 0.85 0.15 COUNT 5 WITHSCORES
+VCARD docs</code></pre>
+
+<table>
+<tr><th>Type</th><th>Think of it as</th><th>Key commands</th><th>Typical use</th></tr>
+<tr><td>String</td><td><code>byte[]</code> / counter</td><td><code>SET</code>, <code>GET</code>, <code>INCR</code></td><td>cache value, counter, lock</td></tr>
+<tr><td>List</td><td><code>Deque&lt;String&gt;</code></td><td><code>LPUSH</code>, <code>BRPOP</code>, <code>LRANGE</code></td><td>simple queue, recent items</td></tr>
+<tr><td>Hash</td><td><code>Map&lt;String,String&gt;</code></td><td><code>HSET</code>, <code>HGET</code>, <code>HINCRBY</code></td><td>object, session, cart</td></tr>
+<tr><td>Set</td><td><code>Set&lt;String&gt;</code></td><td><code>SADD</code>, <code>SISMEMBER</code>, <code>SINTER</code></td><td>tags, likes, uniqueness</td></tr>
+<tr><td>Sorted set</td><td>sorted <code>Map&lt;String,Double&gt;</code></td><td><code>ZADD</code>, <code>ZRANGE</code>, <code>ZRANK</code></td><td>leaderboard, delayed jobs, sliding window</td></tr>
+<tr><td>Stream</td><td>append-only log</td><td><code>XADD</code>, <code>XREADGROUP</code>, <code>XACK</code></td><td>event log, reliable queue</td></tr>
+<tr><td>Bitmap</td><td><code>BitSet</code></td><td><code>SETBIT</code>, <code>BITCOUNT</code></td><td>daily active users, flags</td></tr>
+<tr><td>HyperLogLog</td><td>approximate distinct counter</td><td><code>PFADD</code>, <code>PFCOUNT</code></td><td>unique visitors</td></tr>
+<tr><td>Geo</td><td>sorted set of coordinates</td><td><code>GEOADD</code>, <code>GEOSEARCH</code></td><td>nearby search</td></tr>
+<tr><td>JSON (8.0+ built in)</td><td>document</td><td><code>JSON.SET</code>, <code>JSON.GET</code></td><td>nested objects, partial updates</td></tr>
+<tr><td>Vector set (8.0 beta)</td><td>embeddings with nearest-neighbour search</td><td><code>VADD</code>, <code>VSIM</code></td><td>semantic search, recommendations</td></tr>
+</table>
+
+<!-- ============================================================ -->
+<h2 id="keys">Key design and naming <span class="lvl l1">Basics</span></h2>
+<p>Redis has one flat key space per database (no tables), so your key names <i>are</i> your schema. Use a consistent, readable convention.</p>
+<ul>
+<li><b>Colon-separated namespaces</b>: <code>app:entity:id[:field]</code>, e.g. <code>shop:product:42</code>, <code>shop:cart:user:42</code>, <code>rate:login:ip:1.2.3.4</code>. GUI tools show these as folders.</li>
+<li><b>Short but readable</b>: keys cost memory, but <code>u:42</code> vs <code>user:42</code> rarely matters. Clarity wins.</li>
+<li><b>Version prefix for cache keys</b>: <code>v2:product:42</code>. When the serialized format changes, bump the version and let old keys expire instead of deserializing garbage.</li>
+<li><b>Always put a TTL on cache keys.</b> Keys without TTL live forever and slowly fill memory.</li>
+<li><b>One key per object, not one giant key</b>: a hash per user, not one hash with all users (see <a href="#pitfalls">big keys</a>).</li>
+<li><b>Cluster-aware</b>: keys used together in one multi-key command or transaction need the same <a href="#cluster">hash tag</a>: <code>{user:42}:cart</code>, <code>{user:42}:profile</code>.</li>
+<li><b>Databases 0–15</b> (<code>SELECT 1</code>) exist on a standalone server only; Redis Cluster supports only database 0 (Valkey 9 added numbered databases to cluster mode). Prefer prefixes or separate instances.</li>
+</ul>
+<div class="callout ok"><b class="t">Find keys without blocking</b>Use <code>SCAN 0 MATCH shop:product:* COUNT 1000</code> and loop on the returned cursor until it is 0. Never <code>KEYS</code> in production. <code>redis-cli --scan --pattern 'shop:*'</code> and <code>redis-cli --bigkeys</code> / <code>--memkeys</code> do this for you.</div>
+
+<!-- ============================================================ -->
+<h2 id="expiry">Expiration (TTL) <span class="lvl l1">Basics</span></h2>
+<p>A TTL (Time To Live) is a self-destruct timer on a key. When it reaches zero the key behaves as if it never existed.</p>
+<pre><code class="language-bash">SET token:abc "u42" EX 3600     # seconds (PX = milliseconds)
+EXPIRE cart:42 1800              # set / reset TTL
+EXPIRE cart:42 1800 NX           # only if no TTL yet (7.0+); also XX, GT, LT
+EXPIREAT promo 1767225600        # absolute Unix time
+TTL cart:42                      # seconds left; -1 = no TTL, -2 = key missing
+PERSIST cart:42                  # remove TTL
+SET cart:42 "..." KEEPTTL        # overwrite but keep TTL (6.0+)</code></pre>
+<div class="callout warn"><b class="t">SET removes the TTL</b>A plain <code>SET</code> on an existing key clears its TTL. <code>INCR</code>, <code>HSET</code>, <code>LPUSH</code> etc. keep it. Use <code>SET … EX</code> or <code>KEEPTTL</code> when you overwrite cache entries.</div>
+<h3>How expired keys actually get deleted</h3>
+<p>Redis does not run a timer per key. It combines two strategies:</p>
+<ul>
+<li><b>Lazy (passive) expiry</b>: when a client touches a key, Redis checks its expiry time first and deletes it if it has passed.</li>
+<li><b>Active expiry</b>: a background cycle (driven by <code>hz</code>, default 10 times per second) samples keys from the set of keys with a TTL and deletes expired ones; if many in the sample were expired it repeats, within a CPU time budget. So memory from keys nobody touches is reclaimed too, just not instantly.</li>
+</ul>
+<p>Replicas do not expire keys on their own; the primary sends a <code>DEL</code> to replicas and the AOF when it expires a key, so all copies stay consistent (a replica still hides logically expired keys from reads).</p>
+<div class="callout"><b class="t">Add jitter</b>If you cache 100 000 products at startup with <code>EX 3600</code>, they all expire in the same second and hammer the database. Use <code>3600 + random(0..300)</code>. More on stampedes in <a href="caching.html">caching.html</a>.</div>
+
+<!-- ============================================================ -->
+<h2 id="eviction">Memory limits and eviction policies <span class="lvl l2">How it works</span></h2>
+<p>Eviction is what happens when the fridge is full: something must go. <code>maxmemory</code> sets the size of the fridge; <code>maxmemory-policy</code> says what to throw out.</p>
+<pre><code class="language-bash">CONFIG SET maxmemory 2gb
+CONFIG SET maxmemory-policy allkeys-lru
+INFO memory      # used_memory_human, mem_fragmentation_ratio, evicted_keys (in INFO stats)</code></pre>
+<table>
+<tr><th>Policy</th><th>Candidates</th><th>Drops</th><th>Use when</th></tr>
+<tr><td><code>noeviction</code> (default)</td><td>none</td><td>nothing: writes fail with OOM (Out Of Memory) error</td><td>Redis is a database / queue; losing data is worse than failing</td></tr>
+<tr><td><code>allkeys-lru</code></td><td>all keys</td><td>Least Recently Used</td><td>pure cache, the safe default for caches</td></tr>
+<tr><td><code>allkeys-lfu</code></td><td>all keys</td><td>Least Frequently Used (4.0+)</td><td>cache with a stable "popular set"</td></tr>
+<tr><td><code>allkeys-random</code></td><td>all keys</td><td>random</td><td>uniform access</td></tr>
+<tr><td><code>volatile-lru</code> / <code>volatile-lfu</code> / <code>volatile-random</code></td><td>keys with a TTL only</td><td>as above</td><td>mixed instance: cache keys have TTL, permanent keys don't</td></tr>
+<tr><td><code>volatile-ttl</code></td><td>keys with a TTL</td><td>shortest remaining TTL</td><td>you encode priority in TTLs</td></tr>
+<tr><td><code>allkeys-lrm</code> / <code>volatile-lrm</code></td><td>all / TTL keys</td><td>Least Recently <i>Modified</i> (Redis 8.6+): reads don't refresh</td><td>keep frequently written data, drop data only read</td></tr>
+</table>
+<p>The LRU and LFU are <b>approximate</b>: Redis samples <code>maxmemory-samples</code> (default 5) keys and evicts the best candidate from a small pool, instead of keeping an exact linked list. LFU uses a logarithmic 8-bit counter that decays over time (<code>lfu-log-factor</code>, <code>lfu-decay-time</code>).</p>
+<div class="callout warn"><b class="t">volatile-* with no TTL keys = noeviction</b>If you choose a <code>volatile-*</code> policy but your keys have no TTL, nothing is evictable and writes start failing. Also: leave headroom for replication buffers and fork copy-on-write; set <code>maxmemory</code> to roughly 60–75% of the machine's RAM if persistence is on.</div>
+
+<!-- ============================================================ -->
+<h2 id="persistence">Persistence: RDB, AOF, hybrid <span class="lvl l2">How it works</span></h2>
+<p>RAM is lost on restart. Redis offers two ways to put data on disk: a <b>photo</b> of everything every few minutes (RDB), or a <b>diary</b> of every write (AOF). You can use both.</p>
+<figure>
+<svg viewBox="0 0 760 230" role="img" aria-label="RDB fork snapshot versus AOF append of every write">
+  <text x="10" y="22" font-weight="700">RDB (Redis Database file): point-in-time snapshot</text>
+  <rect class="box" x="10" y="34" width="170" height="60" rx="8"/><text x="95" y="60" text-anchor="middle">main process</text><text x="95" y="80" text-anchor="middle" font-size="12">keeps serving</text>
+  <path class="line" d="M180,64 L260,64" marker-end="url(#ah)"/><text x="220" y="56" text-anchor="middle" font-size="12">fork()</text>
+  <rect class="box2" x="265" y="34" width="190" height="60" rx="8"/><text x="360" y="60" text-anchor="middle">child process</text><text x="360" y="80" text-anchor="middle" font-size="12">copy-on-write memory view</text>
+  <path class="line" d="M455,64 L545,64" marker-end="url(#ah)"/>
+  <rect class="box3" x="550" y="34" width="200" height="60" rx="8"/><text x="650" y="60" text-anchor="middle">dump.rdb</text><text x="650" y="80" text-anchor="middle" font-size="12">compact binary</text>
+  <text x="10" y="132" font-weight="700">AOF (Append-Only File): log of every write command</text>
+  <rect class="box" x="10" y="144" width="170" height="60" rx="8"/><text x="95" y="170" text-anchor="middle">SET / INCR / DEL</text><text x="95" y="190" text-anchor="middle" font-size="12">executed</text>
+  <path class="line" d="M180,174 L260,174" marker-end="url(#ah)"/><text x="220" y="166" text-anchor="middle" font-size="12">append</text>
+  <rect class="box2" x="265" y="144" width="190" height="60" rx="8"/><text x="360" y="170" text-anchor="middle">OS page cache</text><text x="360" y="190" text-anchor="middle" font-size="12">fsync: always / everysec / no</text>
+  <path class="line" d="M455,174 L545,174" marker-end="url(#ah)"/>
+  <rect class="box3" x="550" y="144" width="200" height="60" rx="8"/><text x="650" y="168" text-anchor="middle">appendonlydir/</text><text x="650" y="188" text-anchor="middle" font-size="12">base (RDB) + incr AOFs</text>
+</svg>
+<figcaption>RDB forks a child that writes a snapshot while the parent keeps serving. AOF appends each write; periodically it is rewritten (compacted) in the background.</figcaption>
+</figure>
+<pre><code class="language-bash"># redis.conf
+save 3600 1 300 100 60 10000   # snapshot if 1 change in 1h, 100 in 5min, 10000 in 1min
+appendonly yes
+appendfsync everysec           # default: lose at most ~1 s of writes
+aof-use-rdb-preamble yes       # hybrid: rewrite produces an RDB base + AOF tail (default yes)</code></pre>
+<table>
+<tr><th></th><th>RDB</th><th>AOF (everysec)</th><th>Hybrid (RDB base + AOF)</th></tr>
+<tr><td>Data loss on crash</td><td>everything since last snapshot (minutes)</td><td>~1 second</td><td>~1 second</td></tr>
+<tr><td>Restart speed</td><td>fast (load binary)</td><td>slower (replay commands)</td><td>fast base + short replay</td></tr>
+<tr><td>File size</td><td>small</td><td>large until rewrite</td><td>medium</td></tr>
+<tr><td>Cost</td><td>fork + copy-on-write spikes</td><td>disk write per second; rewrite forks</td><td>both, mildly</td></tr>
+<tr><td>Good for</td><td>backups, caches, fast replica sync</td><td>durability</td><td>the recommended default when you need durability</td></tr>
+</table>
+<ul>
+<li>Since Redis 7.0 the AOF is a <b>multi-part</b> directory (<code>appendonlydir/</code>) with a base file, incremental files and a manifest.</li>
+<li><code>appendfsync always</code> fsyncs every write: safest and much slower. <code>no</code> leaves flushing to the OS (~30 s on Linux).</li>
+<li>A pure cache can run with persistence off (<code>save ""</code>, <code>appendonly no</code>); a cold start then just means cache misses.</li>
+<li>Fork on a 20 GB instance can pause the main thread for tens to hundreds of milliseconds (page table copy) and copy-on-write can double memory under heavy writes. Disable Linux Transparent Huge Pages (THP).</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="atomic">Transactions, Lua scripts and functions <span class="lvl l2">How it works</span></h2>
+<p>Single commands are atomic. When you need <i>several</i> commands to act as one, you have three tools: queue them (<code>MULTI/EXEC</code>), queue them only if nothing changed (<code>WATCH</code>), or run a small program inside Redis (Lua).</p>
+<h3>MULTI / EXEC</h3>
+<pre><code class="language-bash">MULTI
+DECRBY stock:42 1
+RPUSH orders:pending 7
+EXEC          # both run back-to-back, no other client in between</code></pre>
+<ul>
+<li>Commands are <b>queued</b> and executed together on <code>EXEC</code>: isolated (nothing interleaves) but <b>no rollback</b>. If <code>DECRBY</code> hits a wrong-type key, it errors and the next command still runs.</li>
+<li>You cannot use a value read inside the transaction to decide what to do next: replies only arrive at <code>EXEC</code>.</li>
+</ul>
+<h3>WATCH: optimistic locking</h3>
+<p>Like JPA <code>@Version</code>: watch keys, read them, then <code>EXEC</code> fails (returns nil) if anyone modified a watched key in the meantime. Retry in a loop.</p>
+<pre><code class="language-bash">WATCH balance:42
+GET balance:42            # client reads 100, computes 100 - 30 in app code
+MULTI
+SET balance:42 70
+EXEC                      # nil if balance:42 changed since WATCH -&gt; retry</code></pre>
+<h3>Lua scripts (EVAL)</h3>
+<p>A Lua script runs atomically on the server: it can read, branch and write in one step, with no round trips. This is usually the cleanest answer to "check-then-act".</p>
+<pre><code class="language-bash"># release a lock only if we still own it
+EVAL "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end" 1 lock:order:7 a1b2
+SCRIPT LOAD "..."      # returns SHA1, then EVALSHA sha 1 key arg</code></pre>
+<h3>Functions (Redis 7.0+)</h3>
+<p>Functions are named Lua libraries stored <b>in</b> Redis (persisted to RDB/AOF and replicated), so every client calls them by name instead of each shipping its own script.</p>
+<pre><code class="language-bash">FUNCTION LOAD "#!lua name=shop
+redis.register_function('reserve', function(keys, args)
+  local left = tonumber(redis.call('GET', keys[1]) or '0')
+  if left &lt; tonumber(args[1]) then return 0 end
+  redis.call('DECRBY', keys[1], args[1])
+  return 1
+end)"
+FCALL reserve 1 stock:42 2</code></pre>
+<table>
+<tr><th></th><th>MULTI/EXEC</th><th>WATCH + MULTI</th><th>Lua EVAL</th><th>Functions</th></tr>
+<tr><td>Conditional logic</td><td>no</td><td>in client, with retry</td><td>yes, server-side</td><td>yes, server-side</td></tr>
+<tr><td>Round trips</td><td>1 (pipelined)</td><td>2+ and retries</td><td>1</td><td>1</td></tr>
+<tr><td>Rollback</td><td>no</td><td>no (aborts before exec)</td><td>no (writes before an error stay)</td><td>no</td></tr>
+<tr><td>Where code lives</td><td>client</td><td>client</td><td>client (cached by SHA)</td><td>server, managed</td></tr>
+</table>
+<div class="callout warn"><b class="t">Scripts block the server</b>A script is one long command: keep it short and O(small). Declare all keys in <code>KEYS[]</code> (needed for Cluster routing). <code>busy-reply-threshold</code> (formerly <code>lua-time-limit</code>, 5 s) only makes Redis start answering BUSY; it does not stop the script.</div>
+
+<!-- ============================================================ -->
+<h2 id="pipelining">Pipelining <span class="lvl l2">How it works</span></h2>
+<p>Instead of mailing one letter and waiting for each reply, you put 100 letters in one envelope. Pipelining sends many commands without waiting, then reads all replies.</p>
+<pre class="mermaid">sequenceDiagram
+  participant A as App
+  participant R as Redis
+  Note over A,R: without pipelining, 3 round trips
+  A-&gt;&gt;R: GET a
+  R--&gt;&gt;A: 1
+  A-&gt;&gt;R: GET b
+  R--&gt;&gt;A: 2
+  A-&gt;&gt;R: GET c
+  R--&gt;&gt;A: 3
+  Note over A,R: with pipelining, 1 round trip
+  A-&gt;&gt;R: GET a, GET b, GET c
+  R--&gt;&gt;A: 1, 2, 3</pre>
+<ul>
+<li>With a 0.5 ms round trip, 10 000 sequential <code>SET</code>s take ~5 s; pipelined in batches of 1000 they take a few tens of ms.</li>
+<li>Pipelining is <b>not atomic</b>: other clients' commands may interleave. Combine with <code>MULTI/EXEC</code> if you need that.</li>
+<li>Lettuce is asynchronous and pipelines naturally when many threads share one connection; for explicit batches use <code>executePipelined</code> in Spring (shown <a href="#spring">below</a>).</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="streams">Pub/Sub vs Streams with consumer groups <span class="lvl l2">How it works</span></h2>
+<p><b>Pub/Sub</b> is a radio broadcast: whoever is tuned in right now hears it; nobody else ever will. <b>Streams</b> are a recorded log: messages stay, consumers read at their own pace and confirm what they processed.</p>
+<div class="grid2">
+<div class="card"><h4>Pub/Sub</h4>
+<pre><code class="language-bash">SUBSCRIBE news            # client 1 (blocks)
+PSUBSCRIBE orders.*       # pattern
+PUBLISH news "hello"      # returns #receivers
+SSUBSCRIBE / SPUBLISH     # sharded (7.0+, Cluster)</code></pre>
+<ul><li>Fire-and-forget, at-most-once.</li><li>No storage: offline subscribers miss messages.</li><li>Good for: cache invalidation broadcasts, live notifications, WebSocket fan-out.</li></ul></div>
+<div class="card"><h4>Streams</h4>
+<pre><code class="language-bash">XADD orders * id 7
+XGROUP CREATE orders billing $ MKSTREAM
+XREADGROUP GROUP billing c1 COUNT 10 BLOCK 5000 STREAMS orders &gt;
+XACK orders billing 1732791000123-0</code></pre>
+<ul><li>Persistent, replayable, at-least-once with acks.</li><li>Consumer groups split work; pending list tracks unacked.</li><li>Good for: job queues, event logs, small event sourcing.</li></ul></div>
+</div>
+<pre class="mermaid">flowchart LR
+  P1[producer] --&gt;|XADD| S[("stream orders")]
+  P2[producer] --&gt;|XADD| S
+  S --&gt;|"XREADGROUP (new: &gt;)"| G1
+  subgraph G1[group billing]
+    C1[consumer c1]
+    C2[consumer c2]
+  end
+  S --&gt;|own cursor| G2
+  subgraph G2[group analytics]
+    C3[consumer c3]
+  end
+  C1 -.-&gt;|XACK| S
+  C2 -.-&gt;|XACK| S</pre>
+<ul>
+<li>Each <b>group</b> gets every message; inside a group each message goes to <b>one</b> consumer (like Kafka consumer groups or competing consumers in RabbitMQ).</li>
+<li>Delivered but unacknowledged messages sit in the group's PEL (Pending Entries List). <code>XPENDING</code> shows them; <code>XAUTOCLAIM orders billing c2 60000 0</code> (6.2+) hands messages idle for over 60 s to another consumer after a crash.</li>
+<li>Trim with <code>MAXLEN ~</code> or <code>MINID</code>, otherwise the stream grows forever.</li>
+<li>Streams are not Kafka: data is bounded by RAM, a stream is one key (so on one shard), and there is no partitioning across nodes. For large durable event pipelines see <a href="kafka.html">kafka.html</a> and <a href="arch-messaging.html">arch-messaging.html</a>.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="replication">Replication <span class="lvl l2">How it works</span></h2>
+<p>A replica is a live copy that follows the primary. It gives you read scaling and a warm spare, but replication is <b>asynchronous</b>: an acknowledged write can be lost if the primary dies before sending it.</p>
+<pre class="mermaid">sequenceDiagram
+  participant Rep as Replica
+  participant Pri as Primary
+  Rep-&gt;&gt;Pri: PSYNC replid offset
+  alt replica is far behind or new
+    Pri-&gt;&gt;Pri: fork, create RDB snapshot
+    Pri--&gt;&gt;Rep: FULLRESYNC + RDB file
+  else offset still in backlog
+    Pri--&gt;&gt;Rep: CONTINUE (partial resync)
+  end
+  loop every write
+    Pri--&gt;&gt;Rep: command stream
+  end
+  Rep-&gt;&gt;Pri: REPLCONF ACK offset (every second)</pre>
+<pre><code class="language-bash"># on the replica
+REPLICAOF 10.0.0.5 6379
+INFO replication          # role, connected_slaves, master_repl_offset, lag
+WAIT 1 100                # block until 1 replica acked, max 100 ms</code></pre>
+<ul>
+<li>Replicas are read-only by default (<code>replica-read-only yes</code>). Reads from replicas may be slightly stale.</li>
+<li><code>repl-backlog-size</code> (default 1 MB) is the buffer that allows partial resync after a short disconnect. Make it bigger for busy primaries, or every network blip triggers a full sync.</li>
+<li><code>WAIT</code> reduces but does not eliminate loss: it is not a consensus protocol. <code>min-replicas-to-write 1</code> makes the primary refuse writes when no replica is in sync.</li>
+<li>Never run a primary with persistence off <i>and</i> auto-restart: it comes back empty and replicas happily sync the empty dataset.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="sentinel">Sentinel: automatic failover <span class="lvl l2">How it works</span></h2>
+<p>Sentinel is a set of watchdog processes. They ping the primary; if a majority agrees it is dead, they promote a replica and tell clients where the new primary is.</p>
+<pre class="mermaid">flowchart TB
+  S1[Sentinel 1] -.-&gt;|ping| P[(Primary)]
+  S2[Sentinel 2] -.-&gt;|ping| P
+  S3[Sentinel 3] -.-&gt;|ping| P
+  P --&gt;|replication| R1[(Replica 1)]
+  P --&gt;|replication| R2[(Replica 2)]
+  App[Spring app] --&gt;|"1. who is primary of mymaster?"| S1
+  App --&gt;|"2. connect"| P</pre>
+<ol>
+<li>One Sentinel stops getting replies within <code>down-after-milliseconds</code>: it marks the primary <b>SDOWN</b> (subjectively down).</li>
+<li>When <code>quorum</code> Sentinels agree it becomes <b>ODOWN</b> (objectively down).</li>
+<li>Sentinels elect a leader (needs a majority of all Sentinels), which picks the best replica (priority, replication offset), sends it <code>REPLICAOF NO ONE</code>, and reconfigures the others.</li>
+<li>Clients that connect through Sentinel get the new address (Lettuce and Jedis both support it).</li>
+</ol>
+<pre><code class="language-yaml">spring:
+  data:
+    redis:
+      sentinel:
+        master: mymaster
+        nodes: 10.0.0.1:26379,10.0.0.2:26379,10.0.0.3:26379
+      password: ${REDIS_PASSWORD}</code></pre>
+<div class="callout"><b class="t">Use at least three Sentinels</b>on independent machines or zones, so a majority survives one failure. Sentinel gives high availability, not more capacity: all data still fits on one primary.</div>
+
+<!-- ============================================================ -->
+<h2 id="cluster">Redis Cluster: sharding with hash slots <span class="lvl l3">Deep dive</span></h2>
+<p>When data or write load outgrows one machine, Redis Cluster splits the key space into <b>16384 hash slots</b> and gives each primary a range of slots, like dividing a phone book by letter among several people.</p>
+<p><code>slot = CRC16(key) mod 16384</code>. CRC16 is a 16-bit Cyclic Redundancy Check, a cheap hash. Every node knows the full slot map and gossips with the others over a cluster bus (port + 10000).</p>
+<figure>
+<svg viewBox="0 0 760 250" role="img" aria-label="16384 hash slots split across three primaries each with a replica">
+  <text x="10" y="22" font-weight="700">Key → CRC16 → slot → node</text>
+  <rect class="box3" x="10" y="36" width="740" height="34" rx="6"/>
+  <rect class="box" x="10" y="36" width="246" height="34" rx="6"/><text x="133" y="58" text-anchor="middle" font-size="13">slots 0 – 5460</text>
+  <rect class="box2" x="256" y="36" width="247" height="34" rx="6"/><text x="380" y="58" text-anchor="middle" font-size="13">slots 5461 – 10922</text>
+  <rect class="box4" x="503" y="36" width="247" height="34" rx="6"/><text x="626" y="58" text-anchor="middle" font-size="13">slots 10923 – 16383</text>
+  <path class="line" d="M133,70 L133,104" marker-end="url(#ah)"/><path class="line" d="M380,70 L380,104" marker-end="url(#ah)"/><path class="line" d="M626,70 L626,104" marker-end="url(#ah)"/>
+  <rect class="box" x="48" y="108" width="170" height="50" rx="8"/><text x="133" y="138" text-anchor="middle">Primary A</text>
+  <rect class="box2" x="295" y="108" width="170" height="50" rx="8"/><text x="380" y="138" text-anchor="middle">Primary B</text>
+  <rect class="box4" x="541" y="108" width="170" height="50" rx="8"/><text x="626" y="138" text-anchor="middle">Primary C</text>
+  <path class="dash" d="M133,158 L133,186" marker-end="url(#ah)"/><path class="dash" d="M380,158 L380,186" marker-end="url(#ah)"/><path class="dash" d="M626,158 L626,186" marker-end="url(#ah)"/>
+  <rect class="box" x="68" y="190" width="130" height="40" rx="8"/><text x="133" y="215" text-anchor="middle" font-size="13">Replica A1</text>
+  <rect class="box2" x="315" y="190" width="130" height="40" rx="8"/><text x="380" y="215" text-anchor="middle" font-size="13">Replica B1</text>
+  <rect class="box4" x="561" y="190" width="130" height="40" rx="8"/><text x="626" y="215" text-anchor="middle" font-size="13">Replica C1</text>
+  <text x="720" y="245" text-anchor="end" font-size="12" class="muted">replicas take over if their primary fails (no Sentinel needed)</text>
+</svg>
+<figcaption>Three primaries own a third of the slots each. Resharding moves slots (and their keys) between nodes while the cluster stays online.</figcaption>
+</figure>
+<h3>MOVED and ASK redirects</h3>
+<pre class="mermaid">sequenceDiagram
+  participant C as Client
+  participant A as Node A
+  participant B as Node B
+  C-&gt;&gt;A: GET user:42
+  A--&gt;&gt;C: -MOVED 8432 10.0.0.2:6379
+  Note over C: update slot map, slot 8432 lives on B
+  C-&gt;&gt;B: GET user:42
+  B--&gt;&gt;C: value
+  Note over A,B: during migration of slot 9000 from A to B
+  C-&gt;&gt;A: GET cart:7
+  A--&gt;&gt;C: -ASK 9000 10.0.0.2:6379 (key already moved)
+  C-&gt;&gt;B: ASKING then GET cart:7
+  B--&gt;&gt;C: value</pre>
+<ul>
+<li><b>MOVED</b>: "this slot lives elsewhere, permanently". The client updates its slot map. Smart clients (Lettuce, Jedis, Redisson) cache the map so most requests go straight to the right node.</li>
+<li><b>ASK</b>: "during a migration this one key is already on the target; ask there once". The client sends <code>ASKING</code> first and does <b>not</b> update its map.</li>
+</ul>
+<h3>Hash tags and multi-key commands</h3>
+<p>Multi-key commands (<code>MGET</code>, <code>SINTER</code>, <code>MULTI</code>, Lua with several keys) only work if all keys are in <b>the same slot</b>, otherwise you get <code>CROSSSLOT</code>. A <b>hash tag</b> makes Redis hash only the part between the first <code>{</code> and <code>}</code>:</p>
+<pre><code class="language-bash">CLUSTER KEYSLOT {user:42}:cart       # same slot as...
+CLUSTER KEYSLOT {user:42}:profile    # ...this one
+MGET {user:42}:cart {user:42}:profile   # works in Cluster
+redis-cli -c                          # -c follows redirects
+CLUSTER SHARDS                        # topology (7.0+; replaces CLUSTER SLOTS)</code></pre>
+<div class="callout warn"><b class="t">Hash tags can create hot shards</b>Put <code>{tenant:big}</code> on every key of a huge tenant and that whole tenant lands on one node. Tag only keys that truly must be used together.</div>
+<ul>
+<li>Consistency: Cluster uses async replication, so a failover can lose recent writes; during a network partition the minority side stops accepting writes after <code>cluster-node-timeout</code>.</li>
+<li>Minimum for production: 3 primaries + 3 replicas.</li>
+<li>Pub/Sub in Cluster broadcasts every message to every node; use sharded pub/sub (<code>SPUBLISH</code>, 7.0+) instead.</li>
+</ul>
+<table>
+<tr><th>Setup</th><th>Scales reads</th><th>Scales writes/data</th><th>Auto failover</th><th>Multi-key ops</th></tr>
+<tr><td>Single node</td><td>no</td><td>no</td><td>no</td><td>all</td></tr>
+<tr><td>Primary + replicas</td><td>yes</td><td>no</td><td>no</td><td>all</td></tr>
+<tr><td>Sentinel</td><td>yes</td><td>no</td><td>yes</td><td>all</td></tr>
+<tr><td>Cluster</td><td>yes</td><td>yes</td><td>yes</td><td>same slot only</td></tr>
+</table>
+
+<!-- ============================================================ -->
+<h2 id="patterns">Common patterns with code <span class="lvl l3">Deep dive</span></h2>
+<p>Most Redis patterns are one or two commands that exploit atomicity. Here are the ones you will meet in almost every backend.</p>
+
+<h3 id="p-cache">Cache (cache-aside)</h3>
+<p>Read from Redis; on miss read the database and store with a TTL. Strategy choices and invalidation are covered in <a href="caching.html">caching.html</a>; with Spring you usually just use <code>@Cacheable</code> (shown <a href="#spring">below</a>).</p>
+<pre><code class="language-bash">GET v1:product:42                       # nil = miss
+SET v1:product:42 '{"id":42,...}' EX 630   # after loading from DB; 600 s + jitter</code></pre>
+
+<h3 id="p-session">Session store</h3>
+<p>Spring Session stores <code>HttpSession</code> data in Redis so any instance can serve any user. Add <code>spring-session-data-redis</code>; Spring Boot auto-configures it.</p>
+<pre><code class="language-yaml">spring:
+  session:
+    timeout: 30m
+    redis:
+      namespace: shop:session     # keys like shop:session:sessions:&lt;id&gt;</code></pre>
+
+<h3 id="p-ratelimit">Rate limiter: fixed window with INCR + EXPIRE</h3>
+<p>"100 requests per minute per user." Count in a key named after the current minute.</p>
+<pre><code class="language-bash">INCR rate:u42:202611281530        # returns 1, 2, 3...
+EXPIRE rate:u42:202611281530 60 NX  # first request sets the TTL (7.0+ NX)
+# if the INCR result &gt; 100 -&gt; reject with HTTP 429</code></pre>
+<p>Simple and cheap, but bursty: 100 requests at 15:30:59 and 100 more at 15:31:00 are both allowed. Run <code>INCR</code> and <code>EXPIRE</code> in a <code>MULTI</code> or a Lua script (a plain pipeline is not atomic), or the TTL may never be set if the app crashes in between.</p>
+
+<h3>Rate limiter: sliding window with a sorted set</h3>
+<p>Store each request's timestamp as a member; count only those inside the last N ms. Atomic as a Lua script:</p>
+<pre><code class="language-java">private static final RedisScript&lt;Long&gt; SLIDING = RedisScript.of("""
+    local key, now, window, limit = KEYS[1], tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3])
+    redis.call('ZREMRANGEBYSCORE', key, 0, now - window)
+    if redis.call('ZCARD', key) &gt;= limit then return 0 end
+    redis.call('ZADD', key, now, ARGV[4])
+    redis.call('PEXPIRE', key, window)
+    return 1
+    """, Long.class);
+
+public boolean allow(String user) {
+    long now = System.currentTimeMillis();
+    Long ok = redis.execute(SLIDING, List.of("rl:" + user),
+            String.valueOf(now), "60000", "100", now + ":" + UUID.randomUUID());
+    return ok != null &amp;&amp; ok == 1L;
+}</code></pre>
+<p>Exact, but costs one member per request (memory = limit × users). For high limits use a token bucket or the sliding-window-counter approximation. Bucket4j and Resilience4j have Redis-backed limiters; see <a href="resilience.html">resilience.html</a>.</p>
+
+<h3 id="p-lock">Distributed lock: SET NX PX</h3>
+<p>Only one instance should run the nightly job or process order 7. Acquire with a unique token and an expiry; release only if the token is still yours.</p>
+<pre><code class="language-bash">SET lock:order:7 9f1c-uuid NX PX 30000     # OK = acquired, nil = someone else holds it
+# ... do work, shorter than 30 s ...
+EVAL "if redis.call('GET',KEYS[1])==ARGV[1] then return redis.call('DEL',KEYS[1]) else return 0 end" 1 lock:order:7 9f1c-uuid</code></pre>
+<ul>
+<li><b>NX</b> = set only if the key does not exist. <b>PX</b> = expiry in ms, so a crashed holder cannot block forever.</li>
+<li><b>Unique token</b> + compare-and-delete: otherwise you might delete a lock that expired and was taken by someone else.</li>
+</ul>
+<div class="callout bad"><b class="t">Why Redlock is debated</b>Redlock (antirez) acquires the lock on a majority of N independent Redis nodes to survive one node's failure. Martin Kleppmann's 2016 critique "How to do distributed locking" points out that a GC (Garbage Collection) pause, a network delay or a clock jump can make a client believe it still holds a lock that already expired, so two clients act at once. Redis locks have no <b>fencing token</b> (a monotonically increasing number the protected resource checks). antirez replied that Redlock is fine under its timing assumptions. The practical takeaway: <b>use a Redis lock for efficiency</b> (avoid doing the same work twice), but if double execution would corrupt data, also guard the resource itself (DB unique constraint, optimistic version column) or use a consensus system (ZooKeeper, etcd). More in <a href="q-distributed.html">q-distributed.html</a>.</div>
+
+<h3 id="p-leaderboard">Leaderboard</h3>
+<pre><code class="language-java">ZSetOperations&lt;String, String&gt; z = redis.opsForZSet();
+z.incrementScore("lb:2026-11", "alice", 50);
+Set&lt;ZSetOperations.TypedTuple&lt;String&gt;&gt; top10 = z.reverseRangeWithScores("lb:2026-11", 0, 9);
+Long rank = z.reverseRank("lb:2026-11", "alice");   // 0 = first</code></pre>
+<p>Equal scores are ordered by member name; encode a tie-breaker into the score if that matters.</p>
+
+<h3 id="p-queue">Queue</h3>
+<ul>
+<li><b>Simple</b>: <code>LPUSH</code> + <code>BRPOP</code>. A crash after pop loses the job.</li>
+<li><b>Reliable list</b>: <code>BLMOVE jobs jobs:processing RIGHT LEFT 0</code>, then <code>LREM jobs:processing 1 job</code> when done; a reaper re-queues stale items.</li>
+<li><b>Delayed jobs</b>: sorted set with score = run-at time; poll with <code>ZRANGE delayed -inf &lt;now&gt; BYSCORE LIMIT 0 10</code> and claim each with <code>ZREM</code> (only the client whose <code>ZREM</code> returns 1 runs it).</li>
+<li><b>Best</b>: a stream with a consumer group (acks, retries via <code>XAUTOCLAIM</code>, multiple groups). For serious messaging, a broker: <a href="q-rabbitmq.html">RabbitMQ</a> or <a href="kafka.html">Kafka</a>.</li>
+</ul>
+
+<h3 id="p-idem">Idempotency keys</h3>
+<p>A client retries <code>POST /payments</code> with header <code>Idempotency-Key: 7c1e…</code>. The first request claims the key; duplicates get the stored response.</p>
+<pre><code class="language-java">String key = "idem:payment:" + idemKey;
+Boolean first = redis.opsForValue().setIfAbsent(key, "PROCESSING", Duration.ofHours(24));
+if (Boolean.FALSE.equals(first)) {
+    String stored = redis.opsForValue().get(key);
+    if ("PROCESSING".equals(stored)) throw new ResponseStatusException(HttpStatus.CONFLICT);
+    return mapper.readValue(stored, PaymentResponse.class);   // replay
+}
+PaymentResponse resp = paymentService.charge(req);
+redis.opsForValue().set(key, mapper.writeValueAsString(resp), Duration.ofHours(24));
+return resp;</code></pre>
+<p>If <code>charge</code> fails, delete the key so the client can retry. See <a href="api-design.html">api-design.html</a> for the HTTP side.</p>
+
+<!-- ============================================================ -->
+<h2 id="pitfalls">Pitfalls: big keys, hot keys, blocking commands <span class="lvl l3">Deep dive</span></h2>
+<p>Almost every Redis outage is a single-thread problem: one command or one key that takes too long and makes everyone wait.</p>
+<table>
+<tr><th>Pitfall</th><th>Why it hurts</th><th>Fix</th></tr>
+<tr><td><b>Big keys</b> (a 500 MB string, a hash with 5 M fields)</td><td>O(N) reads block the thread; deleting blocks too; migration in Cluster stalls; uneven memory across shards</td><td>Split (<code>user:42:orders:2026</code>), paginate with <code>HSCAN</code>/<code>SSCAN</code>/<code>ZSCAN</code>, delete with <code>UNLINK</code> (frees in background), enable <code>lazyfree-lazy-*</code></td></tr>
+<tr><td><b>Hot keys</b> (one key read 200k times/s)</td><td>All load hits one thread on one shard; adding nodes doesn't help</td><td>Local in-process cache (Caffeine) in front, client-side caching (<code>CLIENT TRACKING</code>, 6.0+), or copies <code>key:{1..N}</code> read at random</td></tr>
+<tr><td><code>KEYS *</code>, <code>FLUSHALL</code> (sync)</td><td>Scans everything while blocking</td><td><code>SCAN</code>; <code>FLUSHALL ASYNC</code>; rename/disable via ACL (Access Control List): <code>-@dangerous</code></td></tr>
+<tr><td><code>HGETALL</code> / <code>SMEMBERS</code> / <code>LRANGE 0 -1</code> on large values</td><td>O(N) reply, also huge network payload</td><td>Scan or bound the range</td></tr>
+<tr><td>Blocking commands (<code>BLPOP</code>, <code>XREAD BLOCK</code>, <code>SUBSCRIBE</code>) on a shared connection</td><td>Only block that connection, not the server, but with a shared Lettuce connection they stall every other caller</td><td>Dedicated connection for blocking ops / listeners (Spring does this for pub/sub containers)</td></tr>
+<tr><td>No TTL on cache keys, <code>noeviction</code></td><td>Memory fills, writes fail with OOM</td><td>TTL everywhere + <code>allkeys-lru</code> for caches</td></tr>
+<tr><td>Java serialization (<code>JdkSerializationRedisSerializer</code>)</td><td>Unreadable, version-fragile, security risk on deserialization</td><td>JSON or String serializers</td></tr>
+<tr><td>Redis open to the internet</td><td>Common attack target</td><td>Bind to private network, <code>requirepass</code>/ACL users, TLS (Transport Layer Security), <code>protected-mode yes</code></td></tr>
+</table>
+<p>Diagnose with <code>SLOWLOG GET 10</code>, <code>LATENCY DOCTOR</code>, <code>MEMORY USAGE key</code>, <code>redis-cli --bigkeys</code> / <code>--hotkeys</code> (needs an LFU policy). Dashboards: <a href="observability.html">observability.html</a>.</p>
+
+<!-- ============================================================ -->
+<h2 id="spring">Redis from Spring Boot <span class="lvl l3">Deep dive</span></h2>
+<p>Spring Data Redis is the translator between your Java objects and Redis commands. Add one starter, set host and port, and inject a template.</p>
+<pre><code class="language-xml">&lt;dependency&gt;
+  &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+  &lt;artifactId&gt;spring-boot-starter-data-redis&lt;/artifactId&gt;  &lt;!-- -reactive for ReactiveRedisTemplate --&gt;
+&lt;/dependency&gt;</code></pre>
+<pre><code class="language-yaml">spring:
+  data:
+    redis:              # spring.redis.* before Boot 3.0
+      host: localhost
+      port: 6379
+      password: ${REDIS_PASSWORD:}
+      timeout: 2s
+      ssl:
+        enabled: false
+      lettuce:
+        pool:
+          enabled: false   # Lettuce shares one connection; pool only for blocking ops / transactions
+      # cluster:
+      #   nodes: 10.0.0.1:6379,10.0.0.2:6379,10.0.0.3:6379</code></pre>
+
+<h3>Lettuce vs Jedis</h3>
+<div class="grid2">
+<div class="card"><h4>Lettuce (default in Boot)</h4><ul><li>Built on Netty, non-blocking, thread-safe: one connection shared by all threads.</li><li>Sync, async (<code>RedisFuture</code>) and reactive (Project Reactor) APIs.</li><li>Cluster topology refresh, Sentinel, RESP3, client-side caching.</li><li>Needed for <code>ReactiveRedisTemplate</code>.</li></ul></div>
+<div class="card"><h4>Jedis</h4><ul><li>Simple, blocking, one connection per thread from a pool (<code>JedisPool</code>).</li><li>Very direct API mirroring commands.</li><li>Fits fine with virtual threads too; no reactive support.</li><li>Opt-in: exclude <code>lettuce-core</code>, add <code>redis.clients:jedis</code>, set <code>spring.data.redis.client-type=jedis</code>.</li></ul></div>
+</div>
+
+<h3>StringRedisTemplate vs RedisTemplate and serializers</h3>
+<p>Redis only stores bytes. A <b>serializer</b> turns your key and value into bytes and back. The template you choose decides the default serializers.</p>
+<ul>
+<li><code>StringRedisTemplate</code>: keys and values are UTF-8 strings. What you see in <code>redis-cli</code> is what you wrote. Great default; do JSON yourself.</li>
+<li><code>RedisTemplate&lt;Object,Object&gt;</code> auto-configured by Boot uses <b>JDK serialization</b>: keys look like <code>\xac\xed\x00\x05t\x00\x03foo</code>. Almost always replace it.</li>
+</ul>
+<pre><code class="language-java">@Configuration
+class RedisConfig {
+    @Bean
+    RedisTemplate&lt;String, Object&gt; redisTemplate(RedisConnectionFactory cf) {
+        var t = new RedisTemplate&lt;String, Object&gt;();
+        t.setConnectionFactory(cf);
+        t.setKeySerializer(RedisSerializer.string());
+        t.setHashKeySerializer(RedisSerializer.string());
+        t.setValueSerializer(RedisSerializer.json());      // Jackson JSON (Jackson 3 on Spring Data Redis 4)
+        t.setHashValueSerializer(RedisSerializer.json());
+        return t;
+    }
+}</code></pre>
+<table>
+<tr><th>Serializer</th><th>Notes</th></tr>
+<tr><td><code>StringRedisSerializer</code> / <code>RedisSerializer.string()</code></td><td>UTF-8, for keys always</td></tr>
+<tr><td><code>JacksonJsonRedisSerializer&lt;T&gt;</code> (Jackson 3, Spring Data Redis 4 / Boot 4); <code>Jackson2JsonRedisSerializer</code> before</td><td>Typed JSON for one class, no type metadata. Cleanest for a single type.</td></tr>
+<tr><td><code>GenericJacksonJsonRedisSerializer</code> (4.x); <code>GenericJackson2JsonRedisSerializer</code> (3.x, deprecated in 4)</td><td>JSON with an <code>@class</code> property so any object round-trips. Couples stored data to class names; in 4.x default typing must be enabled explicitly with a type validator.</td></tr>
+<tr><td><code>JdkSerializationRedisSerializer</code></td><td>Old default; avoid (fragile, unsafe to deserialize untrusted bytes)</td></tr>
+</table>
+<div class="callout warn"><b class="t">Upgrading to Boot 4</b>Spring Data Redis 4.0 switched <code>RedisSerializer.json()</code> to Jackson 3, and the JSON it writes may differ from 3.x. If existing cached values must still be readable, keep <code>new GenericJackson2JsonRedisSerializer()</code> until they expire, or bump your key version prefix.</div>
+
+<h3>Using the template</h3>
+<pre><code class="language-java">@Service
+class CartService {
+    private final StringRedisTemplate redis;
+    CartService(StringRedisTemplate redis) { this.redis = redis; }
+
+    void add(long userId, String sku, int qty) {
+        String key = "cart:" + userId;
+        redis.opsForHash().increment(key, sku, qty);
+        redis.expire(key, Duration.ofDays(7));
+    }
+
+    Map&lt;Object, Object&gt; get(long userId) {
+        return redis.opsForHash().entries("cart:" + userId);
+    }
+
+    List&lt;Object&gt; warmUp(List&lt;String&gt; ids) {          // one round trip for all
+        return redis.executePipelined((RedisCallback&lt;Object&gt;) conn -&gt; {
+            ids.forEach(id -&gt; conn.stringCommands().get(("product:" + id).getBytes()));
+            return null;                                // results come from executePipelined
+        });
+    }
+}</code></pre>
+<p>Transactions with the template need a <code>SessionCallback</code> (so <code>watch</code>, <code>multi</code> and <code>exec</code> run on the same connection), or simply a Lua script via <code>redis.execute(RedisScript, keys, args)</code>.</p>
+
+<h3>Spring Cache with Redis</h3>
+<pre><code class="language-java">@Configuration
+@EnableCaching
+class CacheConfig {
+    @Bean
+    RedisCacheManagerBuilderCustomizer redisCaches() {
+        var json = RedisSerializationContext.SerializationPair.fromSerializer(RedisSerializer.json());
+        return b -&gt; b.cacheDefaults(RedisCacheConfiguration.defaultCacheConfig()
+                        .entryTtl(Duration.ofMinutes(10))
+                        .disableCachingNullValues()
+                        .serializeValuesWith(json))
+                     .withCacheConfiguration("products",
+                        RedisCacheConfiguration.defaultCacheConfig().entryTtl(Duration.ofHours(1)));
+    }
+}
+
+@Cacheable(cacheNames = "products", key = "#id")   // key in Redis: products::42
+public Product find(long id) { ... }</code></pre>
+<p>Properties alternative: <code>spring.cache.redis.time-to-live=10m</code>, <code>spring.cache.redis.key-prefix</code>. How <code>@Cacheable</code> works via proxies: <a href="spring-basics.html">spring-basics.html</a>; strategy: <a href="caching.html">caching.html</a>.</p>
+
+<h3>Spring Data Redis repositories</h3>
+<p>Map an entity to a hash and get a <code>CrudRepository</code>, like JPA (Java Persistence API) but for Redis.</p>
+<pre><code class="language-java">@RedisHash(value = "sessions", timeToLive = 1800)
+public class LoginSession {
+    @Id String id;
+    @Indexed String userId;    // creates a secondary index set sessions:userId:&lt;value&gt;
+    Instant createdAt;
+}
+
+public interface LoginSessionRepository extends CrudRepository&lt;LoginSession, String&gt; {
+    List&lt;LoginSession&gt; findByUserId(String userId);
+}
+// enable with @EnableRedisRepositories (Boot auto-configures it when the starter is present)</code></pre>
+<div class="callout warn"><b class="t">Repositories are convenient, not free</b>Each save also writes index sets and a set of all ids; with TTLs, index cleanup needs keyspace events (<code>enableKeyspaceEvents</code>). For hot paths, plain templates are more predictable.</div>
+
+<h3>Reactive: ReactiveRedisTemplate</h3>
+<p>For WebFlux apps (see <a href="webflux.html">webflux.html</a> and <a href="reactive-data-testing.html">reactive-data-testing.html</a>), use the reactive starter and never block.</p>
+<pre><code class="language-java">@Service
+class ViewCounter {
+    private final ReactiveStringRedisTemplate redis;
+    ViewCounter(ReactiveStringRedisTemplate redis) { this.redis = redis; }
+
+    Mono&lt;Long&gt; hit(String page) {
+        String key = "views:" + page;
+        return redis.opsForValue().increment(key)
+                .flatMap(n -&gt; n == 1 ? redis.expire(key, Duration.ofDays(1)).thenReturn(n) : Mono.just(n));
+    }
+
+    Flux&lt;String&gt; listen() {
+        return redis.listenToChannel("news").map(ReactiveSubscription.Message::getMessage);
+    }
+}</code></pre>
+
+<h3>Redisson, briefly</h3>
+<p>Redisson is a third-party client offering high-level Java objects on top of Redis: <code>RLock</code> (reentrant lock with a watchdog that extends the lease while the holder is alive), <code>RRateLimiter</code>, <code>RMap</code>, <code>RBloomFilter</code>, distributed <code>ExecutorService</code>, and a Spring Boot starter. Use it when you want ready-made locks and data structures instead of writing Lua; remember its locks have the same theoretical limits discussed <a href="#p-lock">above</a>.</p>
+<p>Testing against a real Redis with Testcontainers: <a href="spring-testing.html">spring-testing.html</a> (<code>@ServiceConnection</code> on a <code>RedisContainer</code> or <code>GenericContainer("redis:8")</code>).</p>
+
+<!-- ============================================================ -->
+<h2 id="license">License changes, Valkey and managed options <span class="lvl l3">Deep dive</span></h2>
+<p>For 15 years Redis was BSD-licensed (do anything). Then it wasn't, a fork appeared, and Redis partly came back. This affects which "Redis" your cloud provider gives you.</p>
+<pre class="mermaid">flowchart LR
+  A["Redis up to 7.2 (BSD 3-clause)"] --&gt; B["Redis 7.4 (license announced Mar 2024): RSALv2 or SSPLv1, source-available"]
+  A --&gt; V["Valkey fork from 7.2.4 (Linux Foundation, BSD)"]
+  B --&gt; C["Redis 8.0, May 2025: adds AGPLv3 option, renamed Redis Open Source"]
+  V --&gt; V8["Valkey 8.0 (2024): multithreaded I/O"]
+  V8 --&gt; V9["Valkey 9.0 (2025): hash field TTL, cluster databases"]</pre>
+<ul>
+<li><b>March 2024</b> (announced; 7.4 shipped July 2024): from 7.4 on, Redis is dual-licensed under RSALv2 (Redis Source Available License) and SSPLv1 (Server Side Public License). Neither is OSI (Open Source Initiative) approved; the goal was to stop cloud providers selling Redis as a service without contributing.</li>
+<li><b>Valkey</b>: AWS, Google, Oracle, Ericsson and others forked the last BSD version (7.2.4) under the Linux Foundation. It stays wire-compatible; Lettuce, Jedis and Spring Data Redis work unchanged for core commands.</li>
+<li><b>May 2025, Redis 8</b>: adds <b>AGPLv3</b> (GNU Affero General Public License) as a third option, making it open source again, and bundles JSON, Query Engine, time series, probabilistic types and vector sets. AGPL requires you to publish modifications if you offer a modified Redis over a network; just <i>using</i> Redis from your app is unaffected.</li>
+<li>Divergence: Redis 8 features (JSON, vector sets, Query Engine, <code>HGETEX</code>…) are not in Valkey core (Valkey has its own modules such as valkey-json, valkey-search); Valkey has its own features. Check before relying on newer commands.</li>
+</ul>
+<h3>Managed options</h3>
+<table>
+<tr><th>Service</th><th>Engine</th><th>Notes</th></tr>
+<tr><td>Google Cloud <b>Memorystore for Redis</b></td><td>Redis (OSS versions up to 7.x)</td><td>Basic (no replica) and Standard (HA) tiers; Memorystore for Redis Cluster for sharding. See <a href="gcp.html">gcp.html</a>.</td></tr>
+<tr><td>Google Cloud <b>Memorystore for Valkey</b></td><td>Valkey</td><td>Google's current focus for new deployments; cluster-mode and HA.</td></tr>
+<tr><td>AWS <b>ElastiCache</b></td><td>Valkey, Redis OSS, Memcached</td><td>Node-based or serverless; Valkey priced lower than Redis OSS. AWS MemoryDB is the durable (multi-AZ transaction log) variant.</td></tr>
+</table>
+<div class="callout"><b class="t">Managed differences to know</b>Managed services often disable or rename commands (<code>CONFIG</code>, <code>KEYS</code>, <code>MODULE</code>), restrict Lua, force TLS/AUTH, and choose persistence for you. Read the "supported commands" page before you design around a feature.</div>
+
+<!-- ============================================================ -->
+<h2 id="interview">Interview questions <span class="lvl l3">Deep dive</span></h2>
+<details class="qa"><summary><span class="qn">Q1</span>Redis is single-threaded. How can it be so fast, and what is the catch?</summary><div class="ans">Data is in RAM, commands are tiny, and an event loop multiplexes thousands of sockets without locks or context switches; network round trips dominate latency. Since Redis 6/8 optional I/O threads handle socket I/O, but commands still execute on one thread. The catch: any slow command (KEYS, big HGETALL, long Lua) blocks every client, and one instance uses roughly one core for execution, so you scale out with Cluster.</div></details>
+<details class="qa"><summary><span class="qn">Q2</span>Which eviction policy for a pure cache, and which for a session store plus cache in one instance?</summary><div class="ans">Pure cache: <code>allkeys-lru</code> (or <code>allkeys-lfu</code> for a stable hot set). Mixed: give cache keys a TTL and use <code>volatile-lru</code>, but better run separate instances. For queues or primary data use <code>noeviction</code> so you get errors instead of silent loss.</div></details>
+<details class="qa"><summary><span class="qn">Q3</span>MULTI/EXEC vs Lua: when do you need which?</summary><div class="ans">MULTI/EXEC executes a queued batch in isolation but cannot branch on values read inside, and has no rollback. WATCH adds optimistic concurrency with client retries. Lua (or a Function) runs read-decide-write atomically on the server in one round trip; prefer it for check-then-act like "decrement stock if enough".</div></details>
+<details class="qa"><summary><span class="qn">Q4</span>Explain hash slots, MOVED, ASK and hash tags.</summary><div class="ans">Cluster maps each key to one of 16384 slots via CRC16 mod 16384; each primary owns slot ranges. A node answers MOVED when the slot is owned elsewhere (client updates its map) and ASK during migration for a key already moved (client sends ASKING to the target once). Multi-key operations need all keys in one slot; <code>{tag}</code> makes only the tag hashed.</div></details>
+<details class="qa"><summary><span class="qn">Q5</span>Implement a distributed lock with Redis. Is it safe?</summary><div class="ans"><code>SET key uniqueToken NX PX ttl</code> to acquire, Lua compare-and-delete to release. It is fine for avoiding duplicate work, but not strictly safe for correctness: GC pauses, clock drift or async replication failover can let two holders overlap, and there is no fencing token. Redlock across N nodes is debated (Kleppmann vs antirez). Protect critical resources with fencing/DB constraints or use etcd/ZooKeeper.</div></details>
+<details class="qa"><summary><span class="qn">Q6</span>Pub/Sub or Streams for order events?</summary><div class="ans">Streams: persistent, consumer groups, acknowledgements, pending list and XAUTOCLAIM for crashed consumers. Pub/Sub loses messages when no subscriber is connected, so it suits only ephemeral broadcasts such as cache invalidation. For high-volume durable events across services, Kafka.</div></details>
+<details class="qa"><summary><span class="qn">Q7</span>What is a hot key and a big key, and how do you handle them?</summary><div class="ans">Big key: a value so large that operations on it are O(N) slow, deletion blocks, and shards become uneven; split it, scan it, delete with UNLINK. Hot key: one key taking a huge share of traffic, bottlenecking one shard's thread; add a local cache or client-side caching, or replicate it into N suffixed keys.</div></details>
+<details class="qa"><summary><span class="qn">Q8</span>Why do keys look like <code>\xac\xed\x00\x05…</code> in Spring, and what do you change?</summary><div class="ans">The default <code>RedisTemplate</code> uses <code>JdkSerializationRedisSerializer</code>. Use <code>StringRedisTemplate</code>, or configure <code>RedisSerializer.string()</code> for keys and a JSON serializer for values. On Boot 4 the JSON serializers are the Jackson 3 ones (<code>GenericJacksonJsonRedisSerializer</code>, <code>JacksonJsonRedisSerializer</code>).</div></details>
+
+<h3>Cheat sheet</h3>
+<table>
+<tr><th>Need</th><th>Command / setting</th></tr>
+<tr><td>Cache with TTL</td><td><code>SET k v EX 600</code></td></tr>
+<tr><td>Counter</td><td><code>INCR</code>, <code>INCRBY</code>, <code>HINCRBY</code></td></tr>
+<tr><td>Lock</td><td><code>SET k token NX PX 30000</code> + Lua release</td></tr>
+<tr><td>Top N</td><td><code>ZADD</code>, <code>ZRANGE k 0 9 REV WITHSCORES</code></td></tr>
+<tr><td>Queue with acks</td><td><code>XADD</code>, <code>XREADGROUP</code>, <code>XACK</code>, <code>XAUTOCLAIM</code></td></tr>
+<tr><td>Iterate keys</td><td><code>SCAN 0 MATCH p:* COUNT 1000</code></td></tr>
+<tr><td>Cache eviction</td><td><code>maxmemory</code> + <code>allkeys-lru</code></td></tr>
+<tr><td>Durability</td><td><code>appendonly yes</code>, <code>appendfsync everysec</code></td></tr>
+<tr><td>Spring default template</td><td><code>StringRedisTemplate</code>; JSON via <code>RedisSerializer.json()</code></td></tr>
+</table>
+
+<h2 id="sources">Sources and further reading</h2>
+<ul class="sources">
+<li><a href="https://redis.io/docs/latest/develop/data-types/">redis.io: Redis data types</a></li>
+<li><a href="https://redis.io/docs/latest/develop/reference/eviction/">redis.io: Key eviction (maxmemory policies, LRM in 8.6)</a></li>
+<li><a href="https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/">redis.io: Persistence (RDB and AOF)</a></li>
+<li><a href="https://redis.io/docs/latest/develop/interact/transactions/">redis.io: Transactions</a></li>
+<li><a href="https://redis.io/docs/latest/develop/interact/programmability/functions-intro/">redis.io: Redis functions</a></li>
+<li><a href="https://redis.io/docs/latest/develop/use/pipelining/">redis.io: Pipelining</a></li>
+<li><a href="https://redis.io/docs/latest/develop/data-types/streams/">redis.io: Streams and consumer groups</a></li>
+<li><a href="https://redis.io/docs/latest/operate/oss_and_stack/management/replication/">redis.io: Replication</a></li>
+<li><a href="https://redis.io/docs/latest/operate/oss_and_stack/management/sentinel/">redis.io: Sentinel</a></li>
+<li><a href="https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/">redis.io: Cluster specification</a></li>
+<li><a href="https://redis.io/docs/latest/develop/use/patterns/distributed-locks/">redis.io: Distributed locks with Redis (Redlock)</a></li>
+<li><a href="https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html">Martin Kleppmann: How to do distributed locking</a></li>
+<li><a href="https://redis.io/blog/redis-8-ga/">redis.io blog: Redis 8 is now GA</a></li>
+<li><a href="https://redis.io/blog/agplv3/">redis.io blog: Redis is open source again (AGPLv3)</a></li>
+<li><a href="https://www.linuxfoundation.org/press/valkey-9.0-delivers-performance-and-resiliency-for-real-time-workloads">Linux Foundation: Valkey 9.0</a></li>
+<li><a href="https://aws.amazon.com/blogs/database/amazon-elasticache-and-amazon-memorydb-announce-support-for-valkey">AWS: ElastiCache and MemoryDB support Valkey</a></li>
+<li><a href="https://cloud.google.com/memorystore/docs/valkey">Google Cloud: Memorystore for Valkey</a></li>
+<li><a href="https://docs.spring.io/spring-data/redis/reference/">Spring Data Redis reference</a></li>
+<li><a href="https://docs.spring.io/spring-data/redis/reference/4.0/upgrading.html">Spring Data Redis 4.0 migration guide (Jackson 3 serializers)</a></li>
+<li><a href="https://docs.spring.io/spring-boot/reference/data/nosql.html#data.nosql.redis">Spring Boot reference: Redis</a></li>
+<li><a href="https://www.baeldung.com/spring-data-redis-tutorial">Baeldung: Introduction to Spring Data Redis</a></li>
+<li><a href="https://www.baeldung.com/spring-data-redis-reactive">Baeldung: Spring Data Redis reactive</a></li>
+<li><a href="https://www.baeldung.com/redis-redisson">Baeldung: A guide to Redisson</a></li>
+</ul>
+</main>
+</body>
+</html>
