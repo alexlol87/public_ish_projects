@@ -81,10 +81,10 @@ jlink --add-modules java.base,java.logging,java.naming,java.sql \
 <h2 id="classloading">Class loading and delegation <span class="lvl l1">Basics</span></h2>
 <p>A class loader is a librarian: when code first needs <code>OrderService</code>, the JVM asks a loader to find the bytes and turn them into a <code>Class</code> object. Loading is <b>lazy</b>: a class is loaded when first used, not when the app starts.</p>
 <pre class="mermaid">flowchart BT
-  APP["Application (system) loader: your classpath / module path"] -->|"1. ask parent first"| PLAT["Platform loader: java.sql, java.net.http, ..."]
-  PLAT -->|"2. ask parent first"| BOOT["Bootstrap loader (native): java.base, java.lang.*"]
-  BOOT -.->|"3. not found, child tries"| PLAT
-  PLAT -.->|"4. not found, child tries"| APP
+  APP["Application (system) loader: your classpath / module path"] -->|"1\. ask parent first"| PLAT["Platform loader: java.sql, java.net.http, ..."]
+  PLAT -->|"2\. ask parent first"| BOOT["Bootstrap loader (native): java.base, java.lang.*"]
+  BOOT -.->|"3\. not found, child tries"| PLAT
+  PLAT -.->|"4\. not found, child tries"| APP
 </pre>
 <ul>
 <li><b>Bootstrap</b>: built into the JVM (written in C++), loads core modules like <code>java.base</code>. <code>String.class.getClassLoader()</code> returns <code>null</code>.</li>

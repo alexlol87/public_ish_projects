@@ -101,15 +101,15 @@ Declare a <code>BeanFactoryPostProcessor</code> <code>@Bean</code> method as <co
 <p>A bean is born (constructor), gets its tools (injection), learns where it lives (Aware), gets ready (<code>@PostConstruct</code>), may be wrapped (proxy), works, then cleans up (<code>@PreDestroy</code>).</p>
 <pre class="mermaid">
 flowchart TB
-  A["1. Instantiate: constructor (constructor injection happens here)"] --> B["2. Populate: field and setter injection"]
-  B --> C["3. Aware callbacks: BeanNameAware, BeanFactoryAware, ApplicationContextAware"]
-  C --> D["4. BPP postProcessBeforeInitialization (runs @PostConstruct)"]
-  D --> E["5. InitializingBean.afterPropertiesSet()"]
-  E --> F["6. Custom init method (@Bean initMethod)"]
-  F --> G["7. BPP postProcessAfterInitialization (proxy created here)"]
-  G --> H["8. Bean in use"]
-  H --> I["9. After all singletons: SmartInitializingSingleton, SmartLifecycle.start()"]
-  I --> J["10. Shutdown: @PreDestroy, DisposableBean.destroy(), destroyMethod"]
+  A["1\. Instantiate: constructor (constructor injection happens here)"] --> B["2\. Populate: field and setter injection"]
+  B --> C["3\. Aware callbacks: BeanNameAware, BeanFactoryAware, ApplicationContextAware"]
+  C --> D["4\. BPP postProcessBeforeInitialization (runs @PostConstruct)"]
+  D --> E["5\. InitializingBean.afterPropertiesSet()"]
+  E --> F["6\. Custom init method (@Bean initMethod)"]
+  F --> G["7\. BPP postProcessAfterInitialization (proxy created here)"]
+  G --> H["8\. Bean in use"]
+  H --> I["9\. After all singletons: SmartInitializingSingleton, SmartLifecycle.start()"]
+  I --> J["10\. Shutdown: @PreDestroy, DisposableBean.destroy(), destroyMethod"]
 </pre>
 <pre><code class="language-java">@Component
 class PriceCache implements InitializingBean, DisposableBean, BeanNameAware {
@@ -344,14 +344,14 @@ public class JdbcTemplateAutoConfiguration {
 <p>Same jar, different settings per environment. Spring merges many <b>property sources</b> into one <code>Environment</code>; when a key appears twice, the source higher in the list wins.</p>
 <pre class="mermaid">
 flowchart TB
-  A["1. Test properties: @TestPropertySource, @DynamicPropertySource, @SpringBootTest(properties)"] --> B["2. Command line: --server.port=9000"]
-  B --> C["3. SPRING_APPLICATION_JSON"]
-  C --> D["4. Java system properties: -Dserver.port=9000"]
-  D --> E["5. OS environment variables: SERVER_PORT=9000"]
-  E --> F["6. Config files outside the jar (./config/, ./): application-PROFILE.yml, then application.yml"]
-  F --> G["7. Config files inside the jar (classpath): application-PROFILE.yml, then application.yml"]
-  G --> H["8. @PropertySource on @Configuration classes"]
-  H --> I["9. Default properties (SpringApplication.setDefaultProperties)"]
+  A["1\. Test properties: @TestPropertySource, @DynamicPropertySource, @SpringBootTest(properties)"] --> B["2\. Command line: --server.port=9000"]
+  B --> C["3\. SPRING_APPLICATION_JSON"]
+  C --> D["4\. Java system properties: -Dserver.port=9000"]
+  D --> E["5\. OS environment variables: SERVER_PORT=9000"]
+  E --> F["6\. Config files outside the jar (./config/, ./): application-PROFILE.yml, then application.yml"]
+  F --> G["7\. Config files inside the jar (classpath): application-PROFILE.yml, then application.yml"]
+  G --> H["8\. @PropertySource on @Configuration classes"]
+  H --> I["9\. Default properties (SpringApplication.setDefaultProperties)"]
 </pre>
 <p>Higher wins. Simplified from the official list of 15+ sources. Note that an <code>application.yml</code> outside the jar beats a profile-specific file packaged inside it. Practical consequence: put defaults in <code>application.yml</code>, override per environment with environment variables (Kubernetes ConfigMaps/Secrets) and never rebuild.</p>
 <h3>Profiles</h3>

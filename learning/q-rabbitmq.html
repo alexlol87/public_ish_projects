@@ -97,9 +97,9 @@ flowchart LR
 <p>A message can be lost at three points. Protect each one:</p>
 <pre class="mermaid">
 flowchart LR
-  P[Producer] -- "1. publisher confirms<br/>+ mandatory/returns" --> X{{Exchange}}
-  X --> Q[("2. durable quorum queue<br/>persistent messages")]
-  Q -- "3. manual ack AFTER processing" --> C[Consumer]
+  P[Producer] -- "1\. publisher confirms<br/>+ mandatory/returns" --> X{{Exchange}}
+  X --> Q[("2\. durable quorum queue<br/>persistent messages")]
+  Q -- "3\. manual ack AFTER processing" --> C[Consumer]
 </pre>
 <ol>
 <li><b>Producer → broker</b>
@@ -355,7 +355,7 @@ flowchart LR
   X -->|"rfq.quoted.#"| QQ[(sales.quotes)] --> SALES
   SALES -->|"rfq.quote-published"| X
   X -->|"rfq.quote-published"| QC[(client.notifications)] --> CL
-  X -->|"#"| QA[(audit: every event)]
+  X -->|"#35;"| QA[(audit: every event)]
   QS -. failures .-> DLX{{rfq.dlx}} --> DLQ[(rfq.dlq)]
 </pre>
 <ul>

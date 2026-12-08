@@ -76,14 +76,14 @@ public class AuditAutoConfiguration {
 <details class="qa" id="q33"><summary><span class="qn">Q33.</span>What is the Spring bean lifecycle?</summary><div class="ans">
 <pre class="mermaid">
 flowchart TD
-  A[1. Instantiate: call constructor, constructor injection] --> B[2. Populate properties: setter and field injection]
-  B --> C["3. Aware callbacks: BeanNameAware, BeanFactoryAware, ApplicationContextAware"]
-  C --> D["4. BeanPostProcessor.postProcessBeforeInitialization<br/>(@PostConstruct runs here)"]
-  D --> E["5. InitializingBean.afterPropertiesSet()"]
-  E --> F["6. custom init method: @Bean(initMethod = ...)"]
-  F --> G["7. BeanPostProcessor.postProcessAfterInitialization<br/>AOP PROXIES are created here (@Transactional, @Async ...)"]
-  G --> H[8. Bean in use]
-  H --> I["9. Shutdown: @PreDestroy → DisposableBean.destroy() → @Bean(destroyMethod)"]
+  A["1\. Instantiate: call constructor, constructor injection"] --> B["2\. Populate properties: setter and field injection"]
+  B --> C["3\. Aware callbacks: BeanNameAware, BeanFactoryAware, ApplicationContextAware"]
+  C --> D["4\. BeanPostProcessor.postProcessBeforeInitialization<br/>(@PostConstruct runs here)"]
+  D --> E["5\. InitializingBean.afterPropertiesSet()"]
+  E --> F["6\. custom init method: @Bean(initMethod = ...)"]
+  F --> G["7\. BeanPostProcessor.postProcessAfterInitialization<br/>AOP PROXIES are created here (@Transactional, @Async ...)"]
+  G --> H["8\. Bean in use"]
+  H --> I["9\. Shutdown: @PreDestroy → DisposableBean.destroy() → @Bean(destroyMethod)"]
 </pre>
 <pre><code class="language-java">@Component
 class PriceCache implements InitializingBean, DisposableBean {

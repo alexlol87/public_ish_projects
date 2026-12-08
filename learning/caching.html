@@ -179,12 +179,12 @@ sequenceDiagram
 <pre class="mermaid">
 flowchart LR
   C[Caller] --> P{"Cache proxy (CacheInterceptor)"}
-  P -- "1. build key with SpEL or KeyGenerator" --> K[key]
-  P -- "2. lookup" --> CM["CacheManager.getCache(name)"]
+  P -- "1\. build key with SpEL or KeyGenerator" --> K[key]
+  P -- "2\. lookup" --> CM["CacheManager.getCache(name)"]
   CM --> IMPL["Caffeine / Redis / JCache / ConcurrentMap"]
-  P -- "3. miss: invoke" --> M[Your method]
-  M -- "4. result" --> P
-  P -- "5. put unless vetoed" --> IMPL
+  P -- "3\. miss: invoke" --> M[Your method]
+  M -- "4\. result" --> P
+  P -- "5\. put unless vetoed" --> IMPL
 </pre>
 <p>Setup in Spring Boot: add <code>spring-boot-starter-cache</code> (plus a provider such as <code>com.github.ben-manes.caffeine:caffeine</code> or <code>spring-boot-starter-data-redis</code>) and put <code>@EnableCaching</code> on a configuration class. Without a provider, Boot uses the "simple" <code>ConcurrentMapCacheManager</code>: unbounded and without TTL, so fine for demos, never for production. The proxy mechanism itself is explained in <a href="spring-basics.html">Spring basics</a> and <a href="spring-core.html">Spring core</a>.</p>
 <pre><code class="language-java">@Configuration
