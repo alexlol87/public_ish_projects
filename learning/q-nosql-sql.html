@@ -229,9 +229,9 @@ class ProductSearch {
 <p><b>Keeping ES in sync with the database</b> is the real design question:</p>
 <pre class="mermaid">
 flowchart LR
-  A[Service] -->|1. write| DB[(Oracle / Postgres)]
+  A[Service] -->|1\. write| DB[(Oracle / Postgres)]
   A -.->|"dual write (fragile)"| ES[(Elasticsearch)]
-  DB -->|2. outbox / CDC Debezium| MQ{{RabbitMQ / Kafka}}
+  DB -->|2\. outbox / CDC Debezium| MQ{{RabbitMQ / Kafka}}
   MQ --> IDX[Indexer service] -->|bulk index| ES
   UI[Search API] -->|query| ES
 </pre>
@@ -339,15 +339,15 @@ flowchart TB
 <details class="qa" id="q75"><summary><span class="qn">Q75.</span>How do you investigate and optimize a slow query?</summary><div class="ans">
 <pre class="mermaid">
 flowchart TD
-  A[1. Find it: APM / slow query log / AWR, ASH, V$SQL / pg_stat_statements] --> B[2. Reproduce with real bind values and data volume]
-  B --> C[3. Read the ACTUAL execution plan]
+  A["1\. Find it: APM / slow query log / AWR, ASH, V$SQL / pg_stat_statements"] --> B["2\. Reproduce with real bind values and data volume"]
+  B --> C["3\. Read the ACTUAL execution plan"]
   C --> D{Where is the time?}
   D --> E[Full scan of a big table → missing / unusable index]
   D --> F[Estimated rows far from actual rows → stale statistics, skewed data]
   D --> G[Nested loops over huge sets → wrong join method / order]
   D --> H[Sorts / temp spills → memory, missing index for ORDER BY]
   D --> I[Fine per execution, called 10 000× → N+1 from the application]
-  E & F & G & H & I --> J[4. Change ONE thing, measure again, compare plans]
+  E & F & G & H & I --> J["4\. Change ONE thing, measure again, compare plans"]
 </pre>
 <pre><code class="language-sql">-- Oracle: actual plan with real row counts of the last execution
 SELECT /*+ GATHER_PLAN_STATISTICS */ * FROM orders WHERE customer_id = :id AND status = 'OPEN';

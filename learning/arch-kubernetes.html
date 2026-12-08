@@ -165,7 +165,7 @@ kubectl rollout restart deployment/orders                 # new pods with same s
 </table>
 <pre class="mermaid">
 flowchart LR
-  C[Caller pod] -->|"http://orders:80"| SVC["Service orders (ClusterIP 10.96.12.7)"]
+  C[Caller pod] -->|"http#58;//orders:80"| SVC["Service orders (ClusterIP 10.96.12.7)"]
   SVC -->|"selector app=orders, port 8080"| P1["pod 10.244.1.5"]
   SVC --> P2["pod 10.244.2.9"]
   SVC -.->|"not ready, excluded"| P3["pod 10.244.3.4"]
@@ -605,7 +605,7 @@ flowchart LR
   LB -->|"3"| GW["Gateway / ingress controller pods (Envoy, NGINX)"]
   GW -->|"4 HTTPRoute match, pick endpoint"| EP["EndpointSlice of Service orders"]
   EP -->|"5 pod IP:8080 via CNI"| POD["orders pod: Tomcat, DispatcherServlet"]
-  POD -->|"6 http://catalog (cluster DNS + kube-proxy)"| CAT[catalog pod]
+  POD -->|"6 http#58;//catalog (cluster DNS + kube-proxy)"| CAT[catalog pod]
 </pre>
 <ol>
 <li>The client resolves the public hostname to the cloud load balancer's IP.</li>

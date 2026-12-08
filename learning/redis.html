@@ -403,8 +403,8 @@ WAIT 1 100                # block until 1 replica acked, max 100 ms</code></pre>
   S3[Sentinel 3] -.-&gt;|ping| P
   P --&gt;|replication| R1[(Replica 1)]
   P --&gt;|replication| R2[(Replica 2)]
-  App[Spring app] --&gt;|"1. who is primary of mymaster?"| S1
-  App --&gt;|"2. connect"| P</pre>
+  App[Spring app] --&gt;|"1\. who is primary of mymaster?"| S1
+  App --&gt;|"2\. connect"| P</pre>
 <ol>
 <li>One Sentinel stops getting replies within <code>down-after-milliseconds</code>: it marks the primary <b>SDOWN</b> (subjectively down).</li>
 <li>When <code>quorum</code> Sentinels agree it becomes <b>ODOWN</b> (objectively down).</li>

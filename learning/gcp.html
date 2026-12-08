@@ -65,7 +65,7 @@ gcloud logging read 'resource.type="cloud_run_revision" severity&gt;=ERROR' --li
 <p>IAM (Identity and Access Management) answers one question: <i>"may this principal do this action on this resource?"</i> You answer it by writing <b>allow policies</b>: "<b>principal</b> X has <b>role</b> Y on <b>resource</b> Z". A role is just a named bag of permissions like <code>pubsub.topics.publish</code>.</p>
 <pre class="mermaid">
 flowchart LR
-  P["Principal: orders-svc@proj.iam.gserviceaccount.com"] -- "has role" --> R["roles/pubsub.publisher"]
+  P["Principal: orders-svc#64;proj.iam.gserviceaccount.com"] -- "has role" --> R["roles/pubsub.publisher"]
   R -- "contains" --> PERM["pubsub.topics.publish"]
   R -- "granted on" --> RES["topic: order-events"]
 </pre>

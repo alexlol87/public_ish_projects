@@ -203,7 +203,7 @@ flowchart LR
 </div>
 <pre class="mermaid">
 flowchart LR
-  A[Order pod] -->|"http://catalog:8080"| DNS["cluster DNS: catalog.shop.svc"]
+  A[Order pod] -->|"http#58;//catalog:8080"| DNS["cluster DNS: catalog.shop.svc"]
   DNS --> SVC["Service catalog (ClusterIP)"]
   SVC --> P1[catalog pod 1]
   SVC --> P2[catalog pod 2]
